@@ -114,13 +114,17 @@ def base_url() -> str:
 
 
 def cache_dir() -> Path:
-    """基准缓存目录：``<repo>/data/benchmark_xingyao``（不碰 data/benchmark、data/xingyao）。
+    """基准缓存目录：默认 ``G:/ptrade/data/benchmark_xingyao``（统一数据根）。
 
-    覆盖顺序：QUANTGPT_BENCHMARK_XINGYAO_DIR（测试重定向）> 默认目录。
+    覆盖顺序：QUANTGPT_BENCHMARK_XINGYAO_DIR（测试重定向）> 默认根；
+    默认根不存在时回落 ``<repo>/data/benchmark_xingyao``（旧行为）。
     """
     override = os.environ.get("QUANTGPT_BENCHMARK_XINGYAO_DIR")
     if override:
         return Path(override)
+    default_root = Path(r"G:/ptrade/data/benchmark_xingyao")
+    if default_root.parent.parent.exists():
+        return default_root
     return Path(__file__).resolve().parent.parent / "data" / "benchmark_xingyao"
 
 
