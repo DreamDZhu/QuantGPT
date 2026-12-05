@@ -82,6 +82,18 @@ def test_speed_better_than_apply():
     np.testing.assert_allclose(old.to_numpy(), new.to_numpy(), atol=1e-10)
 
 
+def test_group_rank_matches_pandas():
+    from quantgpt.ic_utils import group_rank
+    rng = np.random.RandomState(21)
+    codes = rng.randint(0, 12, size=2000)
+    vals = rng.normal(size=2000)
+    vals[rng.choice(len(vals), 100, replace=False)] = 1.5  # ties
+    vals[rng.choice(len(vals), 50, replace=False)] = np.nan
+    expect = pd.Series(vals).groupby(codes).rank(method="average").to_numpy()
+    got = group_rank(vals, codes)
+    np.testing.assert_allclose(got, expect, atol=1e-9, equal_nan=True)
+
+
 def _old_fwd(df, h):
     d = df.sort_values(["stock_code", "trade_date"])
     return d.groupby("stock_code")["daily_ret"].transform(

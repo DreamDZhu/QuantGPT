@@ -39,6 +39,25 @@ def _run_backtest_in_process(market_df, expression, n_groups, holding_period, **
         disable_api_context()
 
 
+def _run_backtest_from_file(df_path, expression, n_groups, holding_period,
+                            factor_out_path, **kwargs):
+    """P3: 通过 parquet 路径传递大 DataFrame，避免进程间 pickle 大头（~10s → <1s）。"""
+    import pandas as pd
+    from quantgpt.backtest import disable_api_context, enable_api_context, run_factor_backtest
+    enable_api_context()
+    try:
+        market_df = pd.read_parquet(df_path)
+        with redirect_stdout(sys.stderr):
+            res = run_factor_backtest(market_df, expression, n_groups, holding_period, **kwargs)
+        fdf = res.pop("_factor_df", None)
+        if fdf is not None:
+            fdf.to_parquet(factor_out_path, index=False)
+            res["_factor_df_path"] = factor_out_path
+        return res
+    finally:
+        disable_api_context()
+
+
 def _run_backtest_precomputed_in_process(market_df, n_groups, holding_period, cost_rate, precomputed_factor):
     from quantgpt.backtest import disable_api_context, enable_api_context, run_factor_backtest
     enable_api_context()

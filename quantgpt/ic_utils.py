@@ -98,18 +98,33 @@ def daily_pearson_ic(
 
 
 def group_rank(values: np.ndarray, codes: np.ndarray, method: str = "average") -> np.ndarray:
-    """组内秩（codes 需预先按组连续排列；等价 groupby(codes).rank(method)）。"""
+    """组内秩（向量化；等价 pandas groupby(codes).rank(method='average')）。
+
+    通过 (codes, values) 复合排序 + 等值游程求平均位次实现，避免逐组 scipy.rankdata。
+    """
     values = np.asarray(values, dtype="float64")
     codes = np.asarray(codes)
-    out = np.full(len(values), np.nan, dtype="float64")
-    order = np.argsort(codes, kind="stable")
+    n = len(values)
+    out = np.full(n, np.nan, dtype="float64")
+    if n == 0:
+        return out
+    nan_mask = np.isnan(values)
+    order = np.lexsort((values, codes))  # 主键 codes，次键 values
     cs = codes[order]
-    bounds = np.flatnonzero(np.diff(cs)) + 1
-    starts = np.concatenate(([0], bounds))
-    ends = np.concatenate((bounds, [len(cs)]))
-    for s, e in zip(starts, ends):
-        idx = order[s:e]
-        out[idx] = rankdata(values[idx], method=method)
+    vs = values[order]
+    starts = np.concatenate(([0], np.flatnonzero(np.diff(cs)) + 1))
+    ends = np.concatenate((starts[1:], [n]))
+    pos = np.arange(n) - np.repeat(starts, ends - starts)
+
+    same_val = np.zeros(n, dtype=bool)
+    if n > 1:
+        same_val[1:] = (vs[1:] == vs[:-1]) & (cs[1:] == cs[:-1])
+    run_start = np.flatnonzero(~same_val)
+    run_len = np.diff(np.append(run_start, n))
+    run_avg = pos[run_start] + (run_len - 1) / 2.0  # 0-based 平均位次
+    ranked = np.repeat(run_avg + 1.0, run_len)
+    out[order] = ranked
+    out[nan_mask] = np.nan
     return out
 
 
@@ -120,6 +135,56 @@ def ranked_spearman(codes: np.ndarray, fr: np.ndarray, rr: np.ndarray,
     n, cov, vf, vr = _moments(np.asarray(codes), np.asarray(fr, dtype="float64"),
                               np.asarray(rr, dtype="float64"))
     return _assemble(n, cov, vf, vr, dates, min_n, ret_const_zero)
+
+
+def forward_return_numpy(dr: np.ndarray, groups_sorted: np.ndarray, h: int) -> np.ndarray:
+    """组内 h 日前向收益（纯 numpy；groups_sorted 为已按组连续排列的组标签）。
+
+    等价 forward_return_by_group 的 pandas 实现（含 NaN 窗口规则）。
+    """
+    dr = np.asarray(dr, dtype="float64")
+    n = len(dr)
+    if n == 0:
+        return dr.copy()
+    nan = np.isnan(dr)
+    c = np.cumsum(np.where(nan, 0.0, dr))
+    cnt = np.cumsum((~nan).astype(np.int64))
+    gs = np.asarray(groups_sorted)
+    starts = np.concatenate(([0], np.flatnonzero(np.diff(gs)) + 1))
+    ends = np.concatenate((starts[1:], [n]))
+    sizes = ends - starts
+    size_rep = np.repeat(sizes, sizes)
+    pos = np.arange(n) - np.repeat(starts, sizes)
+    tgt_pos = pos + h
+    valid = tgt_pos < size_rep
+    tgt = np.arange(n) + h
+    tgt_c = np.clip(tgt, 0, n - 1)
+    total = np.where(valid, c[tgt_c] - c, np.nan)
+    cnt_diff = np.where(valid, cnt[tgt_c] - cnt, -10 ** 9)
+    return np.where(valid & (cnt_diff == h), total, np.nan)
+
+
+def spearman_ic_from_arrays(codes: np.ndarray, fv: np.ndarray, rv: np.ndarray,
+                            dates: np.ndarray, min_n: int = 5,
+                            ret_const_zero: bool = True,
+                            fr: np.ndarray | None = None,
+                            rr: np.ndarray | None = None) -> pd.Series:
+    """从裸数组直接算日度 Spearman IC（codes 可为稀疏/无序标签）。
+
+    fr/rr 可传入已按“组内秩(平均,NaN剔除)”预算好的秩数组以复用（行序须与 fv/rv 一致）。
+    """
+    codes = np.asarray(codes)
+    fv = np.asarray(fv, dtype="float64")
+    rv = np.asarray(rv, dtype="float64")
+    mask = ~(np.isnan(fv) | np.isnan(rv))
+    c = codes[mask]
+    if len(c) == 0:
+        return pd.Series(dtype=float)
+    uc, inv = np.unique(c, return_inverse=True)
+    fr_arr = group_rank(fv[mask], inv) if fr is None else np.asarray(fr, dtype="float64")[mask]
+    rr_arr = group_rank(rv[mask], inv) if rr is None else np.asarray(rr, dtype="float64")[mask]
+    return ranked_spearman(inv, fr_arr, rr_arr, np.asarray(dates)[uc], min_n=min_n,
+                           ret_const_zero=ret_const_zero)
 
 
 def forward_return_by_group(

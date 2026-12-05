@@ -85,7 +85,7 @@ class AdversarialValidator:
         )
 
     def test_label_permutation(self, n_perms: int = 50) -> AdvTestResult:
-        """Shuffle forward returns across stocks within each date.
+        """Shuffle forward returns across stocks within each date (vectorized).
 
         If the factor still shows significant IC after shuffling labels,
         it's likely overfitted to noise patterns rather than real signal.
@@ -103,13 +103,27 @@ class AdversarialValidator:
         sampled_dates = sorted(valid["trade_date"].unique())[::3]
         valid_sampled = valid[valid["trade_date"].isin(sampled_dates)]
 
+        from .ic_utils import group_rank, ranked_spearman
+        ds = valid_sampled["trade_date"]
+        dates_sorted = np.sort(pd.unique(ds))
+        codes, _ = pd.factorize(ds, sort=True)
+        order = np.argsort(codes, kind="stable")
+        cs = codes[order]
+        bounds = np.flatnonzero(np.diff(cs)) + 1
+        starts = np.concatenate(([0], bounds))
+        ends = np.concatenate((bounds, [len(cs)]))
+        fv = valid_sampled["factor_value"].to_numpy(dtype="float64")
+        rv = valid_sampled["fwd_ret"].to_numpy(dtype="float64")
+        fr = group_rank(fv, codes)
+        rr = group_rank(rv, codes)
+
         perm_ics = []
         for _ in range(n_perms):
-            shuffled = valid_sampled.copy()
-            shuffled["fwd_ret"] = shuffled.groupby("trade_date")["fwd_ret"].transform(
-                lambda s: rng.permutation(s.values)
-            )
-            pic = _daily_spearman_ic(shuffled)
+            rr_perm = rr.copy()
+            for s, e in zip(starts, ends):
+                idx = order[s:e]
+                rr_perm[idx] = rng.permutation(rr[idx])
+            pic = ranked_spearman(codes, fr, rr_perm, dates_sorted, min_n=5)
             if len(pic) > 0:
                 perm_ics.append(float(pic.mean()))
 
@@ -150,21 +164,39 @@ class AdversarialValidator:
         rng = np.random.RandomState(42)
         shuffle_ics = []
 
+        from .ic_utils import forward_return_numpy, spearman_ic_from_arrays
+        base = self.df.sort_values(["stock_code", "trade_date"]).reset_index(drop=True)
+        date_codes, dates_arr = pd.factorize(base["trade_date"], sort=True)
+        stocks = base["stock_code"].to_numpy()
+        stock_codes, _ = pd.factorize(stocks)
+        dr = base["daily_ret"].to_numpy(dtype="float64")
+        fv = base["factor_value"].to_numpy(dtype="float64")
+        n_dates = len(dates_arr)
+        # 块置换只移动整块，组内因子秩不随打乱改变（可复用，NaN 剔除不影响相对秩）
+        from .ic_utils import group_rank as _gr
+        fr_old = _gr(fv, date_codes)
+
         for _ in range(30):
             blocks = [dates[i * block_size:(i + 1) * block_size] for i in range(n_blocks)]
             rng.shuffle(blocks)
             new_date_order = [d for block in blocks for d in block]
-            date_map = dict(zip(dates[:len(new_date_order)], new_date_order))
-
-            shuffled = self.df[self.df["trade_date"].isin(date_map.keys())].copy()
-            shuffled["trade_date"] = shuffled["trade_date"].map(date_map)
-            shuffled = shuffled.sort_values(["stock_code", "trade_date"])
-
-            from .ic_utils import forward_return_by_group
-            shuffled["fwd_ret"] = forward_return_by_group(
-                shuffled, "daily_ret", "stock_code", self.holding_period)
-
-            sic = _daily_spearman_ic(shuffled)
+            k = len(new_date_order)
+            cmap_new = np.searchsorted(dates_arr, np.array(new_date_order, dtype=dates_arr.dtype))
+            m = np.full(n_dates, -1, dtype=np.int64)
+            m[:k] = cmap_new
+            ndc = m[date_codes]
+            mask = ndc >= 0
+            sidx = np.flatnonzero(mask)
+            ord_ = np.lexsort((ndc[sidx], stock_codes[sidx]))
+            take = sidx[ord_]
+            dr_t = dr[take]
+            fv_t = fv[take]
+            sc_t = stock_codes[take]
+            ndc_t = ndc[take]
+            fwd = forward_return_numpy(dr_t, sc_t, self.holding_period)
+            rr_t = _gr(fwd, ndc_t)
+            sic = spearman_ic_from_arrays(ndc_t, fv_t, fwd, dates_arr, min_n=5,
+                                          fr=fr_old[take], rr=rr_t)
             if len(sic) > 0:
                 shuffle_ics.append(abs(float(sic.mean())))
 
@@ -208,10 +240,27 @@ class AdversarialValidator:
         rng = np.random.RandomState(42)
         subset_ics = []
 
+        # 向量化：预转数组，逐 trial 仅做掩码+组内秩
+        base = self.df
+        stock_codes, uniq_stocks = pd.factorize(base["stock_code"].to_numpy())
+        id_of = {s: i for i, s in enumerate(uniq_stocks)}
+        date_codes, dates_arr = pd.factorize(base["trade_date"], sort=True)
+        fv = base["factor_value"].to_numpy(dtype="float64")
+        rv = base["fwd_ret"].to_numpy(dtype="float64")
+        base_valid = ~(np.isnan(fv) | np.isnan(rv))
+
+        from .ic_utils import group_rank, ranked_spearman
         for _ in range(n_trials):
             sampled_stocks = rng.choice(stocks, size=n_sample, replace=False)
-            subset = self.df[self.df["stock_code"].isin(sampled_stocks)]
-            sic = _daily_spearman_ic(subset)
+            sel = np.array([id_of[s] for s in sampled_stocks], dtype=np.int64)
+            m = base_valid & np.isin(stock_codes, sel)
+            if m.sum() == 0:
+                continue
+            cc = date_codes[m]
+            ucc, inv = np.unique(cc, return_inverse=True)
+            fr = group_rank(fv[m], inv)
+            rr = group_rank(rv[m], inv)
+            sic = ranked_spearman(inv, fr, rr, dates_arr[ucc], min_n=5)
             if len(sic) >= 10:
                 subset_ics.append(float(sic.mean()))
 
@@ -255,11 +304,23 @@ class AdversarialValidator:
             return AdvTestResult("噪声注入检验", False, {"error": "因子值无变异"})
 
         noise_ics = {}
+        # 向量化：r 侧秩只算一次，噪声只影响因子秩
+        from .ic_utils import group_rank, spearman_ic_from_arrays
+        valid_n = self.df.dropna(subset=["factor_value", "fwd_ret"])
+        valid_mask_n = self.df[["factor_value", "fwd_ret"]].notna().all(axis=1).to_numpy()
+        dn = valid_n["trade_date"]
+        dates_n = np.sort(pd.unique(dn))
+        codes_n, _ = pd.factorize(dn, sort=True)
+        ucn, invn = np.unique(codes_n, return_inverse=True)
+        rv_n = valid_n["fwd_ret"].to_numpy(dtype="float64")
+        rr_n = group_rank(rv_n, invn)
+        fv_n = valid_n["factor_value"].to_numpy(dtype="float64")
         for level in noise_levels:
-            noisy = self.df.copy()
-            noise = rng.normal(0, factor_std * level, size=len(noisy))
-            noisy["factor_value"] = noisy["factor_value"] + noise
-            nic = _daily_spearman_ic(noisy)
+            # 保持与原实现相同的 RNG 消耗顺序：噪声长度=整表行数(NaN 行也消耗)
+            noise_full = rng.normal(0, factor_std * level, size=len(self.df))
+            f_all = self.df["factor_value"].to_numpy(dtype="float64") + noise_full
+            f_noisy = f_all[valid_mask_n]
+            nic = spearman_ic_from_arrays(invn, f_noisy, rv_n, dates_n, min_n=5, rr=rr_n)
             if len(nic) > 0:
                 noise_ics[level] = abs(float(nic.mean()))
 

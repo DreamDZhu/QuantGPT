@@ -487,12 +487,10 @@ def _calc_per_group_turnover(
     Returns:
         Dict mapping group_id -> Series indexed by rebalance_date with turnover values.
     """
-    # Build holdings per (rebal_date, group)
+    # Build holdings per (rebal_date, group)（一次分组，避免对每个日期做全表布尔扫描）
     holdings: dict[tuple, set] = {}
-    for d in rebalance_dates:
-        for g in range(n_groups):
-            day_data = work[(work["_rebal_date"] == d) & (work["_group"] == g)]
-            holdings[(d, g)] = set(day_data["stock_code"].unique())
+    for (d, g), gdf in work.groupby(["_rebal_date", "_group"], sort=False):
+        holdings[(d, int(g))] = set(gdf["stock_code"].unique())
 
     sorted_dates = sorted(set(d for d, _ in holdings))
     result = {}

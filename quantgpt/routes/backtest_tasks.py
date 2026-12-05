@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 import traceback
@@ -44,7 +45,7 @@ from ..report import generate_report
 from ..schemas import validate_benchmark_value as _validate_bench_fn
 from ..schemas import validate_date_format as _validate_date_fn
 from ..schemas import validate_universe_value as _validate_univ_fn
-from ..task_executor import _run_backtest_in_process, get_executor
+from ..task_executor import _run_backtest_in_process, _run_backtest_from_file, get_executor
 from ..task_store import (
     MAX_ACTIVE_TASKS,
     MAX_DATE_RANGE_YEARS,
@@ -222,9 +223,15 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         check_cancelled(task_id)
         task["status"] = "backtesting"
         executor = get_executor()
+        # P3: 大 DataFrame 走 parquet 路径传递（进程池 pickle 大对象约 10s 开销）
+        tmp_dir = Path(__file__).resolve().parent.parent.parent / "data" / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        df_in = tmp_dir / f"bt_{task_id}_in.parquet"
+        fx_out = tmp_dir / f"bt_{task_id}_fx.parquet"
+        market_df.to_parquet(df_in, index=False)
         future = executor.submit_cpu_work(
-            _run_backtest_in_process,
-            market_df, expression, req.n_groups, req.holding_period,
+            _run_backtest_from_file,
+            str(df_in), expression, req.n_groups, req.holding_period, str(fx_out),
             neutralize_industry=req.neutralize_industry,
             neutralize_cap=req.neutralize_cap,
             trading_days_per_year=252,
@@ -236,6 +243,17 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 break
             except TimeoutError:
                 check_cancelled(task_id)
+
+        if "_factor_df_path" in result:
+            try:
+                result["_factor_df"] = pd.read_parquet(result.pop("_factor_df_path"))
+            except Exception as e:
+                logger.warning(f"[{task_id}] factor_df 回读失败: {e}")
+        for _p in (df_in, fx_out):
+            try:
+                _p.unlink(missing_ok=True)
+            except Exception:
+                pass
 
         check_cancelled(task_id)
         anti_overfit_result = None
@@ -277,20 +295,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         report_filename = Path(report_result["report_path"]).name
 
         interpretation = {}
-        try:
-            interpretation = _call_interpret_factor(
-                expression=expression,
-                prompt=req.prompt,
-                metrics=report_result["metrics"],
-                backtest_summary={
-                    "ic_mean": result.get("ic_mean", 0),
-                    "rank_ic_mean": result.get("rank_ic_mean", 0),
-                    "monotonicity_score": result["monotonicity_score"],
-                    "turnover": result.get("turnover", 0),
-                },
-            )
-        except Exception as e:
-            logger.warning(f"[{task_id}] interpretation failed: {e}")
+        # P3: AI 解读不再同步阻塞（远程 LLM 约 6s），改为任务完成后的后台线程补写
 
         ao_score_val = anti_overfit_result.get("score") if anti_overfit_result else None
         scoring = compute_factor_score(
@@ -390,6 +395,38 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 persist_task_to_db(task_id, user_id, task, report_filename)
             except Exception as e:
                 logger.error(f"[{task_id}] DB persist error: {e}")
+        # P3: AI 解读后台补写（不阻塞 completed；QUANTGPT_LLM_INTERPRET=off 可关闭）
+        if (task.get("status") == "completed" and report_filename
+                and os.environ.get("QUANTGPT_LLM_INTERPRET", "background").lower() != "off"):
+            _res_snapshot = task.get("result") or {}
+            _rating = (_res_snapshot.get("interpretation") or {})
+
+            def _bg_interpret():
+                try:
+                    bs = _res_snapshot.get("backtest_summary") or {}
+                    interp = _call_interpret_factor(
+                        expression=task.get("expression") or "",
+                        prompt=(task.get("params") or {}).get("prompt", ""),
+                        metrics=_res_snapshot.get("metrics", {}),
+                        backtest_summary={
+                            "ic_mean": bs.get("ic_mean", 0),
+                            "rank_ic_mean": bs.get("rank_ic_mean", 0),
+                            "monotonicity_score": bs.get("monotonicity_score", 0),
+                            "turnover": bs.get("turnover", 0),
+                        },
+                    )
+                    if _rating:
+                        interp["rating"] = _rating.get("rating")
+                        interp["rating_reason"] = _rating.get("rating_reason")
+                    cur = task.get("result") or {}
+                    cur["interpretation"] = interp
+                    task["result"] = cur
+                    persist_task_to_db(task_id, user_id, task, report_filename)
+                    logger.info(f"[{task_id}] interpretation 后台补写完成")
+                except Exception as e:
+                    logger.warning(f"[{task_id}] interpretation failed: {e}")
+
+            threading.Thread(target=_bg_interpret, daemon=True).start()
 
 
 @router.get("/api/v1/health", summary="健康检查")

@@ -37,19 +37,11 @@ def industry_neutralize(
     Returns:
         Neutralized factor values as Series.
     """
-    def _neutralize_date(group):
-        fv = group["factor_value"]
-        ind = group[industry_col]
-        # Subtract industry mean
-        ind_mean = fv.groupby(ind).transform("mean")
-        return fv - ind_mean
-
-    # FIX(2026-12-05): 与 cap_neutralize 同源缺陷 —— groupby.apply 按日期分组顺序返回，
-    # 调用方按原始行序赋值；行序非按日期排序（工程为股票优先）时结果整体错位。
-    out = pd.Series(np.nan, index=factor_df.index, dtype=float)
-    for _, g in factor_df.groupby("trade_date", sort=False):
-        out.loc[g.index] = _neutralize_date(g).values
-    return out
+    # 向量化（P3）：整表一次 groupby([date, industry]) 求均值并相减
+    fv = factor_df["factor_value"]
+    ind = factor_df[industry_col]
+    ind_mean = fv.groupby([factor_df["trade_date"], ind], sort=False).transform("mean")
+    return fv - ind_mean
 
 
 def cap_neutralize(
@@ -67,17 +59,36 @@ def cap_neutralize(
     Returns:
         Neutralized factor values as Series (regression residuals).
     """
-    def _neutralize_date(group):
-        fv = group["factor_value"].values.astype(float)
-        cap = group[cap_col].values.astype(float)
-        return _cap_residual(fv, cap, group.index)
-
-    # FIX(2026-12-05): groupby(...).apply 在只有 1 个日期时会退化成 DataFrame（长度 1），
-    # 导致 neutralize_factor 里 .values 长度不匹配。改为显式按组循环，索引严格对齐。
-    out = pd.Series(np.nan, index=factor_df.index, dtype=float)
-    for _, g in factor_df.groupby("trade_date", sort=False):
-        out.loc[g.index] = _neutralize_date(g).values
-    return out
+    # 向量化（P3）：按日分组闭式 OLS 残差（等价逐日 lstsq；<5 有效样本的组返回原值）
+    fv = pd.to_numeric(factor_df["factor_value"], errors="coerce")
+    cap = pd.to_numeric(factor_df[cap_col], errors="coerce")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_cap = np.log(np.where(cap.to_numpy() > 0, cap.to_numpy(), np.nan))
+    log_cap = pd.Series(log_cap, index=factor_df.index)
+    valid = ~(fv.isna() | log_cap.isna() | (log_cap == 0))
+    res = fv.copy()
+    if valid.any():
+        dates_valid = factor_df.loc[valid, "trade_date"]
+        codes = pd.factorize(dates_valid, sort=False)[0]
+        n = np.bincount(codes).astype("float64")
+        x = log_cap[valid].to_numpy(dtype="float64")
+        y = fv[valid].to_numpy(dtype="float64")
+        sx = np.bincount(codes, weights=x)
+        sy = np.bincount(codes, weights=y)
+        sxx = np.bincount(codes, weights=x * x)
+        sxy = np.bincount(codes, weights=x * y)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mx = sx / n
+            my = sy / n
+            sxx_c = sxx - sx * mx
+            sxy_c = sxy - sx * my
+            beta = np.where(sxx_c > 1e-12, sxy_c / np.where(sxx_c > 1e-12, sxx_c, 1.0), 0.0)
+            resid = y - (my[codes] + beta[codes] * (x - mx[codes]))
+        resid = np.where(n[codes] < 5, y, resid)
+        out = pd.Series(np.nan, index=factor_df.index, dtype=float)
+        out[valid] = resid
+        res = out
+    return res
 
 
 def _cap_residual(fv: np.ndarray, cap: np.ndarray, index) -> pd.Series:

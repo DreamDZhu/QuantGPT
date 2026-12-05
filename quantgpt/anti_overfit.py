@@ -203,19 +203,34 @@ class AntiOverfitDetector:
 
         real_ic = float(ic_series.mean())
 
-        # Permutation test: shuffle factor_value across stocks within each date
-        # Sample dates to limit computation (use every 5th date)
+        # 置换检验（向量化）：f 与 r 的秩各自预计算一次，置换只做组内位置重排
         perm_ics = []
         rng = np.random.RandomState(42)
         valid = self.df.dropna(subset=["factor_value", "fwd_ret"])
         sampled_dates = sorted(valid["trade_date"].unique())[::5]
-        valid_sampled = valid[valid["trade_date"].isin(sampled_dates)]
+        vs = valid[valid["trade_date"].isin(sampled_dates)]
+
+        from .ic_utils import group_rank, ranked_spearman
+        ds = vs["trade_date"]
+        dates_sorted = np.sort(pd.unique(ds))
+        codes, _ = pd.factorize(ds, sort=True)
+        uc, inv = np.unique(codes, return_inverse=True)
+        fv = vs["factor_value"].to_numpy(dtype="float64")
+        rv = vs["fwd_ret"].to_numpy(dtype="float64")
+        fr = group_rank(fv, inv)
+        rr = group_rank(rv, inv)
+        order = np.argsort(inv, kind="stable")
+        cso = inv[order]
+        bounds = np.flatnonzero(np.diff(cso)) + 1
+        starts = np.concatenate(([0], bounds))
+        ends = np.concatenate((bounds, [len(cso)]))
+
         for _ in range(n_permutations):
-            shuffled = valid_sampled.copy()
-            shuffled["factor_value"] = shuffled.groupby("trade_date")["factor_value"].transform(
-                lambda s: s.sample(frac=1, random_state=rng).values
-            )
-            perm_ic = self._calc_daily_ic(shuffled)
+            fr_perm = fr.copy()
+            for s_, e_ in zip(starts, ends):
+                idx = order[s_:e_]
+                fr_perm[idx] = fr[idx][rng.permutation(len(idx))]
+            perm_ic = ranked_spearman(inv, fr_perm, rr, dates_sorted, min_n=5)
             if len(perm_ic) > 0:
                 perm_ics.append(float(perm_ic.mean()))
 
