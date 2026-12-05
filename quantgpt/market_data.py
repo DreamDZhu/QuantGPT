@@ -19,6 +19,22 @@ from . import adata_backend
 
 logger = logging.getLogger(__name__)
 
+# ─── 镜像数据源（stockdb → parquet mirror，P1）───
+_MIRROR_DIR = Path(os.environ.get("QUANTGPT_MIRROR_DIR", r"G:/ptrade/data/mirror"))
+_PREFIX_EXCHANGE = {"6": "sh", "0": "sz", "3": "sz", "9": "bj", "1": "sz", "5": "sh"}
+
+
+def _mirror_file_path(stock_code: str) -> Path | None:
+    """'sh.600000' / '600000' → <mirror>/daily/sh_600000.parquet"""
+    code = str(stock_code).strip()
+    if "." in code:
+        ex, num = code.split(".", 1)
+    else:
+        num = code
+        ex = _PREFIX_EXCHANGE.get(num[:1], "sh")
+    num = num.zfill(6)
+    return _MIRROR_DIR / "daily" / f"{ex}_{num}.parquet"
+
 # Global lock for baostock — it only supports one session per process
 _bs_lock = threading.Lock()
 # baostock 跨进程会话锁（官方禁止并发连接，见 baostock_guard.py）
@@ -560,6 +576,72 @@ class MarketDataFetcher:
     # --- PLACEHOLDER_FETCH_STOCKS ---
 
     def fetch_stocks(
+        self,
+        stock_codes: list[str],
+        start_date: str,
+        end_date: str,
+    ) -> pd.DataFrame | None:
+        """数据源分发（QUANTGPT_DATA_SOURCE=mirror|legacy，默认 legacy 直至切换）。"""
+        source = os.environ.get("QUANTGPT_DATA_SOURCE", "legacy").strip().lower()
+        if source == "mirror":
+            return self._fetch_stocks_mirror(stock_codes, start_date, end_date)
+        return self._fetch_stocks_legacy(stock_codes, start_date, end_date)
+
+    # ---- mirror（stockdb 镜像）数据源 ----
+
+    def _fetch_stocks_mirror(self, stock_codes: list[str], start_date: str, end_date: str) -> pd.DataFrame | None:
+        """从 data/mirror/daily/*.parquet 读取；qfq 列按 QUANTGPT_PRICE_ADJ（默认 qfq）供因子使用。
+
+        QUANTGPT_OFFLINE=1（默认开启于切换后）时缺码只报告不联网；否则缺码回退 legacy 链路补拉。
+        """
+        adj = os.environ.get("QUANTGPT_PRICE_ADJ", "qfq").strip().lower()
+        offline = os.environ.get("QUANTGPT_OFFLINE", "0").strip() == "1"
+        s_int = int(pd.Timestamp(start_date).strftime("%Y%m%d"))
+        e_int = int(pd.Timestamp(end_date).strftime("%Y%m%d"))
+        frames: list[pd.DataFrame] = []
+        missing: list[str] = []
+        for code in stock_codes:
+            p = _mirror_file_path(code)
+            if p is None or not p.exists():
+                missing.append(code)
+                continue
+            try:
+                df = pd.read_parquet(p)
+            except Exception as e:
+                logger.warning(f"[mirror] 读取失败 {code}: {e}")
+                missing.append(code)
+                continue
+            df = df[(df["date"] >= s_int) & (df["date"] <= e_int)]
+            if len(df) == 0:
+                continue
+            out = pd.DataFrame({
+                "trade_date": pd.to_datetime(df["date"].astype(str), format="%Y%m%d"),
+                "stock_code": code,
+                "open": df["q_open"] if adj == "qfq" and "q_open" in df.columns else df["open"],
+                "high": df["q_high"] if adj == "qfq" and "q_high" in df.columns else df["high"],
+                "low": df["q_low"] if adj == "qfq" and "q_low" in df.columns else df["low"],
+                "close": df["q_close"] if adj == "qfq" and "q_close" in df.columns else df["close"],
+                "volume": df["volume"],
+                "amount": df["amount"],
+                "pct_change": df["pct_chg"],
+            })
+            for extra in ("turnover", "float_mv", "total_mv", "pe_ttm", "pb", "is_st"):
+                if extra in df.columns:
+                    out[extra] = df[extra].values
+            frames.append(out)
+        if missing:
+            logger.warning(f"[mirror] 缺码 {len(missing)} 只: {missing[:10]}{'...' if len(missing) > 10 else ''}")
+            if not offline:
+                logger.info(f"[mirror] 缺码回退 legacy 链路补拉 {len(missing)} 只")
+                legacy = self._fetch_stocks_legacy(missing, start_date, end_date)
+                if legacy is not None and len(legacy) > 0:
+                    frames.append(legacy)
+        if not frames:
+            return None
+        result = pd.concat(frames, ignore_index=True)
+        return result.sort_values(["stock_code", "trade_date"]).reset_index(drop=True)
+
+    def _fetch_stocks_legacy(
         self,
         stock_codes: list[str],
         start_date: str,

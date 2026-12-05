@@ -132,25 +132,32 @@ def neutralize_factor(
             logger.warning("Industry data not available, skipping industry neutralization")
 
     if market_cap:
-        # FIX(2026-12-05): 原实现用 close * volume —— 那是成交额，不是市值，
-        # 所谓"市值中性化"实际是按成交额中性化。现优先用行业表中的流通市值 nmc。
-        # 可用环境变量 QUANTGPT_CAP_SOURCE=amount 退回旧口径（便于 A/B）。
+        # FIX(2026-12-05): 原实现用 close * volume —— 那是成交额，不是市值。
+        # 口径优先级（QUANTGPT_CAP_SOURCE）：
+        #   auto(默认): 行情中的时变流通市值 float_mv → 行业表静态 nmc → 成交额兜底
+        #   mirror:     仅时变 float_mv（缺失过半则兜底成交额）
+        #   nmc / amount: 旧口径（A/B 对照用）
         import os
-        src = os.environ.get("QUANTGPT_CAP_SOURCE", "nmc").lower()
-        caps = _load_nmc_caps(work["stock_code"]) if src == "nmc" else None
+        src = os.environ.get("QUANTGPT_CAP_SOURCE", "auto").lower()
+        caps = None
+        src_used = None
+        if src in ("auto", "mirror") and "float_mv" in market_df.columns:
+            v = pd.to_numeric(market_df["float_mv"], errors="coerce")
+            v = v.where(v > 0)
+            if v.notna().mean() >= 0.5:
+                caps = pd.Series(v.values, index=work.index)
+                src_used = "float_mv(时变)"
+        if caps is None and src in ("auto", "nmc"):
+            caps = _load_nmc_caps(work["stock_code"])
+            src_used = "nmc(静态表)"
         if caps is not None and caps.notna().mean() >= 0.5:
             fill = caps.median()
             work["market_cap"] = caps.fillna(fill).values
-            logger.info("market_cap neutralization: nmc (coverage %.0f%%; 缺失按中位数填充)",
-                        100 * caps.notna().mean())
+            logger.info("market_cap neutralization: %s (coverage %.0f%%)",
+                        src_used, 100 * caps.notna().mean())
         else:
             work["market_cap"] = market_df["close"].values * market_df["volume"].values
-            if src == "nmc":
-                logger.warning("market_cap neutralization: nmc coverage %.0f%% < 50%%, "
-                               "FALLBACK to close*volume (=turnover, not market cap)",
-                               (100 * caps.notna().mean()) if caps is not None else 0)
-            else:
-                logger.info("market_cap neutralization: close*volume (QUANTGPT_CAP_SOURCE=%s, 旧口径)", src)
+            logger.warning("market_cap neutralization: FALLBACK to close*volume (=turnover) [src=%s]", src)
         work["factor_value"] = cap_neutralize(work).values
         work = work.drop(columns=["market_cap"])
 
@@ -188,14 +195,36 @@ def _load_nmc_caps(stock_codes: pd.Series) -> pd.Series | None:
 
 
 def get_industry_data(stock_codes: list) -> pd.DataFrame | None:
-    """Get industry classification for stocks from baostock.
+    """Industry classification for stocks.
 
-    Uses Shenwan Level-1 industry classification. Caches per month.
+    优先使用 stockdb 申万映射（data/industry/industry_sw.parquet，
+    export_industry.py 生成；QUANTGPT_INDUSTRY_SW=sw1|sw2|sw3，默认 sw1），
+    其次月度缓存表，最后 baostock。
     """
+    import os
+
     cache_dir = _PROJECT_ROOT / "data" / "industry"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Monthly cache
+    # 1) stockdb 申万行业（全市场覆盖，含三级）
+    sw_path = cache_dir / "industry_sw.parquet"
+    if sw_path.exists():
+        try:
+            sw = pd.read_parquet(sw_path)
+            level = os.environ.get("QUANTGPT_INDUSTRY_SW", "sw1").lower()
+            col = level if level in ("sw1", "sw2", "sw3") else "sw1"
+            if col in sw.columns and len(sw) > 100:
+                sw = sw[["stock_code", col]].rename(columns={col: "industry"}).copy()
+                sw["_k"] = sw["stock_code"].astype(str).str.replace(".", "", regex=False)
+                raw_map = {str(c).replace(".", ""): str(c) for c in stock_codes}
+                sw["stock_code"] = sw["_k"].map(raw_map)
+                out = sw.dropna(subset=["stock_code"])[["stock_code", "industry"]].reset_index(drop=True)
+                if len(out) > 0:
+                    return out
+        except Exception as e:
+            logger.warning(f"industry_sw 读取失败，回退月度表: {e}")
+
+    # 2) 月度缓存
     month_key = time.strftime("%Y-%m")
     cache_path = cache_dir / f"industry_{month_key}.parquet"
 
