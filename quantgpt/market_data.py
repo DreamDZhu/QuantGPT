@@ -795,17 +795,66 @@ class MarketDataFetcher:
 # --- PLACEHOLDER_BENCHMARK ---
 
 
+def _try_xingyao_benchmark(name: str, start_date: str | None, end_date: str | None) -> pd.Series | None:
+    """星耀基准指数日K（T3）；任何失败返回 None，让调用方回退旧链路。
+
+    - 不支持的基准（sz50/csi2000）与任何 BenchmarkServiceError/XingYaoError 都在这里吞掉。
+    - CACHE_ONLY / QUANTGPT_OFFLINE 下不联网，只读已有 data/benchmark_xingyao 缓存。
+    - 返回口径与旧链路一致：Series(index=trade_date, name=中文名)，首行 NaN 按旧口径 dropna。
+    """
+    try:
+        from . import benchmark_service  # 延迟 import：不依赖星耀可用
+    except Exception as e:  # pragma: no cover - 模块缺失/依赖异常
+        logger.warning(f"[xingyao] benchmark_service 不可用，回退旧基准链路: {e}")
+        return None
+
+    offline = CACHE_ONLY or os.environ.get("QUANTGPT_OFFLINE", "").lower() in ("1", "true", "yes")
+    try:
+        if offline:
+            frame = benchmark_service.load_cache(name)
+            if frame is None:
+                return None
+            frame = benchmark_service.trim(frame, start_date, end_date)
+        else:
+            frame = benchmark_service.get_benchmark(name, start_date, end_date)
+
+        if frame is None or len(frame) == 0:
+            return None
+        ret = frame.set_index("trade_date")["ret"].dropna()
+        if len(ret) == 0:
+            return None
+        ret.name = BENCHMARK_CODES.get(name, BENCHMARK_CODES["hs300"])["name"]
+        logger.info(f"[xingyao] 基准 {name}: {len(ret)} 天（{len(frame)} 根日线）")
+        return ret
+    except Exception as e:
+        logger.warning(f"[xingyao] 基准 {name} 获取失败，回退旧基准链路: {e}")
+        return None
+
+
 def fetch_benchmark_returns(
     benchmark: str = "hs300",
     start_date: str | None = None,
     end_date: str | None = None,
     cache_dir: str | None = None,
 ) -> pd.Series | None:
-    """Fetch benchmark index daily returns: cache → rqdatac → baostock."""
+    """Fetch benchmark index daily returns.
+
+    优先级：``adata`` 后端（显式配置时，旧行为不变）→ **星耀基准指数服务（T3，
+    quantgpt/benchmark_service.py，日K 分段拉取 + data/benchmark_xingyao 增量缓存）**
+    → 旧链路（``data/benchmark`` 缓存 → rqdatac → baostock）。
+
+    星耀不支持的基准（sz50/csi2000）、星耀失败或离线时，一律回退旧链路；
+    返回类型不变：``pd.Series``（index=trade_date，name=指数中文名，值=日收益，NaN 已 dropna）
+    或 ``None``。
+    """
     info = BENCHMARK_CODES.get(benchmark, BENCHMARK_CODES["hs300"])
     if adata_backend.is_enabled() and not CACHE_ONLY and start_date:
         resolved = benchmark if benchmark in BENCHMARK_CODES else "hs300"
         return adata_backend.fetch_benchmark_returns(resolved, info["name"], start_date, end_date)
+
+    xingyao_returns = _try_xingyao_benchmark(benchmark, start_date, end_date)
+    if xingyao_returns is not None:
+        return xingyao_returns
 
     cache_dir = cache_dir or str(_PROJECT_ROOT / "data" / "benchmark")
     os.makedirs(cache_dir, exist_ok=True)
