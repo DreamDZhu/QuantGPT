@@ -51,6 +51,11 @@ from ..schemas import validate_date_format as _validate_date_fn
 from ..schemas import validate_factor_research_start as _validate_min_start_fn
 from ..schemas import validate_universe_value as _validate_univ_fn
 from ..task_executor import _run_backtest_in_process, _run_backtest_from_file, get_executor
+from ..task_filters import (
+    apply_report_filters,
+    attach_report_summary,
+    parse_report_filters,
+)
 from ..task_store import (
     MAX_ACTIVE_TASKS,
     MAX_PROMPT_LENGTH,
@@ -679,12 +684,45 @@ async def list_tasks(
     session_id: str | None = Query(None, description="按会话 ID 过滤"),
     task_type: str | None = Query(None, description="按任务类型过滤: backtest / iteration / composite"),
     status: str | None = Query(None, description="按状态过滤: completed / failed / pending"),
-    rating: str | None = Query(None, description="按评级过滤: A / B / C / D"),
+    rating: str | None = Query(None, description="按评级过滤（旧参数，等价于 grade）: A / B / C / D"),
+    # T12：报告摘要与服务端过滤。数值口径与存储一致：
+    #   夏普/IC/ICIR 无量纲；年化、换手率、回撤幅度是小数（0.12 = 12%，0.5 = 50%）；评分 0-100。
+    # 空值 = 不限制；指标缺失的任务在启用该条件时被排除（不会当成 0）。非法参数 422。
+    grade: str | None = Query(None, description="按评级过滤: A / B / C / D"),
+    min_ls_sharpe: float | None = Query(None, description="多空夏普下限"),
+    max_ls_sharpe: float | None = Query(None, description="多空夏普上限"),
+    min_ls_annual: float | None = Query(None, description="多空年化下限（小数，0.1 = 10%）"),
+    max_ls_annual: float | None = Query(None, description="多空年化上限（小数）"),
+    min_ic: float | None = Query(None, description="IC 均值下限"),
+    max_ic: float | None = Query(None, description="IC 均值上限"),
+    min_ic_ir: float | None = Query(None, description="ICIR 下限"),
+    max_ic_ir: float | None = Query(None, description="ICIR 上限"),
+    max_turnover: float | None = Query(None, description="换手率上限（小数，0.5 = 50%）"),
+    max_drawdown: float | None = Query(None, description="最大回撤幅度上限（小数，0.2 = 20%）"),
+    min_score: float | None = Query(None, description="综合评分下限（0-100）"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     user_id = str(user.id)
     offset = (page - 1) * page_size
+
+    try:
+        report_filters = parse_report_filters({
+            "grade": grade if grade not in (None, "") else (rating or ""),
+            "min_ls_sharpe": min_ls_sharpe,
+            "max_ls_sharpe": max_ls_sharpe,
+            "min_ls_annual": min_ls_annual,
+            "max_ls_annual": max_ls_annual,
+            "min_ic": min_ic,
+            "max_ic": max_ic,
+            "min_ic_ir": min_ic_ir,
+            "max_ic_ir": max_ic_ir,
+            "max_turnover": max_turnover,
+            "max_drawdown": max_drawdown,
+            "min_score": min_score,
+        })
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     memory_tasks = []
     with tasks_lock:
@@ -700,11 +738,6 @@ async def list_tasks(
                         if t_status in ("completed", "failed"):
                             continue
                     elif t_status != status:
-                        continue
-                if rating is not None:
-                    r = t.get("result", {}) or {}
-                    t_rating = (r.get("interpretation", {}) or {}).get("rating") or (r.get("backtest_summary", {}) or {}).get("wq_rating", "")
-                    if t_rating != rating:
                         continue
                 safe = {k: v for k, v in t.items() if k not in ("user_id",)}
                 memory_tasks.append(safe)
@@ -744,11 +777,6 @@ async def list_tasks(
                 "completed_at": _ensure_utc(dt.updated_at).isoformat() if dt.status in ("completed", "failed", "cancelled", "iteration_completed") and dt.updated_at else None,
                 "duration_seconds": dur,
             }
-            if rating is not None:
-                r = task_dict.get("result", {}) or {}
-                t_rating = (r.get("interpretation", {}) or {}).get("rating") or (r.get("backtest_summary", {}) or {}).get("wq_rating", "")
-                if t_rating != rating:
-                    continue
             merged.append(task_dict)
 
     def _sort_key(t: dict) -> float:
@@ -763,9 +791,13 @@ async def list_tasks(
         return 0
 
     merged.sort(key=_sort_key, reverse=True)
+    # T12：报告过滤在分页之前作用于「内存 + 历史」合并后的全集，
+    # 所以 total / 页码与不带过滤时同一口径。
+    merged = apply_report_filters(merged, report_filters)
     total = len(merged)
     merged = merged[offset:offset + page_size]
-    return {"tasks": [sanitize_task_response(t) for t in merged], "page": page, "page_size": page_size, "total": total}
+    listed = [attach_report_summary(sanitize_task_response(t)) for t in merged]
+    return {"tasks": listed, "page": page, "page_size": page_size, "total": total}
 
 
 @router.get("/api/v1/tasks/{task_id}", summary="查询任务状态和结果")

@@ -202,6 +202,22 @@ export interface Session {
   updated_at: string | null;
 }
 
+export interface TaskReportSummary {
+  // T12：列表接口附带的报告摘要。缺失指标是 null，不会用 0 冒充。
+  // 单位与存储一致：ls_annual / turnover / max_drawdown 是小数（0.12 = 12%）。
+  ls_sharpe: number | null;
+  ls_annual: number | null;
+  ic_mean: number | null;
+  ic_ir: number | null;
+  turnover: number | null;
+  max_drawdown: number | null;
+  score: number | null;
+  grade: string | null;
+  status: string | null;
+  created_at: string | null;
+  expression: string | null;
+}
+
 export interface Task {
   task_id: string;
   status: TaskStatus;
@@ -216,4 +232,14 @@ export interface Task {
   candidates_done?: number;
   candidates_total?: number;
   selected_candidate_index?: number;
+  ls_sharpe?: number | null;
+  ls_annual?: number | null;
+  ic_mean?: number | null;
+  ic_ir?: number | null;
+  turnover?: number | null;
+  max_drawdown?: number | null;
+  score?: number | null;
+  grade?: string | null;
+  created_at?: string | null;
+  duration_seconds?: number | null;
 }

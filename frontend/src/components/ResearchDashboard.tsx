@@ -5,6 +5,15 @@ import { useLang } from "../contexts/LangContext";
 import { authFetch } from "../api/client";
 import { getReportUrl } from "../api/client";
 import { ApiError, saveFactorFromTask } from "../api/factorLibrary";
+import {
+  EMPTY_REPORT_FILTERS,
+  activeFilterCount,
+  badRangeLabelKeys,
+  formatNumber,
+  formatPercent,
+  reportFilterQuerySuffix,
+} from "../api/taskFilters";
+import type { ReportFilterKey, ReportFilterState } from "../api/taskFilters";
 import { categoryLabel } from "../utils/factorCategories";
 import RobustnessCard from "./RobustnessCard";
 import type { Task } from "../types/backtest";
@@ -20,6 +29,29 @@ interface Stats {
 
 type StatusFilter = "all" | "completed" | "failed" | "running";
 type RatingFilter = "all" | "A" | "B" | "C" | "D";
+
+// T12 第二行过滤器：区间(上下限) / 上限 / 下限。percent=true 表示界面按 % 问用户。
+interface MetricFilterSpec {
+  key: ReportFilterKey;
+  labelKey: string;
+  kind: "min" | "max";
+  percent?: boolean;
+  width: string;
+}
+
+const METRIC_FILTERS: MetricFilterSpec[] = [
+  { key: "minLsSharpe", labelKey: "m_ls_sharpe", kind: "min", width: "w-[104px]" },
+  { key: "maxLsSharpe", labelKey: "m_ls_sharpe", kind: "max", width: "w-[104px]" },
+  { key: "minLsAnnualPct", labelKey: "m_ls_annual", kind: "min", percent: true, width: "w-[104px]" },
+  { key: "maxLsAnnualPct", labelKey: "m_ls_annual", kind: "max", percent: true, width: "w-[104px]" },
+  { key: "minIc", labelKey: "m_ic", kind: "min", width: "w-[104px]" },
+  { key: "maxIc", labelKey: "m_ic", kind: "max", width: "w-[104px]" },
+  { key: "minIcIr", labelKey: "m_ic_ir", kind: "min", width: "w-[104px]" },
+  { key: "maxIcIr", labelKey: "m_ic_ir", kind: "max", width: "w-[104px]" },
+  { key: "maxTurnoverPct", labelKey: "m_turnover", kind: "max", percent: true, width: "w-[112px]" },
+  { key: "maxDrawdownPct", labelKey: "m_max_drawdown", kind: "max", percent: true, width: "w-[112px]" },
+  { key: "minScore", labelKey: "m_score", kind: "min", width: "w-[104px]" },
+];
 
 const IconTasks = () => (
   <svg className="w-5 h-5" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
@@ -72,6 +104,9 @@ export default function ResearchDashboard() {
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [ratingFilter, setRatingFilter] = useState<RatingFilter>("all");
+  // T12：报告指标过滤（空输入 = 不限制；指标缺失的任务会被服务端排除，不会当成 0）
+  const [reportFilters, setReportFilters] = useState<ReportFilterState>({ ...EMPTY_REPORT_FILTERS });
+  const [matchTotal, setMatchTotal] = useState<number | null>(null);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   // T11：任务详情里的「保存因子」按钮状态（成功 / 已存在 409 / 失败都要有提示）
   const [saveState, setSaveState] = useState<{ status: "idle" | "saving" | "ok" | "exists" | "err"; text: string }>({
@@ -88,20 +123,28 @@ export default function ResearchDashboard() {
   }, []);
 
   const loadTasks = useCallback(async () => {
+    // 下限 > 上限的区间不发请求（服务端同样会 422），界面直接给提示
+    if (badRangeLabelKeys(reportFilters).length > 0) return;
     try {
       let url = `/api/v1/tasks?page=${page}&page_size=${pageSize}`;
       if (statusFilter !== "all") url += `&status=${statusFilter}`;
-      if (ratingFilter !== "all") url += `&rating=${ratingFilter}`;
+      if (ratingFilter !== "all") url += `&grade=${ratingFilter}`;
+      url += reportFilterQuerySuffix(reportFilters);
       const res = await authFetch(url);
       if (res.ok) {
         const data = await res.json();
         setTasks(data.tasks || []);
+        setMatchTotal(typeof data.total === "number" ? data.total : (data.tasks || []).length);
       }
     } catch { /* ignore */ }
-  }, [page, statusFilter, ratingFilter]);
+  }, [page, statusFilter, ratingFilter, reportFilters]);
 
   useEffect(() => { loadStats(); }, [loadStats]);
-  useEffect(() => { loadTasks(); }, [loadTasks]);
+  // 输入即生效（350ms 去抖：一次输入一串数字不要发一串请求）
+  useEffect(() => {
+    const timer = setTimeout(() => { void loadTasks(); }, 350);
+    return () => clearTimeout(timer);
+  }, [loadTasks]);
 
   const hasActiveTasks = tasks.some((t) => t.status !== "completed" && t.status !== "failed");
   useEffect(() => {
@@ -134,6 +177,19 @@ export default function ResearchDashboard() {
 
   const handleFilterChange = (f: StatusFilter) => { setStatusFilter(f); setPage(1); };
   const handleRatingFilter = (r: RatingFilter) => { setRatingFilter(r); setPage(1); };
+  const handleMetricFilter = (key: ReportFilterKey, value: string) => {
+    setReportFilters((prev) => ({ ...prev, [key]: value }));
+    setPage(1);
+  };
+  const resetAllFilters = () => {
+    setReportFilters({ ...EMPTY_REPORT_FILTERS });
+    setStatusFilter("all");
+    setRatingFilter("all");
+    setPage(1);
+  };
+  const activeMetricFilterCount = activeFilterCount(reportFilters);
+  const badRangeLabels = badRangeLabelKeys(reportFilters).map((key) => t(key));
+  const filtersActive = activeMetricFilterCount > 0 || statusFilter !== "all" || ratingFilter !== "all";
 
   const surface = isDark ? "bg-[#0d1117]" : "bg-white";
   const surfaceAlt = isDark ? "bg-[#161b22]" : "bg-gray-50/80";
@@ -210,6 +266,19 @@ export default function ResearchDashboard() {
   const getPrompt = (task: Task) => (task.params as unknown as Record<string, unknown>)?.prompt as string || task.result?.llm?.prompt || "—";
   const getTag = (task: Task) => (task.params as unknown as Record<string, unknown>)?.tag as string || "";
   const getRating = (task: Task) => task.result?.interpretation?.rating || (task.result?.backtest_summary as unknown as Record<string, unknown>)?.wq_rating as string || "";
+  // T12：列表里的报告指标。null 一律显示 —（不显示 0，避免把「没有指标」读成「指标为 0」）
+  const metricText = (value: string | null) => value === null
+    ? <span className={textMuted}>—</span>
+    : <span className={`font-mono text-xs tabular-nums ${textSecondary}`}>{value}</span>;
+  const taskMetrics = (task: Task) => [
+    metricText(formatNumber(task.ls_sharpe, 2)),
+    metricText(formatPercent(task.ls_annual, 1)),
+    metricText(formatNumber(task.ic_mean, 4)),
+    metricText(formatNumber(task.ic_ir, 2)),
+    metricText(formatPercent(task.turnover, 1)),
+    metricText(formatPercent(task.max_drawdown, 1)),
+    metricText(formatNumber(task.score, 1)),
+  ];
 
   const thClass = `text-left px-6 py-3.5 text-xs font-semibold uppercase tracking-wider ${isDark ? "text-gray-500" : "text-gray-400"}`;
   const thCenter = `text-center px-5 py-3.5 text-xs font-semibold uppercase tracking-wider ${isDark ? "text-gray-500" : "text-gray-400"}`;
@@ -320,6 +389,72 @@ export default function ResearchDashboard() {
         ))}
       </div>
 
+      {/* T12 第二行：报告指标过滤（区间 / 上限 / 下限）。空输入 = 不限制。 */}
+      <div className={`rounded-lg border ${border} ${surface} px-3 py-2.5`}>
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2">
+            <span className={`text-xs font-semibold uppercase tracking-wider ${textMuted}`}>{t("filter_metrics")}</span>
+            {activeMetricFilterCount > 0 && (
+              <span className={`px-2 py-0.5 rounded-md text-[11px] font-mono ${isDark ? "bg-blue-500/15 text-blue-400" : "bg-blue-50 text-blue-700"}`}>
+                {activeMetricFilterCount}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className={`text-xs font-mono tabular-nums ${textMuted}`} data-testid="filter-hits">
+              {t("filter_hits")} <span className={`font-semibold ${textPrimary}`}>{matchTotal ?? "—"}</span>
+              {" / "}
+              {t("filter_total")} <span className={`font-semibold ${textPrimary}`}>{stats?.total ?? "—"}</span>
+            </span>
+            <select
+              value={statusFilter}
+              onChange={(e) => handleFilterChange(e.target.value as StatusFilter)}
+              aria-label={t("filter_status_label")}
+              className={`px-2 py-1.5 rounded-md border text-xs font-medium ${border} ${surfaceAlt} ${textPrimary}`}
+            >
+              <option value="all">{t("filter_status_all")}</option>
+              <option value="completed">{t("filter_completed")}</option>
+              <option value="running">{t("filter_running")}</option>
+              <option value="failed">{t("filter_failed")}</option>
+            </select>
+            <button
+              onClick={resetAllFilters}
+              disabled={!filtersActive}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${!filtersActive ? "opacity-30 cursor-not-allowed" : isDark ? "text-gray-300 hover:bg-[#1c2128]" : "text-gray-600 hover:bg-gray-100"}`}
+            >
+              {t("reset")}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-end gap-2 flex-wrap mt-2.5">
+          {METRIC_FILTERS.map((spec) => (
+            <label key={spec.key} className="flex flex-col gap-1">
+              <span className={`text-[11px] font-medium whitespace-nowrap ${textSecondary}`}>
+                {t(spec.labelKey)} {spec.kind === "min" ? t("filter_min_prefix") : t("filter_max_prefix")}
+                {spec.percent ? ` ${t("filter_unit_pct")}` : ""}
+              </span>
+              <input
+                type="number"
+                step="any"
+                inputMode="decimal"
+                value={reportFilters[spec.key]}
+                onChange={(e) => handleMetricFilter(spec.key, e.target.value)}
+                placeholder={t("filter_no_limit")}
+                data-testid={`filter-${spec.key}`}
+                className={`${spec.width} px-2 py-1.5 rounded-md border text-xs font-mono tabular-nums ${border} ${surfaceAlt} ${textPrimary}`}
+              />
+            </label>
+          ))}
+        </div>
+
+        {badRangeLabels.length > 0 && (
+          <p className="mt-2 text-xs text-red-500">
+            {badRangeLabels.map((label) => t("filter_bad_range").replace("%LABEL%", label)).join("　")}
+          </p>
+        )}
+      </div>
+
       {/* Table */}
       <div className={`rounded-lg border overflow-hidden ${border} ${surface}`}>
         <div className="overflow-x-auto">
@@ -331,6 +466,13 @@ export default function ResearchDashboard() {
                 <th className={thClass}>{t("col_expression")}</th>
                 <th className={thCenter}>{t("col_tag")}</th>
                 <th className={thCenter}>{t("col_grade")}</th>
+                <th className={thCenter}>{t("m_ls_sharpe")}</th>
+                <th className={thCenter}>{t("m_ls_annual")}</th>
+                <th className={thCenter}>{t("m_ic")}</th>
+                <th className={thCenter}>{t("m_ic_ir")}</th>
+                <th className={thCenter}>{t("m_turnover")}</th>
+                <th className={thCenter}>{t("m_max_drawdown")}</th>
+                <th className={thCenter}>{t("m_score")}</th>
                 <th className={thCenter}>{t("col_status")}</th>
                 <th className={thCenter}>{t("col_duration")}</th>
                 <th className={thCenter}>{t("col_timestamp")}</th>
@@ -338,7 +480,7 @@ export default function ResearchDashboard() {
             </thead>
             <tbody className={isDark ? "divide-y divide-[#21262d]" : "divide-y divide-gray-100"}>
               {tasks.length === 0 && (
-                <tr><td colSpan={8} className={`text-center py-20 ${textMuted}`}>
+                <tr><td colSpan={15} className={`text-center py-20 ${textMuted}`}>
                   <div className="flex flex-col items-center gap-2">
                     <IconBrain />
                     <span className="text-sm">{t("no_tasks")}</span>
@@ -348,6 +490,7 @@ export default function ResearchDashboard() {
               {tasks.map((task) => {
                 const rating = getRating(task);
                 const expression = getExpression(task);
+                const metrics = taskMetrics(task);
                 return (
                   <tr
                     key={task.task_id}
@@ -371,6 +514,9 @@ export default function ResearchDashboard() {
                         <span className={textMuted}>-</span>
                       )}
                     </td>
+                    {metrics.map((cell, index) => (
+                      <td key={index} className="px-3 py-4 text-center whitespace-nowrap">{cell}</td>
+                    ))}
                     <td className="px-5 py-4 text-center whitespace-nowrap">{statusBadge(task.status)}</td>
                     <td className={`px-5 py-4 text-center font-mono text-sm tabular-nums ${textMuted} whitespace-nowrap`}>{formatDuration(task)}</td>
                     <td className={`px-5 py-4 text-center font-mono text-sm tabular-nums ${textMuted} whitespace-nowrap`}>{formatTime(task)}</td>
