@@ -11,9 +11,11 @@
 - 期次字段：income/balance_sheet/cash_flow 用 ``REPORTING_PERIOD``（YYYYMMDD，期末）；
   dividend 用 ``REPORT_PERIOD``。公告日字段统一为 ``ANN_DATE``（YYYYMMDD；
   ``ACTUAL_ANN_DATE`` 与之相同）。PIT 一律用 ANN_DATE，禁止按报告期期末对齐。
-- 报表变体：``STATEMENT_TYPE=1 & REPORT_TYPE=1 & IS_CALCULATION=0`` 为合并报表实际数
-  （实测 600519 2024Q1：ANN 20240427，TOT_OPERA_REV=46484738134.23）；
-  ST∈{2,3,4} 与 RT∈{2,3,4} 是单季/调整/预告变体，派生层全部过滤。
+- 报表口径：``STATEMENT_TYPE=1 & IS_CALCULATION=0`` 为合并报表累计实际数；
+  ``REPORT_TYPE`` 是**报告类型**（1=一季报 2=中报 3=三季报 4=年报），不是变体，
+  必须保留全部四种，否则只剩每年 0331。ST∈{2,3,4,6,9,51} 与 IS_CALCULATION≠0 是
+  单季/调整等重复变体，派生层全部过滤（实测 600519：ST=1&calc=0 → 104 个期次，
+  2024 年 0331/0630/0930/1231 齐全且无重复）。
 - 行自带 ``code``（6 位）与 ``MARKET_CODE``（``600519.SH``）。
 - ``GET /v1/calendar?start&end`` → ``{days:[YYYYMMDD int], n, market}``。
 - 股本口径实测自洽：``NET_PRO_EXCL_MIN_INT_INC / CAP_STOCK ≈ BASIC_EPS``
@@ -272,12 +274,22 @@ def _code_of_row(row: Mapping[str, Any]) -> str | None:
 
 
 def _valid_variant(row: Mapping[str, Any]) -> bool:
-    """合并报表实际数：STATEMENT_TYPE=1 & REPORT_TYPE=1 & IS_CALCULATION∈(0, None)。"""
+    """合并报表累计实际数：STATEMENT_TYPE=1 & IS_CALCULATION∈(0, None)。
+
+    ``REPORT_TYPE`` 是报告类型（1=一季报 2=中报 3=三季报 4=年报），不是变体；
+    过滤它会丢掉中报/三季报/年报（历史 bug：只剩每年 0331）。
+    """
     try:
         st = int(float(row.get("STATEMENT_TYPE")))
-        rt = int(float(row.get("REPORT_TYPE")))
     except (TypeError, ValueError):
         return False
+    rt = row.get("REPORT_TYPE")
+    if rt is not None:
+        try:
+            if int(float(rt)) not in (1, 2, 3, 4):
+                return False
+        except (TypeError, ValueError):
+            return False
     calc = row.get("IS_CALCULATION")
     if calc is not None:
         try:
@@ -285,7 +297,7 @@ def _valid_variant(row: Mapping[str, Any]) -> bool:
                 return False
         except (TypeError, ValueError):
             return False
-    return st == 1 and rt == 1
+    return st == 1
 
 
 def _numeric(value: Any) -> float:

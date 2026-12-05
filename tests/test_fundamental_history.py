@@ -640,3 +640,23 @@ def test_pull_statements_defaults_to_server_side_read(xy_cache_dir):
                        codes=["600001"], batch=10, resume=False, client=client2,
                        is_local=True)
     assert client2.calls_for("income")[0].get("is_local") is True
+
+
+def test_valid_variant_keeps_all_report_types(xy_cache_dir):
+    """REPORT_TYPE 是报告类型(1/2/3/4)而非变体：中报/三季报/年报必须保留。
+
+    历史 bug：只留 rt=1 → 每年只剩 0331，季度面板被退化成"年频"。
+    """
+    rows = [
+        inc_row("600001", "20240331", "20240425", 100, 60, 20, 20, 20, rt=1),
+        inc_row("600001", "20240630", "20240820", 210, 120, 45, 45, 45, rt=2),
+        inc_row("600001", "20240930", "20241025", 330, 190, 70, 70, 70, rt=3),
+        inc_row("600001", "20241231", "20250420", 460, 260, 100, 100, 100, rt=4),
+    ]
+    resp_rows = resp("income", rows)
+    client = FakeXY({"income": [resp_rows]})
+    fh.pull_statements(["income"], start="20240101", end="20251231",
+                       codes=["600001"], batch=10, resume=False, client=client)
+    df = fh.load_statements(tables=["income"])["income"]
+    got = sorted(df[df["code"] == "600001"]["REPORTING_PERIOD"].astype(str))
+    assert got == ["20240331", "20240630", "20240930", "20241231"]
