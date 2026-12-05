@@ -229,15 +229,52 @@ def get_universe(name: str, date: str | None = None) -> list[str]:
     """Return stock code list for a named universe.
 
     Supports: small_scale (static), hs300, csi500/zz500, csi1000, csi2000.
-    Uses rqdatac as primary source, baostock as fallback.
+    优先：星耀时点成分（T2，quantgpt/universe_service.py，按 INDATE/OUTDATE 复任
+    意历史时点的成分）；星耀无缓存、返回 None 或抛错时，回退旧逻辑
+    （月份文件缓存 → rqdatac → baostock），旧行为不变。
     """
     if name in UNIVERSES:
         return UNIVERSES[name]
 
     if name in ("hs300", "csi500", "zz500", "csi1000", "csi2000"):
+        codes = _try_xingyao_universe(name, date)
+        if codes:
+            return codes
         return _fetch_index_constituents(name, date)
 
     raise ValueError(f"Unknown universe: {name}. Available: {list(UNIVERSES.keys()) + ['hs300', 'csi500', 'zz500', 'csi1000', 'csi2000']}")
+
+
+def _try_xingyao_universe(name: str, date: str | None) -> list[str] | None:
+    """星耀时点成分；任何失败（含返回 None）都返回 None，让调用方回退旧数据源。
+
+    缓存表缺失时先 refresh 一次（联网一次、落 parquet、之后纯本地）。
+    CACHE_ONLY / QUANTGPT_OFFLINE 下不联网，只读已有缓存。
+    """
+    try:
+        from . import universe_service  # 延迟 import：不依赖星耀可用
+    except Exception as e:  # pragma: no cover - 模块缺失/依赖异常
+        logger.warning(f"[xingyao] universe_service 不可用，回退旧数据源: {e}")
+        return None
+
+    try:
+        codes = universe_service.members(name, date)
+        if codes:
+            logger.info(f"[xingyao] {name}@{date or 'today'} 时点成分: {len(codes)} 只")
+            return codes
+
+        if CACHE_ONLY or os.environ.get("QUANTGPT_OFFLINE", "").lower() in ("1", "true", "yes"):
+            return None
+        if universe_service.refresh(name):
+            codes = universe_service.members(name, date)
+            if codes:
+                logger.info(f"[xingyao] {name}@{date or 'today'} 时点成分(refresh 后): {len(codes)} 只")
+                return codes
+        return None
+    except Exception as e:
+        logger.warning(f"[xingyao] {name}@{date or 'today'} 成分获取失败，回退旧数据源: {e}")
+        return None
+
 
 
 def _fetch_index_constituents(name: str, date: str | None = None) -> list[str]:
