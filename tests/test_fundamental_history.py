@@ -289,11 +289,12 @@ def test_pull_validates_row_count_and_required_columns(tmp_path) -> None:
         fh.pull_statements(["income"], start="20140101", end="20240531", resume=False,
                            codes=CODES_ALL, client=bad2, sleep=lambda s: None)
     assert len(pd.read_parquet(fh.financial_table_path("income"))) == len(income_rows)
-    # truncated=true → 拒写
+    # truncated=true → 自适应拆批（不再整表中止；子批无数据时行数不变）
     bad3 = FakeXY(script={"income": [resp("income", income_rows.to_dict("records"), truncated=True)]})
-    with pytest.raises(FundamentalHistoryError):
-        fh.pull_statements(["income"], start="20140101", end="20240531", resume=False,
-                           codes=CODES_ALL, client=bad3, sleep=lambda s: None)
+    stats3 = fh.pull_statements(["income"], start="20140101", end="20240531", resume=False,
+                                codes=CODES_ALL, client=bad3, sleep=lambda s: None)
+    assert stats3["tables"]["income"]["batches_ok"] == 2  # 5 码拆成 2+3
+    assert len(pd.read_parquet(fh.financial_table_path("income"))) == len(income_rows)
 
 
 def test_pull_drops_rows_with_bad_ann_date_keeps_good_rows(tmp_path) -> None:
