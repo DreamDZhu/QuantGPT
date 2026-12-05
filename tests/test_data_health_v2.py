@@ -574,3 +574,35 @@ def test_probe_real_paths_all_endpoints_200():
     assert diff_alias.status_code == 200
     assert diff_alias.json()["deprecated"] is True
     assert "market2" not in json.dumps(diff_alias.json())
+
+
+def test_compare_excludes_funds_by_default(full, monkeypatch):
+    """对账默认只含股票(0/3/6/9)：基金/转债 amount 口径不同，会污染统计。"""
+    pd.DataFrame({
+        "date": [COMPARE_DATE], "code": [159915], "close": [1.0],
+        "volume": [1_000_000.0], "amount": [1_000_000.0],
+    }).to_parquet(dh.MIRROR / "daily" / "sz_159915.parquet", index=False)
+
+    class XY:
+        def kline(self, codes, period, start=None, end=None, source="db", **kw):
+            rows = []
+            for c in codes:
+                if c in CODES:
+                    i = CODES.index(c)
+                    rows.append({"code": c, "close": MIRROR_CLOSE * (1 + CLOSE_REL[i]),
+                                 "volume": MIRROR_VOLUME, "amount": MIRROR_AMOUNT})
+                elif c == "159915":
+                    rows.append({"code": c, "close": 1.0, "volume": 1_000_000.0, "amount": 1_000_000_000.0})
+            return {"rows": rows}
+
+    monkeypatch.setattr(dh, "_xy_client", lambda *a, **k: XY())
+    dh._compare_cache.update(ts=0.0, data=None, key=None)
+    b = client().get(f"/api/v1/data-health/compare?date={COMPARE_DATE}&sample=50").json()
+    assert b["universe"] == "stocks" and b["codes_requested"] == 5
+    assert all(w["code"] != "159915" for w in b["worst"])
+
+    dh._compare_cache.update(ts=0.0, data=None, key=None)
+    b2 = client().get(
+        f"/api/v1/data-health/compare?date={COMPARE_DATE}&sample=50&include_all=true").json()
+    assert b2["universe"] == "all" and b2["codes_requested"] == 6
+    assert any(w["code"] == "159915" for w in b2["worst"])

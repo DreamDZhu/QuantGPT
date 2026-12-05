@@ -766,7 +766,7 @@ def _rel_diff(value: Any, base: Any, floor: float) -> float | None:
     return round(abs(xingyao_value - mirror_value) / max(abs(mirror_value), floor), 8)
 
 
-def _compare_impl(target: int | None, sample: int) -> dict:
+def _compare_impl(target: int | None, sample: int, include_all: bool = False) -> dict:
     if target is None:
         return _unavailable("未指定 date，且镜像 meta 没有 latest（无法确定对账日）")
     daily_dir = MIRROR / "daily"
@@ -776,6 +776,10 @@ def _compare_impl(target: int | None, sample: int) -> dict:
         files = sorted(p for p in daily_dir.glob("*.parquet") if "_" in p.stem)
     except Exception as exc:
         return _unavailable(f"镜像 daily 目录不可读: {type(exc).__name__}", target)
+    if not include_all:
+        # 默认只对账股票（0/3/6/9）：基金/转债的 amount 口径与股票不一致（实测差异可达 10 万 %），
+        # 混入会污染对账统计；需要时显式 include_all=true。
+        files = [p for p in files if p.stem.split("_", 1)[1][:1] in ("0", "3", "6", "9")]
     if not files:
         return _unavailable(f"镜像 daily 目录为空: {daily_dir}", target)
 
@@ -855,6 +859,7 @@ def _compare_impl(target: int | None, sample: int) -> dict:
         "skipped": {"no_xingyao_row": no_xingyao, "no_mirror_row": no_mirror},
         "close": _stats(close_rel), "volume": _stats(volume_rel), "amount": _stats(amount_rel),
         "worst": worst[:10], "worst_rank_basis": "max(close_rel, volume_rel, amount_rel)",
+        "universe": "all" if include_all else "stocks",
         "flagged_over_1pct": sum(1 for item in worst if item["max_rel"] > 0.01),
         "tolerance_note": "两侧都不复权，正常应≈0；>1% 需查（星耀日K 仅 source=sdk，深度约 2013 起）",
         "ttl_seconds": _COMPARE_TTL, "cached": False, "generated_at": time.time(),
@@ -863,18 +868,19 @@ def _compare_impl(target: int | None, sample: int) -> dict:
 
 @router.get("/compare", summary="星耀日K vs stockdb 镜像 抽样对账")
 def compare(date: str | None = Query(None, description="对账日 YYYYMMDD（默认取镜像最新交易日）"),
-            sample: int = Query(120, ge=1, le=500), refresh: bool = False):
+            sample: int = Query(120, ge=1, le=500), refresh: bool = False,
+            include_all: bool = Query(False, description="含基金/转债（默认仅股票 0/3/6/9）")):
     if date and _compact_date(date) is None:
         return _unavailable("date 需为 YYYYMMDD（8 位）", None, error="date 需为 YYYYMMDD（8 位）")
     target = _compact_date(date) if date else _mirror_latest_date()
     now = time.time()
-    key = f"{target}:{sample}"
+    key = f"{target}:{sample}:{int(include_all)}"
     if not refresh and _compare_cache["data"] is not None and _compare_cache.get("key") == key \
             and now - _compare_cache["ts"] < _COMPARE_TTL:
         return {**_compare_cache["data"], "cached": True,
                 "cache_age_seconds": round(now - _compare_cache["ts"], 1)}
 
-    data_out = _compare_impl(target, sample)
+    data_out = _compare_impl(target, sample, include_all=include_all)
     _compare_cache.update(ts=now, data=data_out, key=key)
     return data_out
 
@@ -905,8 +911,10 @@ def _legacy_diff_shape(body: dict) -> dict:
 
 @router.get("/diff", summary="[已废弃] 旧多源对账端点，现为 /compare 的别名")
 def diff(date: str | None = Query(None), sample: int = Query(120, ge=1, le=500),
-         days: int = Query(250, ge=1, le=2000), refresh: bool = False):
-    body = _legacy_diff_shape(dict(compare(date=date, sample=sample, refresh=refresh)))
+         days: int = Query(250, ge=1, le=2000), refresh: bool = False,
+         include_all: bool = Query(False)):
+    body = _legacy_diff_shape(dict(compare(date=date, sample=sample, refresh=refresh,
+                                           include_all=include_all)))
     body["deprecated"] = True
     body["alias_of"] = "/api/v1/data-health/compare"
     body["superseded_note"] = (
