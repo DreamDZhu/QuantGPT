@@ -22,7 +22,7 @@
   （600519 2024Q1: 19.157 vs 19.16）→ BPS = 归母权益 / CAP_STOCK 同口径可用。
 - 比率一律小数口径（0.519 = 51.9%），本层绝不乘 100。
 
-字段映射（逻辑名 → 实测列，第一个命中即用；FIELD_MAP 是测试夹具固化对象）::
+- 字段映射（逻辑名 → 实测列候选，**逐行取第一个非空**；FIELD_MAP 是测试夹具固化对象）::
 
     income:        revenue=OPERA_REV|TOT_OPERA_REV  cogs=LESS_OPERA_COST|TOT_OPERA_COST
                    op_profit=OPERA_PROFIT  np_excl=NET_PRO_EXCL_MIN_INT_INC
@@ -317,6 +317,23 @@ def _pick_column(frame: pd.DataFrame, aliases: Iterable[str]) -> str | None:
         if alias in frame.columns:
             return alias
     return None
+
+
+def _coalesce_numeric(frame: pd.DataFrame, aliases: Iterable[str]) -> pd.Series:
+    """逐行取候选列的第一个非空数值（而不是只看第一个存在的列）。
+
+    实测：应收字段 `ACC_RECEIVABLES` 仅 0.9% 非空、`ACC_RECEIVABLE` 97.1%；
+    旧实现只取第一个存在的列，导致 receivables_turnover 全空。
+    """
+    present = [a for a in aliases if a in frame.columns]
+    if not present:
+        return pd.Series(np.nan, index=frame.index, dtype="float64")
+    out = pd.to_numeric(frame[present[0]], errors="coerce")
+    for alias in present[1:]:
+        if out.notna().all():
+            break
+        out = out.fillna(pd.to_numeric(frame[alias], errors="coerce"))
+    return out
 
 
 def _require_yyyymmd(value: Any, what: str) -> int:
@@ -651,8 +668,7 @@ def _prepare_statement_frame(table: str, frame: pd.DataFrame) -> pd.DataFrame | 
         mask = frame.apply(_valid_variant, axis=1)
         work = work[mask.to_numpy()]
     for logical, aliases in FIELD_MAP[table].items():
-        col = _pick_column(frame, aliases)
-        work[logical] = pd.to_numeric(frame[col], errors="coerce") if col else np.nan
+        work[logical] = _coalesce_numeric(frame, aliases)
     if table == "balance_sheet":
         # 归母权益 fallback：EXCL → INCL - MINORITY → INCL（实测部分期 EXCL 为空）
         excl, incl, minority = work["equity_excl"], work["equity_incl"], work["minority"]
@@ -884,6 +900,9 @@ def derive_indicators(stmt_dfs: Mapping[str, pd.DataFrame], industry_df: Any = N
             for drow in div_rows[div_key]:
                 per = num(drow, "per_share")
                 base = num(drow, "base_share")
+                if not np.isfinite(base):
+                    # 分红表基数缺失（实测仅 40.5% 非空）→ 用同报告期资产负债表 CAP_STOCK 兜底
+                    base = num(bsk.get(code, {}).get(str(getattr(drow, "period", "") or "")), "shares")
                 if np.isfinite(per):
                     dps_total += per
                     if np.isfinite(base):

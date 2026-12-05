@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import numpy as np
 import pytest
 
 from quantgpt import fundamental_history as fh
@@ -660,3 +661,39 @@ def test_valid_variant_keeps_all_report_types(xy_cache_dir):
     df = fh.load_statements(tables=["income"])["income"]
     got = sorted(df[df["code"] == "600001"]["REPORTING_PERIOD"].astype(str))
     assert got == ["20240331", "20240630", "20240930", "20241231"]
+
+
+def test_coalesce_numeric_takes_first_non_null_per_row() -> None:
+    """应收映射必须逐行 coalesce：ACC_RECEIVABLES 稀疏、ACC_RECEIVABLE 完整。"""
+    df = pd.DataFrame({
+        "ACC_RECEIVABLES": [np.nan, 1.0],
+        "ACC_RECEIVABLE": [2.0, 3.0],
+    })
+    out = fh._coalesce_numeric(df, ("ACC_RECEIVABLES", "ACC_RECEIVABLE"))
+    assert out.tolist() == [2.0, 1.0]
+
+
+def test_derive_receivables_turnover_uses_fallback_column(xy_cache_dir) -> None:
+    pull_all(FakeXY(script=all_script()))
+    stmts = fh.load_statements()
+    bs = stmts["balance_sheet"].copy()
+    # 模拟真实数据：ACC_RECEIVABLES 为空、ACC_RECEIVABLE 有值
+    bs["ACC_RECEIVABLES"] = np.nan
+    bs["ACC_RECEIVABLE"] = 100.0
+    stmts["balance_sheet"] = bs
+    derived = fh.derive_indicators(stmts, INDUSTRY_DF)
+    rcv = derived[derived["indicator"] == "receivables_turnover_ttm"]
+    assert len(rcv) > 0
+    assert rcv["value"].notna().any(), "应收周转率应能从 ACC_RECEIVABLE 取值"
+
+
+def test_dividend_payout_falls_back_to_cap_stock(xy_cache_dir) -> None:
+    pull_all(FakeXY(script=all_script()))
+    stmts = fh.load_statements()
+    div = stmts["dividend"].copy()
+    div["DIV_BASESHARE"] = np.nan  # 模拟基数缺失
+    stmts["dividend"] = div
+    derived = fh.derive_indicators(stmts, INDUSTRY_DF)
+    pay = derived[derived["indicator"] == "dividend_payout"]
+    assert len(pay) > 0
+    assert pay["value"].notna().any(), "基数缺失时应回退到资产负债表 CAP_STOCK"
