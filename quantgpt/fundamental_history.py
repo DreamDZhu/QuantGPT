@@ -525,45 +525,71 @@ def pull_statements(
                    "filtered_variant": 0, "out_of_window": 0}
         stats["tables"][table] = t_stats
         for batch_codes in batches:
-            batch_id = hashlib.sha1("|".join(batch_codes).encode("utf-8")).hexdigest()[:16]
-            if batch_id in state["done_batches"]:
-                t_stats["resumed_skipped"] += 1
-                continue
-            try:
-                data = _query_with_retry(xingyao, table, {"code_list": list(batch_codes)}, sleep=sleep)
-            except FundamentalHistoryError as exc:
-                t_stats["batches_failed"] += 1
-                state["failed_batches"][batch_id] = str(exc)
-                _atomic_write_json(state, state_path)
-                logger.warning("[fundamental_history] %s 批次失败（继续下一批）: %s", table, exc)
-                continue
-
-            try:
-                raw_rows = _validate_response(table, data)
-            except FundamentalHistoryError as exc:
-                state["failed_batches"][batch_id] = str(exc)
-                _atomic_write_json(state, state_path)
-                raise
-            cleaned, dropped = _clean_table_rows(table, raw_rows)
-            t_stats["dropped_bad_rows"] += dropped["dropped_bad_rows"]
-            t_stats["filtered_variant"] += dropped["filtered_variant"]
-            period_ann = [row for row in cleaned if start_i <= int(row["ANN_DATE"]) <= end_i]
-            t_stats["out_of_window"] += len(cleaned) - len(period_ann)
-            if period_ann:
-                frame = pd.DataFrame(period_ann)
-                t_stats["rows_new"] += len(frame)
-                try:
-                    t_stats["rows_total"] = _merge_frame_into_table_parquet(frame, financial_table_path(table))
-                except FundamentalHistoryError:
-                    raise
-            state["done_batches"][batch_id] = {
-                "codes": len(batch_codes), "rows": len(period_ann),
-                "window": [start_i, end_i], "done_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            }
-            state["failed_batches"].pop(batch_id, None)
-            t_stats["batches_ok"] += 1
-            _atomic_write_json(state, state_path)
+            _process_batch(batch_codes, state, state_path, table, t_stats, xingyao,
+                           start_i, end_i, sleep)
     return stats
+
+
+def _process_batch(batch_codes, state, state_path, table, t_stats, xingyao,
+                   start_i, end_i, sleep, depth: int = 0) -> None:
+    """拉取一个批次；truncated 时自适应对半拆分重拉，其他校验错误记 failed 并继续。"""
+    batch_id = hashlib.sha1("|".join(batch_codes).encode("utf-8")).hexdigest()[:16]
+    if batch_id in state["done_batches"]:
+        t_stats["resumed_skipped"] += 1
+        return
+    try:
+        data = _query_with_retry(xingyao, table, {"code_list": list(batch_codes)}, sleep=sleep)
+    except FundamentalHistoryError as exc:
+        t_stats["batches_failed"] += 1
+        state["failed_batches"][batch_id] = str(exc)
+        _atomic_write_json(state, state_path)
+        logger.warning("[fundamental_history] %s 批次失败（继续下一批）: %s", table, exc)
+        return
+
+    try:
+        raw_rows = _validate_response(table, data)
+    except FundamentalHistoryError as exc:
+        msg = str(exc)
+        if "truncated" in msg and len(batch_codes) > 1 and depth < 8:
+            mid = len(batch_codes) // 2
+            logger.warning("[fundamental_history] %s 批次 %s 被截断，自适应拆分 %d+%d",
+                           table, batch_id, mid, len(batch_codes) - mid)
+            _process_batch(batch_codes[:mid], state, state_path, table, t_stats, xingyao,
+                           start_i, end_i, sleep, depth + 1)
+            _process_batch(batch_codes[mid:], state, state_path, table, t_stats, xingyao,
+                           start_i, end_i, sleep, depth + 1)
+            return
+        # 非截断的校验失败（n 不符/缺列）：保持 fail-fast，旧缓存保留
+        if "truncated" not in msg:
+            state["failed_batches"][batch_id] = msg
+            _atomic_write_json(state, state_path)
+            raise
+        # 单码仍截断：记录并继续（不整表中止），留待后续小窗口重拉
+        t_stats["batches_failed"] += 1
+        state["failed_batches"][batch_id] = msg
+        _atomic_write_json(state, state_path)
+        logger.warning("[fundamental_history] %s 单码批次仍截断（继续下一批）: %s", table, msg[:200])
+        return
+
+    cleaned, dropped = _clean_table_rows(table, raw_rows)
+    t_stats["dropped_bad_rows"] += dropped["dropped_bad_rows"]
+    t_stats["filtered_variant"] += dropped["filtered_variant"]
+    period_ann = [row for row in cleaned if start_i <= int(row["ANN_DATE"]) <= end_i]
+    t_stats["out_of_window"] += len(cleaned) - len(period_ann)
+    if period_ann:
+        frame = pd.DataFrame(period_ann)
+        t_stats["rows_new"] += len(frame)
+        try:
+            t_stats["rows_total"] = _merge_frame_into_table_parquet(frame, financial_table_path(table))
+        except FundamentalHistoryError:
+            raise
+    state["done_batches"][batch_id] = {
+        "codes": len(batch_codes), "rows": len(period_ann),
+        "window": [start_i, end_i], "done_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    state["failed_batches"].pop(batch_id, None)
+    t_stats["batches_ok"] += 1
+    _atomic_write_json(state, state_path)
 
 
 def load_statements(tables: Iterable[str] | None = None) -> dict[str, pd.DataFrame]:

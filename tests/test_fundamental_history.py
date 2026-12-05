@@ -594,3 +594,33 @@ def test_integration_real_income_balance_sheet_600519_single_quarter(monkeypatch
     assert (panel["trade_date"].astype(int) > panel["ann_date"].astype(int)).all()
     logger.info("[PROBE-T4B] 600519 公告=%s 生效=%s 指标=%s rows=%s",
                 ann, expected, sorted(usable["indicator"].unique())[:8], len(sub))
+
+
+def test_pull_statements_splits_truncated_batches(xy_cache_dir):
+    """服务端截断时自适应对半拆批：4 码 → 2+2，全部落盘，不再整表中止。"""
+    codes = ["600001", "600002", "600003", "600004"]
+    full = [inc_row(c, "20240331", "20240426", 100, 60, 20, 20, 20) for c in codes]
+    script = {
+        "income": [
+            resp("income", [], truncated=True),          # 4 码批次被截断
+            resp("income", full[:2]),                    # 前半 2 码正常
+            resp("income", full[2:]),                    # 后半 2 码正常
+        ]
+    }
+    client = FakeXY(script)
+    stats = fh.pull_statements(["income"], start="20240401", end="20240430",
+                               codes=codes, batch=4, resume=False, client=client)
+    t = stats["tables"]["income"]
+    assert t["batches_ok"] == 2, t
+    assert t["batches_failed"] == 0
+    assert t["rows_total"] >= 4
+    assert len(client.calls_for("income")) == 3  # 1 次截断 + 2 次拆分
+
+
+def test_pull_statements_truncated_single_code_recorded_failed(xy_cache_dir):
+    """单码仍截断 → 记 failed 继续，不抛错、不落盘半截。"""
+    client = FakeXY({"income": [resp("income", [], truncated=True)]})
+    stats = fh.pull_statements(["income"], start="20240401", end="20240430",
+                               codes=["600001"], batch=1, resume=False, client=client)
+    t = stats["tables"]["income"]
+    assert t["batches_failed"] == 1 and t["batches_ok"] == 0
