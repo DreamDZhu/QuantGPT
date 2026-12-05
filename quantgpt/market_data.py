@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 # Global lock for baostock — it only supports one session per process
 _bs_lock = threading.Lock()
+# baostock 跨进程会话锁（官方禁止并发连接，见 baostock_guard.py）
+_bs_session_cm = None
 
 try:
     import baostock as bs
@@ -139,34 +141,69 @@ def enable_rqdatac():
 # ─── baostock helpers (unchanged) ──────────────────────────────────
 
 def _baostock_login():
-    """Login to baostock, return True on success. Retries on network errors."""
+    """Login to baostock, return True on success.
+
+    官方限流规则已在本地守卫中强制执行（见 quantgpt/baostock_guard.py）：
+    每日 ≤50000 次（本地默认 45000）、禁止并发连接（跨进程会话锁）、
+    黑名单触发按 12h×本年累计次数 本地冻结。
+    """
+    global _bs_session_cm
     if not HAS_BAOSTOCK:
         raise RuntimeError("baostock is not installed")
-    for attempt in range(3):
-        try:
-            lg = bs.login()
+    from .baostock_guard import acquire as _guard_acquire, session as _guard_session, mark_blacklisted as _guard_block, BaostockBlocked
+
+    if _bs_session_cm is None:
+        _bs_session_cm = _guard_session()
+        _bs_session_cm.__enter__()
+    try:
+        for attempt in range(3):
+            _guard_acquire()  # 每次登录尝试计一次请求；超预算/冻结期在此直接拒绝，不发起连接
+            try:
+                lg = bs.login()
+            except Exception as e:
+                if attempt < 2:
+                    logger.warning(f"baostock login attempt {attempt+1} error: {e}, retrying...")
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"baostock login error: {e}")
             if lg.error_code == "0":
                 return True
+            msg = str(lg.error_msg)
+            if "黑名单" in msg or "blacklist" in msg.lower():
+                hours = _guard_block(msg)
+                raise BaostockBlocked(f"baostock 黑名单：{msg}（本地守卫已冻结 {hours} 小时）")
             if attempt < 2:
-                logger.warning(f"baostock login attempt {attempt+1} failed: {lg.error_msg}, retrying...")
+                logger.warning(f"baostock login attempt {attempt+1} failed: {msg}, retrying...")
                 time.sleep(2 * (attempt + 1))
                 continue
-            raise RuntimeError(f"baostock login failed: {lg.error_msg}")
-        except RuntimeError:
-            raise
-        except Exception as e:
-            if attempt < 2:
-                logger.warning(f"baostock login attempt {attempt+1} error: {e}, retrying...")
-                time.sleep(2 * (attempt + 1))
-                continue
-            raise RuntimeError(f"baostock login error: {e}")
-    return True
+            raise RuntimeError(f"baostock login failed: {msg}")
+        return True
+    except Exception:
+        # 登录失败时调用方不会执行 logout，这里负责释放跨进程会话锁
+        if _bs_session_cm is not None:
+            _bs_session_cm.__exit__(None, None, None)
+            _bs_session_cm = None
+        raise
 
 
 def _baostock_logout():
+    global _bs_session_cm
     try:
         bs.logout()
     except Exception:
+        pass
+    finally:
+        if _bs_session_cm is not None:
+            _bs_session_cm.__exit__(None, None, None)
+            _bs_session_cm = None
+
+
+def _bs_query_count():
+    """计入一次 baostock 查询请求（守卫超预算/冻结期抛异常，拦住真实请求）。"""
+    try:
+        from .baostock_guard import acquire
+        acquire()
+    except ImportError:
         pass
 
 
@@ -238,8 +275,10 @@ def _fetch_index_constituents_bs(name: str, date: str, cache_path: Path) -> list
         _baostock_login()
         try:
             if name == "hs300":
+                _bs_query_count()
                 rs = bs.query_hs300_stocks(date)
             else:  # csi500 / zz500
+                _bs_query_count()
                 rs = bs.query_zz500_stocks(date)
 
             codes = []
@@ -328,6 +367,7 @@ def _fetch_all_stock_codes(date: str | None = None) -> list[str]:
         try:
             for offset in range(0, 10):
                 try_date = (datetime.strptime(date, "%Y-%m-%d") + timedelta(days=offset)).strftime("%Y-%m-%d")
+                _bs_query_count()
                 rs = bs.query_all_stock(day=try_date)
                 codes = []
                 while rs.error_code == "0" and rs.next():
@@ -476,6 +516,7 @@ class MarketDataFetcher:
             if not already_logged_in:
                 _baostock_login()
                 logged_in = True
+            _bs_query_count()
             rs = bs.query_history_k_data_plus(
                 code,
                 "date,code,open,high,low,close,volume,amount,pctChg",
@@ -715,6 +756,7 @@ def fetch_benchmark_returns(
     with _bs_lock:
         _baostock_login()
         try:
+            _bs_query_count()
             rs = bs.query_history_k_data_plus(
                 bs_code,
                 "date,close",
