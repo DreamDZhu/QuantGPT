@@ -1006,44 +1006,33 @@ def build_pit_panel(
             else _load_trading_days(client, start_i, min(end_i, int(_date.today().strftime("%Y%m%d"))), sleep))
     days = sorted(set(days))
 
-    panel_rows: list[dict[str, Any]] = []
-    dropped_no_effective = 0
-    dropped_after_end = 0
-    for row in derived_df.itertuples(index=False):
-        ann_i = int(row.ann_date)
-        eff = _effective_date(days, ann_i)
-        if eff is None:
-            dropped_no_effective += 1
-            continue
-        if eff > end_i:
-            dropped_after_end += 1
-            continue
-        panel_rows.append({
-            "code": str(row.code),
-            "trade_date": eff,
-            "indicator": str(row.indicator),
-            "value": float(row.value) if np.isfinite(row.value) else np.nan,
-            "ann_date": ann_i,
-            "report_period": str(row.report_period),
-            "financial": bool(row.financial),
-        })
-    if not panel_rows:
+    days_arr = np.asarray(days, dtype=np.int64)
+    if days_arr.size == 0:
+        raise FundamentalHistoryError(f"PIT 面板为空：交易日历为空（窗口 {start_i}..{end_i}）")
+
+    # 向量化 PIT：ann_date → 严格晚于公告日的第一个交易日（searchsorted）
+    ann_num = pd.to_numeric(derived_df["ann_date"], errors="coerce").to_numpy(dtype="float64")
+    has_ann = np.isfinite(ann_num)
+    ann_int = np.where(has_ann, ann_num, 0).astype(np.int64)
+    idx = np.searchsorted(days_arr, ann_int, side="right")
+    in_range = has_ann & (idx < days_arr.size)
+    eff = np.zeros(derived_df.shape[0], dtype=np.int64)
+    eff[in_range] = days_arr[idx[in_range]]
+    keep_mask = in_range & (eff <= end_i)
+    dropped_no_effective = int((~in_range & has_ann).sum())
+    dropped_after_end = int((in_range & (eff > end_i)).sum())
+    if not keep_mask.any():
         raise FundamentalHistoryError(
             f"PIT 面板为空：窗口 {start_i}..{end_i} 内没有可生效的公告")
-    panel = pd.DataFrame(panel_rows)
-    panel["value"] = pd.to_numeric(panel["value"], errors="coerce")
-    panel = panel.sort_values(["code", "indicator", "report_period", "ann_date"])
-    panel = panel.drop_duplicates(subset=["code", "indicator", "trade_date"], keep="last")
-    panel = panel[list(PANEL_COLUMNS)].sort_values(["code", "indicator", "trade_date"]).reset_index(drop=True)
 
-    # 覆盖率 meta：按 (indicator, report_period)；分母剔除金融，金融单列覆盖率
+    # 覆盖率 meta 先算（需要 derived 全量），随后再建面板，降低内存峰值
     meta: dict[str, Any] = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "window": [start_i, end_i],
         "coverage_rule": "denominator 排除金融行业（结构性缺失单列）；coverage < 0.6 ⇒ usable=false",
         "indicators": {},
     }
-    grouped = derived_df.groupby(["indicator", "report_period"])
+    grouped = derived_df.groupby(["indicator", "report_period"], sort=False)
     for (indicator, period), group in grouped:
         non_fin = group[~group["financial"]]
         fin = group[group["financial"]]
@@ -1063,6 +1052,21 @@ def build_pit_panel(
         meta["indicators"].setdefault(str(indicator), {"periods": {}})["periods"][str(period)] = entry
     for indicator in INDICATORS:
         meta["indicators"].setdefault(indicator, {"periods": {}})
+
+    # 只保留生效行后直接以 ndarray 构造 DataFrame（避免 500 万级 dict 的内存放大）
+    sub = derived_df.loc[keep_mask]
+    panel = pd.DataFrame({
+        "code": sub["code"].astype(str).to_numpy(dtype=object),
+        "trade_date": eff[keep_mask],
+        "indicator": sub["indicator"].astype(str).to_numpy(dtype=object),
+        "value": pd.to_numeric(sub["value"], errors="coerce").to_numpy(dtype="float64"),
+        "ann_date": sub["ann_date"].to_numpy(dtype="int64"),
+        "report_period": sub["report_period"].astype(str).to_numpy(dtype=object),
+    })
+    del sub
+    panel = panel.sort_values(["code", "indicator", "report_period", "ann_date"])
+    panel = panel.drop_duplicates(subset=["code", "indicator", "trade_date"], keep="last")
+    panel = panel[list(PANEL_COLUMNS)].sort_values(["code", "indicator", "trade_date"]).reset_index(drop=True)
 
     _atomic_write_parquet(panel, panel_path())
     _atomic_write_json(meta, panel_meta_path())
