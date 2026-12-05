@@ -31,7 +31,7 @@ MAX_SSE_CONNECTIONS = int(os.environ.get("QUANTGPT_MAX_SSE", "1000"))
 RATE_LIMIT_PER_MINUTE = int(os.environ.get("QUANTGPT_RATE_LIMIT", "50"))
 MAX_PROMPT_LENGTH = int(os.environ.get("QUANTGPT_MAX_PROMPT_LEN", "500"))
 MAX_REPORT_FILES = int(os.environ.get("QUANTGPT_MAX_REPORTS", "200"))
-MAX_DATE_RANGE_YEARS = 10
+# T10：回测日期区间不再有年数上限；日期口径（2014-01-01 下限、默认结束日）在 quantgpt/schemas.py
 
 # ---- Rate limiter (in-memory, per IP) ----
 

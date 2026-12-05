@@ -118,14 +118,52 @@ def ms(name: str, date: Any = None) -> list[str]:
 # ------------------------------------------------------------------ INDEX_CODES
 
 
-def test_index_codes_maps_the_four_verified_indexes() -> None:
+def test_index_codes_maps_the_verified_indexes_including_sz50() -> None:
+    """T10: 股票池必须有 sz50（上证50）。"""
     assert INDEX_CODES == {
         "hs300": "000300.SH",
         "zz500": "000905.SH",
         "csi500": "000905.SH",
         "csi1000": "000852.SH",
+        "sz50": "000016.SH",
     }
     assert "csi2000" not in INDEX_CODES  # 未验证，不纳入
+
+
+def test_sz50_refresh_uses_000016_sh_and_caches_as_sz50(xy_cache_dir) -> None:
+    fake = FakeXingYao(payload([
+        row("600000.SH", "20040102", None, index_code="000016.SH", index_name="上证50"),
+        row("000001.SZ", "20040102", "20100101", index_code="000016.SH", index_name="上证50"),
+    ]))
+    assert refresh("sz50", client=fake) == 2
+    assert fake.calls == [("index_constituent", {"code_list": ["000016.SH"]})]
+    assert cache_path("sz50") == xy_cache_dir / "sz50.parquet"
+    assert cache_path("sz50").exists()
+
+    out = ms("sz50", "2009-12-31")
+    assert out == ["sh.600000", "sz.000001"]
+
+
+def test_get_universe_sz50_goes_through_xingyao(monkeypatch) -> None:
+    """sz50 必须走星耀 index_constituent，不回退旧链路（旧链路没有上证50 的可靠来源）。"""
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        universe_service, "members",
+        lambda name, date=None: calls.append((name, date)) or [f"sh.60000{i}" for i in range(10)],
+    )
+    monkeypatch.setattr(
+        market_data, "_fetch_index_constituents",
+        lambda name, date=None: pytest.fail("sz50 命中星耀时不该回退旧链路"),
+    )
+
+    out = market_data.get_universe("sz50", "2024-06-28")
+    assert len(out) == 10
+    assert calls == [("sz50", "2024-06-28")]
+
+
+def test_unknown_universe_message_lists_sz50(monkeypatch) -> None:
+    with pytest.raises(ValueError, match="sz50"):
+        market_data.get_universe("not-a-pool", "2024-06-28")
 
 
 def test_refresh_uses_mapped_index_code_and_query_table(monkeypatch) -> None:
@@ -461,3 +499,34 @@ def test_integration_hs300_point_in_time_is_300(monkeypatch, tmp_path) -> None:
         len(members_2024),
         len(today),
     )
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not _INTEGRATION, reason="需要本机星耀服务；XY_INTEGRATION=1 才跑")
+def test_integration_four_pools_have_the_expected_member_counts(monkeypatch, tmp_path) -> None:
+    """T10 真实探针：sz50 / hs300 / zz500 / csi1000 的当前在册成分必须 50/300/500/1000。
+
+    缓存重定向到 tmp_path（不碰 G:/ptrade/data），每个池都真实拉一次全历史成分。
+    """
+    from quantgpt.xingyao_client import XingYao
+
+    monkeypatch.setenv("QUANTGPT_XINGYAO_DIR", str(tmp_path))
+    expected = {"sz50": 50, "hs300": 300, "zz500": 500, "csi1000": 1000}
+
+    observed: dict[str, int] = {}
+    for name, want in expected.items():
+        rows = refresh(name, client=XingYao("http://localhost:8686"))
+        assert rows > want, (name, rows)
+        today_members = ms(name)
+        assert len(today_members) == want, (name, len(today_members))
+        assert len(set(today_members)) == want
+        assert all(re.fullmatch(r"(sh|sz|bj)\.\d{6}", c) for c in today_members)
+        observed[name] = len(today_members)
+
+    # 同日互斥是编制规则（沪深300 / 中证500 / 中证1000 不重叠）；上证50 是沪深300 的子集
+    hs300 = set(ms("hs300"))
+    assert set(ms("sz50")) <= hs300
+    assert set(ms("zz500")) & hs300 == set()
+    assert set(ms("csi1000")) & hs300 == set()
+
+    logger.info("[PROBE] 四池在册数量=%s", observed)

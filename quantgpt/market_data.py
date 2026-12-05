@@ -69,6 +69,9 @@ BENCHMARK_CODES = {
     "csi500": {"baostock": "sh.000905", "rqdatac": "000905.XSHG", "name": "中证500"},  # alias
     "csi1000": {"baostock": "sh.000852", "rqdatac": "000852.XSHG", "name": "中证1000"},
     "sz50":   {"baostock": "sh.000016", "rqdatac": "000016.XSHG", "name": "上证50"},
+    # T10 默认基准：上证指数（000001.SH）。裸码 000001 与平安银行 000001.SZ 相同，
+    # 交易所后缀决定了它是指数还是个股 —— 星耀请求必须带 ".SH"。
+    "sh000001": {"baostock": "sh.000001", "rqdatac": "000001.XSHG", "name": "上证指数"},
 }
 
 # rqdatac index codes for universe fetching
@@ -77,6 +80,7 @@ _RQ_INDEX_CODES = {
     "csi500": "000905.XSHG",
     "zz500": "000905.XSHG",
     "csi1000": "000852.XSHG",
+    "sz50": "000016.XSHG",
     # csi2000: no direct rqdatac index, derived from exclusion
 }
 
@@ -228,7 +232,7 @@ def _bs_query_count():
 def get_universe(name: str, date: str | None = None) -> list[str]:
     """Return stock code list for a named universe.
 
-    Supports: small_scale (static), hs300, csi500/zz500, csi1000, csi2000.
+    Supports: small_scale (static), hs300, sz50 (上证50, T10), csi500/zz500, csi1000, csi2000.
     优先：星耀时点成分（T2，quantgpt/universe_service.py，按 INDATE/OUTDATE 复任
     意历史时点的成分）；星耀无缓存、返回 None 或抛错时，回退旧逻辑
     （月份文件缓存 → rqdatac → baostock），旧行为不变。
@@ -236,13 +240,16 @@ def get_universe(name: str, date: str | None = None) -> list[str]:
     if name in UNIVERSES:
         return UNIVERSES[name]
 
-    if name in ("hs300", "csi500", "zz500", "csi1000", "csi2000"):
+    if name in ("hs300", "sz50", "csi500", "zz500", "csi1000", "csi2000"):
         codes = _try_xingyao_universe(name, date)
         if codes:
             return codes
         return _fetch_index_constituents(name, date)
 
-    raise ValueError(f"Unknown universe: {name}. Available: {list(UNIVERSES.keys()) + ['hs300', 'csi500', 'zz500', 'csi1000', 'csi2000']}")
+    raise ValueError(
+        "Unknown universe: "
+        f"{name}. Available: {list(UNIVERSES.keys()) + ['hs300', 'sz50', 'csi500', 'zz500', 'csi1000', 'csi2000']}"
+    )
 
 
 def _try_xingyao_universe(name: str, date: str | None) -> list[str] | None:
@@ -309,8 +316,8 @@ def _fetch_index_constituents(name: str, date: str | None = None) -> list[str]:
         except Exception as e:
             logger.warning(f"rqdatac index_components({name}) failed: {e}, falling back to baostock")
 
-    # Fallback: baostock (only supports hs300 / csi500)
-    if name in ("hs300", "csi500", "zz500"):
+    # Fallback: baostock（支持 hs300 / csi500 / zz500 / sz50 四个官方成分接口）
+    if name in ("hs300", "csi500", "zz500", "sz50"):
         return _fetch_index_constituents_bs(name, date, cache_path)
 
     # For csi1000/csi2000 without rqdatac, use derivation
@@ -330,6 +337,9 @@ def _fetch_index_constituents_bs(name: str, date: str, cache_path: Path) -> list
             if name == "hs300":
                 _bs_query_count()
                 rs = bs.query_hs300_stocks(date)
+            elif name == "sz50":  # 上证50（T10）
+                _bs_query_count()
+                rs = bs.query_sz50_stocks(date)
             else:  # csi500 / zz500
                 _bs_query_count()
                 rs = bs.query_zz500_stocks(date)
@@ -798,7 +808,8 @@ class MarketDataFetcher:
 def _try_xingyao_benchmark(name: str, start_date: str | None, end_date: str | None) -> pd.Series | None:
     """星耀基准指数日K（T3）；任何失败返回 None，让调用方回退旧链路。
 
-    - 不支持的基准（sz50/csi2000）与任何 BenchmarkServiceError/XingYaoError 都在这里吞掉。
+    - 不支持的基准（csi2000）与任何 BenchmarkServiceError/XingYaoError 都在这里吞掉；
+      T10 起 sh000001（上证指数）与 sz50（上证50）已是受支持的名字。
     - CACHE_ONLY / QUANTGPT_OFFLINE 下不联网，只读已有 data/benchmark_xingyao 缓存。
     - 返回口径与旧链路一致：Series(index=trade_date, name=中文名)，首行 NaN 按旧口径 dropna。
     """
@@ -843,7 +854,8 @@ def fetch_benchmark_returns(
     quantgpt/benchmark_service.py，日K 分段拉取 + data/benchmark_xingyao 增量缓存）**
     → 旧链路（``data/benchmark`` 缓存 → rqdatac → baostock）。
 
-    星耀不支持的基准（sz50/csi2000）、星耀失败或离线时，一律回退旧链路；
+    支持 sh000001(上证指数) / sz50(上证50) / hs300 / zz500 / csi500 / csi1000；
+    星耀不支持的基准（csi2000）、星耀失败或离线时，一律回退旧链路；
     返回类型不变：``pd.Series``（index=trade_date，name=指数中文名，值=日收益，NaN 已 dropna）
     或 ``None``。
     """

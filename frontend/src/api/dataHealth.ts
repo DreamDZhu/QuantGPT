@@ -49,6 +49,10 @@ export interface DhStats {
 
 // ─── /summary（保留） ─────────────────────────────────────────────
 export interface Summary {
+  /** T10：回测表单默认日期口径（结束日 = 镜像最新交易日，前端不得写死日期） */
+  min_start_date?: string | null;
+  default_start_date?: string | null;
+  default_end_date?: string | null;
   built_at: string | null;
   files: number | null;
   total_rows: number | null;
@@ -315,6 +319,29 @@ export interface CompareResult {
 }
 
 // ─── fetchers ─────────────────────────────────────────────────────
+/**
+ * 回测表单的默认日期（T10）：从 /summary 取 min_start_date / default_start_date /
+ * default_end_date。接口不可用或字段缺失时返回 null，由调用方决定回退。
+ */
+export interface DateDefaults {
+  minStartDate: string | null;
+  start: string | null;
+  end: string | null;
+}
+
+export async function fetchDateDefaults(): Promise<DateDefaults> {
+  try {
+    const body = (await getJson("/summary")) as Summary;
+    return {
+      minStartDate: body?.min_start_date ?? null,
+      start: body?.default_start_date ?? null,
+      end: body?.default_end_date ?? null,
+    };
+  } catch {
+    return { minStartDate: null, start: null, end: null };
+  }
+}
+
 export function fetchSummary(): Promise<Summary> {
   return getJson("/summary");
 }

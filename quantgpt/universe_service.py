@@ -55,11 +55,14 @@ DEFAULT_BASE_URL = "http://localhost:8686"
 QUERY_TABLE = "index_constituent"
 
 #: 已实测验证过的指数（csi2000 未验证 → 不纳入，见 get_universe 回退）。
+#: T10 新增 ``sz50``（上证50 = 000016.SH）：实测 index_constituent 返回 289 行、
+#: INDEX_CODE 全为 000016.SH、当前在册正好 50 只（INDATE 起点 20040102）。
 INDEX_CODES: dict[str, str] = {
     "hs300": "000300.SH",
     "zz500": "000905.SH",
     "csi500": "000905.SH",
     "csi1000": "000852.SH",
+    "sz50": "000016.SH",
 }
 
 #: 缓存 parquet 的固定列（stock6=6 位裸码，indate/outdate=yyyymmdd 整数，outdate 可为空）。
@@ -105,7 +108,8 @@ def _require_index(name: str) -> str:
     index_code = INDEX_CODES.get(str(name))
     if not index_code:
         raise UniverseServiceError(
-            f"星耀成分服务不支持的指数: {name}（可用: {sorted(INDEX_CODES)}；csi2000 未验证，走旧推导逻辑）"
+            f"星耀成分服务不支持的指数: {name}"
+            f"（可用: {sorted(INDEX_CODES)}；csi2000 未验证，走旧推导逻辑）"
         )
     return index_code
 

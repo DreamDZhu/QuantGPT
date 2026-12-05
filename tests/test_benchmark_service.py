@@ -34,7 +34,13 @@ from quantgpt.xingyao_client import XingYao, XingYaoError
 logger = logging.getLogger(__name__)
 _INTEGRATION = os.environ.get("XY_INTEGRATION") == "1"
 
-BASE_CLOSE = {"000300": 3000.0, "000905": 5000.0, "000852": 6000.0}
+BASE_CLOSE = {
+    "000300": 3000.0,
+    "000905": 5000.0,
+    "000852": 6000.0,
+    "000001": 2500.0,  # 上证指数
+    "000016": 2800.0,  # 上证50
+}
 
 
 # ------------------------------------------------------------------ 夹具与合成数据
@@ -151,19 +157,71 @@ def call_windows(fake: FakeXingYao) -> list[tuple[date, date]]:
 # ------------------------------------------------------------------ 映射与别名
 
 
-def test_index_codes_maps_the_four_benchmarks_with_aliases() -> None:
+def test_index_codes_maps_the_benchmarks_including_sse_composite() -> None:
+    """T10: 基准必须含 sh000001（上证指数 000001.SH，默认基准）与 sz50（上证50）。"""
     assert INDEX_CODES == {
         "hs300": "000300.SH",
         "zz500": "000905.SH",
         "csi500": "000905.SH",
         "csi1000": "000852.SH",
+        "sh000001": "000001.SH",
+        "sz50": "000016.SH",
     }
-    assert "sz50" not in INDEX_CODES  # 未实测的基准不纳入，走旧链路
     assert "csi2000" not in INDEX_CODES
 
 
+def test_default_benchmark_aliases_map_to_their_own_cache_files(tmp_path) -> None:
+    from quantgpt.benchmark_service import canonical_name
+
+    assert canonical_name("sh000001") == "sh000001"
+    assert canonical_name("sz50") == "sz50"
+    assert cache_path("sh000001") == tmp_path / "sh000001.parquet"
+    assert cache_path("sh000001") != cache_path("hs300")
+
+    df = get_benchmark("sh000001", "2024-01-01", "2024-03-29", client=FakeXingYao())
+    assert cache_path("sh000001").exists()
+    assert len(df) > 50
+    assert (df["close"] > 1000).all()  # 指数点位量级，不是个股价格
+
+
+def test_four_benchmarks_are_four_distinct_series(tmp_path) -> None:
+    """T10 验收 4：默认基准 + 三个指数基准必须各自非空且互不相同（不串数据）。"""
+    names = ("sh000001", "sz50", "hs300", "zz500", "csi1000")
+    frames = {name: get_benchmark(name, "2024-01-01", "2024-03-29", client=FakeXingYao()) for name in names}
+    last = {name: float(df["close"].iloc[-1]) for name, df in frames.items()}
+
+    assert all(len(df) > 50 for df in frames.values())
+    assert all(list(df.columns) == ["trade_date", "close", "ret"] for df in frames.values())
+    assert all((df["ret"].iloc[1:].notna()).all() for df in frames.values())
+    assert len(set(last.values())) == len(names)
+    for a in names:
+        for b in names:
+            if a != b:
+                assert abs(last[a] - last[b]) > 100, (a, b, last[a], last[b])
+
+
+def test_sse_composite_is_not_confused_with_stock_000001(monkeypatch, tmp_path) -> None:
+    """000001.SH 与 000001.SZ（平安银行）裸码同为 000001：请求方必须是指数，返回码必须一致。"""
+    fake = FakeXingYao(override_code="000001")
+    get_benchmark("sh000001", "2024-01-01", "2024-01-31", client=fake)
+    assert [c["codes"] for c in fake.calls] == [["000001.SH"]]
+    assert all(c["source"] == "sdk" for c in fake.calls)
+
+    before = load_cache("sh000001")
+    assert before is not None and len(before) > 0
+
+    wrong = FakeXingYao(override_code="000905")
+    with pytest.raises(BenchmarkServiceError, match="不匹配"):
+        # 换一段缓存没有覆盖的区间，确保真的发出了请求
+        get_benchmark("sh000001", "2024-02-01", "2024-02-29", client=wrong)
+    assert [c["codes"] for c in wrong.calls] == [["000001.SH"]]
+
+    after = load_cache("sh000001")
+    assert after is not None and len(after) == len(before)  # 串数据被拒绝 ⇒ 缓存原样保留
+
+
 def test_unknown_or_unsupported_benchmark_raises_without_http_call() -> None:
-    for name in ("csi2000", "sz50", "not-an-index"):
+    for name in ("csi2000", "not-an-index"):
         fake = FakeXingYao()
         with pytest.raises(BenchmarkServiceError, match="不支持"):
             get_benchmark(name, "2024-01-01", "2024-03-01", client=fake)
@@ -567,16 +625,42 @@ def test_fetch_benchmark_returns_falls_back_to_legacy_chain(monkeypatch, tmp_pat
 
 
 def test_fetch_benchmark_returns_unsupported_benchmark_uses_old_chain(monkeypatch, tmp_path) -> None:
-    """sz50 不在 INDEX_CODES ⇒ benchmark_service 抛错 ⇒ 走旧链路（旧行为不变）。"""
-    legacy_cache(tmp_path / "legacy", "sz50")
+    """csi2000 不在 INDEX_CODES ⇒ benchmark_service 抛错 ⇒ 走旧链路（旧行为不变）。"""
+    legacy_cache(tmp_path / "legacy", "csi2000")
     monkeypatch.setattr(market_data, "CACHE_ONLY", False)
     monkeypatch.delenv("QUANTGPT_OFFLINE", raising=False)
     monkeypatch.setattr(market_data, "_rqdatac_init", lambda: False)
     monkeypatch.setattr(market_data, "_baostock_login", lambda: pytest.fail("缓存命中时不该联网"))
 
-    out = market_data.fetch_benchmark_returns("sz50", "2024-01-01", "2024-01-31", cache_dir=str(tmp_path / "legacy"))
+    out = market_data.fetch_benchmark_returns("csi2000", "2024-01-01", "2024-01-31", cache_dir=str(tmp_path / "legacy"))
     assert out is not None
-    assert out.name == market_data.BENCHMARK_CODES["sz50"]["name"]
+    # 未纳入星耀的名字仍按旧口径取 BENCHMARK_CODES 默认（hs300）显示名
+    assert out.name == market_data.BENCHMARK_CODES["hs300"]["name"]
+
+
+@pytest.mark.parametrize(
+    ("name", "display"),
+    [("sh000001", "上证指数"), ("sz50", "上证50")],
+)
+def test_fetch_benchmark_returns_routes_new_benchmarks_through_xingyao(monkeypatch, tmp_path, name, display) -> None:
+    """T10：上证指数 / 上证50 基准必须走星耀基准服务，且带正确的中文显示名。"""
+    frame = synthetic_frame()
+    seen: list[str] = []
+
+    def fake_get_benchmark(n, start=None, end=None, client=None):
+        seen.append(n)
+        return frame
+
+    monkeypatch.setattr(market_data, "CACHE_ONLY", False)
+    monkeypatch.delenv("QUANTGPT_OFFLINE", raising=False)
+    monkeypatch.setattr(benchmark_service, "get_benchmark", fake_get_benchmark)
+    monkeypatch.setattr(market_data, "_rqdatac_init", lambda: pytest.fail("星耀成功时不该碰 rqdatac"))
+    monkeypatch.setattr(market_data, "_baostock_login", lambda: pytest.fail("星耀成功时不该碰 baostock"))
+
+    out = market_data.fetch_benchmark_returns(name, "2024-01-01", "2024-01-31", cache_dir=str(tmp_path / "legacy"))
+    assert seen == [name]
+    assert out is not None and len(out) > 0
+    assert out.name == display == market_data.BENCHMARK_CODES[name]["name"]
 
 
 def test_offline_mode_never_touches_the_network(monkeypatch, tmp_path) -> None:
@@ -667,3 +751,43 @@ def test_integration_second_call_hits_cache_and_writes_no_extra_request(monkeypa
     assert counting.kline_calls == 0
     assert again.equals(first)
     logger.info("[PROBE] csi1000 rows=%s 二次调用 kline 请求数=%s", len(again), counting.kline_calls)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not _INTEGRATION, reason="需要本机星耀服务；XY_INTEGRATION=1 才跑")
+def test_integration_four_benchmarks_are_distinct_real_series(monkeypatch, tmp_path) -> None:
+    """T10 真实探针：上证指数 + 上证50 + 沪深300 + 中证500 + 中证1000 五条基准互不相同。
+
+    缓存重定向到 tmp_path（不碰 G:/ptrade/data）。2026-12-04 收盘值是本次实测值。
+    """
+    monkeypatch.setenv("QUANTGPT_BENCHMARK_XINGYAO_DIR", str(tmp_path))
+    client = XingYao("http://localhost:8686")
+    day = pd.Timestamp("2026-12-04")
+    expected_close = {
+        "sh000001": 3618.689,  # 上证指数
+        "sz50": 2822.6969,     # 上证50
+        "hs300": 4005.79,      # 沪深300
+        "zz500": 6415.04,      # 中证500
+        "csi1000": 6070.00,    # 中证1000
+    }
+
+    closes: dict[str, float] = {}
+    for name, want in expected_close.items():
+        df = get_benchmark(name, "2026-11-01", "2026-12-04", client=client)
+        assert len(df) > 20, name
+        assert df["trade_date"].max() == day
+        assert (df["close"] > 1000).all()  # 指数点位量级（不是 000001.SZ 那种个股价格）
+        close = float(df.set_index("trade_date")["close"].loc[day])
+        assert abs(close - want) < 1.0, (name, close, want)
+        closes[name] = close
+
+    assert len(set(closes.values())) == len(expected_close)
+    for a in expected_close:
+        for b in expected_close:
+            if a < b:
+                assert abs(closes[a] - closes[b]) > 50, (a, b, closes[a], closes[b])
+
+    # 默认基准（sh000001）与个股 000001.SZ 裸码相同：这里确认取到的是指数而不是平安银行
+    assert closes["sh000001"] > 1000
+
+    logger.info("[PROBE] 五基准 2026-12-04 收盘=%s", closes)

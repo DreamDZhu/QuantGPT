@@ -20,7 +20,7 @@
   GET  /api/v1/data-health/sync-status  每日同步状态（编排文件 + 镜像/60m/冻结状态）
   GET  /api/v1/data-health/compare      星耀日K vs 镜像 raw 抽样对账（缓存 10 分钟）
   GET  /api/v1/data-health/diff         已废弃：/compare 的兼容别名（deprecated=true）
-  GET  /api/v1/data-health/summary      镜像覆盖概览（保留）
+  GET  /api/v1/data-health/summary      镜像覆盖概览 + 回测默认日期口径（min/default_start/default_end，T10）
   GET  /api/v1/data-health/anomalies    OHLC 异常明细（保留）
   POST /api/v1/data-health/audit        重新跑全量镜像审计（保留）
 """
@@ -43,6 +43,8 @@ import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 
 from ..baostock_guard import state as baostock_state
+from ..schemas import FACTOR_RESEARCH_MIN_DATE
+from ..schemas import iso_date as _iso_date
 from ..xingyao_client import XingYao, XingYaoError
 
 router = APIRouter(prefix="/api/v1/data-health", tags=["data-health"])
@@ -1049,7 +1051,12 @@ def summary():
             short_codes.append({"code": code, "rows": rows, "first": first})
 
     audit_name, audit, audit_mtime = _latest_audit()
+    latest_raw = max(last_dates) if last_dates else None
     data = {
+        # T10：回测表单的默认日期口径（前端不得写死日期，一律从这里取）
+        "min_start_date": FACTOR_RESEARCH_MIN_DATE,
+        "default_start_date": FACTOR_RESEARCH_MIN_DATE,
+        "default_end_date": _iso_date(latest_raw),
         "built_at": meta.get("built_at"),
         "files": meta.get("files"),
         "total_rows": meta.get("total_rows"),
@@ -1059,7 +1066,7 @@ def summary():
         "missing_count": len(missing),
         "extra_in_mirror": len(have - want),
         "first_year_histogram": dict(sorted(first_years.items())),
-        "latest_date": max(last_dates) if last_dates else None,
+        "latest_date": latest_raw,
         "date_tail": dict(last_dates.most_common(5)),
         "short_history_count": len(short_codes),
         "short_history_sample": sorted(short_codes, key=lambda x: x["rows"])[:15],

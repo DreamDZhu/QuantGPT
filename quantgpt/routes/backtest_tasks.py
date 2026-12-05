@@ -42,13 +42,17 @@ from ..market_data import MarketDataFetcher, fetch_benchmark_returns, get_univer
 from ..models import Task as TaskModel
 from ..models import User
 from ..report import compute_report_metrics, render_report_html
+from ..schemas import FACTOR_RESEARCH_MIN_DATE
+from ..schemas import date_range_error as _date_range_error
+from ..schemas import default_end_date
+from ..schemas import date_range_hint as _date_range_hint
 from ..schemas import validate_benchmark_value as _validate_bench_fn
 from ..schemas import validate_date_format as _validate_date_fn
+from ..schemas import validate_factor_research_start as _validate_min_start_fn
 from ..schemas import validate_universe_value as _validate_univ_fn
 from ..task_executor import _run_backtest_in_process, _run_backtest_from_file, get_executor
 from ..task_store import (
     MAX_ACTIVE_TASKS,
-    MAX_DATE_RANGE_YEARS,
     MAX_PROMPT_LENGTH,
     MAX_SSE_CONNECTIONS,
     SSE_TIMEOUT_SECONDS,
@@ -79,12 +83,13 @@ router = APIRouter()
 
 class AutoBacktestRequest(BaseModel):
     prompt: str = Field(..., description="自然语言描述", examples=["帮我测试一个20日动量因子"])
-    universe: str = Field("hs300", description="股票池")
-    start_date: str = Field("2023-01-01", description="起始日期 YYYY-MM-DD")
-    end_date: str = Field("2025-12-31", description="结束日期 YYYY-MM-DD")
+    universe: str = Field("hs300", description="股票池（默认沪深300）")
+    # T10：默认区间 = 因子研究下限 → 本地最新数据日（结束日由镜像元数据推导，不写死）
+    start_date: str = Field(FACTOR_RESEARCH_MIN_DATE, description=f"起始日期 YYYY-MM-DD（不早于 {FACTOR_RESEARCH_MIN_DATE}）")
+    end_date: str = Field(default_factory=default_end_date, description="结束日期 YYYY-MM-DD（默认=本地最新数据日）")
     n_groups: int = Field(5, description="分组数量", ge=2, le=20)
     holding_period: int = Field(5, description="持仓周期(交易日)", ge=1, le=60)
-    benchmark: str = Field("hs300", description="基准指数")
+    benchmark: str = Field("sh000001", description="基准指数（默认上证指数）")
     session_id: str | None = Field(None, description="关联会话 ID")
     neutralize_industry: bool = Field(True, description="行业中性化")
     neutralize_cap: bool = Field(True, description="市值中性化")
@@ -104,6 +109,8 @@ class AutoBacktestRequest(BaseModel):
     _validate_universe = field_validator("universe")(_validate_univ_fn)
     _validate_benchmark = field_validator("benchmark")(_validate_bench_fn)
     _validate_dates = field_validator("start_date", "end_date", "universe_date", "rebalance_anchor")(_validate_date_fn)
+    # 格式校验之后再做下限校验：start < 2014-01-01 直接 422
+    _validate_min_start = field_validator("start_date")(_validate_min_start_fn)
 
 
 REPORT_TITLE = "Factor Top-Group Backtest"
@@ -203,16 +210,15 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
     # (strategy_returns, benchmark_returns, report_dir)：回测核心成功后才填充
     report_inputs: tuple | None = None
     try:
-        start = datetime.strptime(req.start_date, "%Y-%m-%d")
-        end = datetime.strptime(req.end_date, "%Y-%m-%d")
-        if start >= end:
+        date_error = _date_range_error(req.start_date, req.end_date)
+        if date_error:
             task["status"] = "failed"
-            task["error"] = "开始日期必须早于结束日期"
+            task["error"] = date_error
             return
-        if (end - start).days > MAX_DATE_RANGE_YEARS * 365:
-            task["status"] = "failed"
-            task["error"] = f"日期范围不能超过 {MAX_DATE_RANGE_YEARS} 年"
-            return
+        # T10：年数上限已取消，长区间只留性能提示（不阻止提交）
+        date_hint = _date_range_hint(req.start_date, req.end_date)
+        if date_hint:
+            logger.info(f"[{task_id}] {date_hint}")
 
         task["status"] = "generating_expression"
         expression = None

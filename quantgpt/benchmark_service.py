@@ -30,7 +30,9 @@ baostock 已被拉黑冻结、rqdatac 多数部署没有许可，基准收益序
    :data:`FETCH_OVERLAP_DAYS` 天，保证请求区间首行可算。
 4. **别名**：``csi500`` 与 ``zz500`` 是同一指数（000905.SH），共用同一份缓存文件
    ``zz500.parquet``，不产生两份可能不一致的数据。
-5. 未纳入的基准（``sz50``、``csi2000``）直接抛错 ⇒ 调用方走旧链路，旧行为不变。
+5. **T10 基准口径**：``sh000001``（上证指数，默认基准）与 ``sz50``（上证50）已纳入并各自
+   独占一份缓存（``sh000001.parquet`` / ``sz50.parquet``）。未纳入的基准（``csi2000``）
+   直接抛错 ⇒ 调用方走旧链路，旧行为不变。
 
 用法::
 
@@ -72,16 +74,30 @@ __all__ = [
 
 DEFAULT_BASE_URL = "http://localhost:8686"
 
-#: 已实测验证过的指数（csi2000 未验证、sz50 未实测 → 不纳入，调用方回退旧链路）。
+#: 已实测验证过的指数（csi2000 未验证 → 不纳入，调用方回退旧链路）。
+#: T10 新增两个基准：``sh000001`` = 上证指数 000001.SH（默认基准，实测 2026-12-04 收盘
+#: 3618.689）、``sz50`` = 上证50 000016.SH（实测同日 2822.697）。
+#: ⚠ 裸码冲突：000001.SH（上证指数）与 000001.SZ（平安银行）去掉后缀后都是 ``000001``，
+#: 星耀日K 的 ``code`` 字段只给裸码 ⇒ 只能靠**请求侧带交易所后缀**保证取到指数；
+#: 实测星耀对 ``000001.SH`` 返回的是点位 3000+ 的指数序列，不是个股价格。
 INDEX_CODES: dict[str, str] = {
     "hs300": "000300.SH",
     "zz500": "000905.SH",
     "csi500": "000905.SH",
     "csi1000": "000852.SH",
+    "sh000001": "000001.SH",
+    "sz50": "000016.SH",
 }
 
 #: 别名 → 缓存文件名（同一指数只留一份缓存）。
-_CANONICAL_BY_NAME: dict[str, str] = {"hs300": "hs300", "zz500": "zz500", "csi500": "zz500", "csi1000": "csi1000"}
+_CANONICAL_BY_NAME: dict[str, str] = {
+    "hs300": "hs300",
+    "zz500": "zz500",
+    "csi500": "zz500",
+    "csi1000": "csi1000",
+    "sh000001": "sh000001",
+    "sz50": "sz50",
+}
 
 #: 缓存 parquet 的固定列。
 CACHE_COLUMNS: tuple[str, ...] = ("trade_date", "close", "ret")
@@ -134,7 +150,7 @@ def canonical_name(name: str) -> str:
     canonical = _CANONICAL_BY_NAME.get(key)
     if not canonical or key not in INDEX_CODES:
         raise BenchmarkServiceError(
-            f"星耀基准服务不支持的指数: {name}（可用: {sorted(INDEX_CODES)}；sz50/csi2000 未验证，请走旧链路）"
+            f"星耀基准服务不支持的指数: {name}（可用: {sorted(INDEX_CODES)}；csi2000 未验证，请走旧链路）"
         )
     return canonical
 
@@ -385,7 +401,8 @@ def get_benchmark(
     """基准指数日线帧：``trade_date``(datetime64) / ``close``(float64) / ``ret``(float64)。
 
     参数:
-        name: ``hs300`` / ``zz500`` / ``csi500``(=zz500) / ``csi1000``。
+        name: ``sh000001``(上证指数) / ``sz50``(上证50) / ``hs300`` /
+              ``zz500`` / ``csi500``(=zz500) / ``csi1000``。
         start / end: 'YYYY-MM-DD' 或 'YYYYMMDD'；缺省 = 最近 :data:`DEFAULT_LOOKBACK_DAYS` 天。
         client: 注入的 XingYao 客户端（测试注入假客户端）；缺省按 ``XINGYAO_BASE_URL`` 新建。
 

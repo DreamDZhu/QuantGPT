@@ -1,27 +1,54 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Send, Loader2 } from "lucide-react";
 import type { BacktestRequest } from "../types/backtest";
 import { useColorMode } from "../contexts/ColorModeContext";
-import AdvancedSettings from "./AdvancedSettings";
+import { fetchDateDefaults } from "../api/dataHealth";
+import AdvancedSettings, { type AdvancedSettingsValues } from "./AdvancedSettings";
 
 interface Props {
   onSubmit: (req: BacktestRequest) => void;
   isLoading: boolean;
 }
 
+/**
+ * 兜底区间（T10）：只有当 /api/v1/data-health/summary 不可达时才用 ——
+ * 下限 2014-01-01，结束日用「今天」这个运行时值，绝不写死某个历史日期。
+ * 正常路径下 start/end 与开始日期的 min 都来自后端。
+ */
+const FALLBACK_MIN_START = "2014-01-01";
+const todayIso = () => new Date().toISOString().slice(0, 10);
+
 export default function BacktestForm({ onSubmit, isLoading }: Props) {
   const { isDark } = useColorMode();
   const [prompt, setPrompt] = useState("");
-  const [settings, setSettings] = useState({
+  const [settings, setSettings] = useState<AdvancedSettingsValues>({
     universe: "hs300",
-    start_date: "2023-01-01",
-    end_date: "2025-12-31",
+    start_date: FALLBACK_MIN_START,
+    end_date: todayIso(),
     n_groups: 5,
     holding_period: 5,
-    benchmark: "hs300",
+    benchmark: "sh000001",
     neutralize_industry: true,
     neutralize_cap: true,
   });
+  const [minStartDate, setMinStartDate] = useState(FALLBACK_MIN_START);
+
+  useEffect(() => {
+    let alive = true;
+    fetchDateDefaults().then((defaults) => {
+      if (!alive) return;
+      const floor = defaults.minStartDate || defaults.start || FALLBACK_MIN_START;
+      setMinStartDate(floor);
+      setSettings((prev) => ({
+        ...prev,
+        start_date: defaults.start || floor,
+        end_date: defaults.end || todayIso(),
+      }));
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,7 +85,7 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
           </button>
         </div>
       </div>
-      <AdvancedSettings values={settings} onChange={setSettings} />
+      <AdvancedSettings values={settings} onChange={setSettings} minStartDate={minStartDate} />
     </form>
   );
 }

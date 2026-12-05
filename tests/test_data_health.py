@@ -56,6 +56,16 @@ def test_summary(env):
     assert d["first_year_histogram"]["2024"] == 2
 
 
+def test_summary_exposes_backtest_date_defaults(env):
+    """T10：回测默认日期由后端给出（结束日取镜像最新交易日，不写死）。"""
+    c = TestClient(api_server.app)
+    d = c.get("/api/v1/data-health/summary").json()
+    assert d["min_start_date"] == "2014-01-01"
+    assert d["default_start_date"] == "2014-01-01"
+    assert d["default_end_date"] == "2024-01-09"  # 夹具 meta 里最大的 last=20240109
+    assert d["default_end_date"] == d["latest_date"][:4] + "-" + d["latest_date"][4:6] + "-" + d["latest_date"][6:]
+
+
 def test_anomalies(env):
     c = TestClient(api_server.app)
     r = c.get("/api/v1/data-health/anomalies?limit=10")
