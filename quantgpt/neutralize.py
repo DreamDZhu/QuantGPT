@@ -44,8 +44,12 @@ def industry_neutralize(
         ind_mean = fv.groupby(ind).transform("mean")
         return fv - ind_mean
 
-    result = factor_df.groupby("trade_date", group_keys=False).apply(_neutralize_date)
-    return result
+    # FIX(2026-12-05): 与 cap_neutralize 同源缺陷 —— groupby.apply 按日期分组顺序返回，
+    # 调用方按原始行序赋值；行序非按日期排序（工程为股票优先）时结果整体错位。
+    out = pd.Series(np.nan, index=factor_df.index, dtype=float)
+    for _, g in factor_df.groupby("trade_date", sort=False):
+        out.loc[g.index] = _neutralize_date(g).values
+    return out
 
 
 def cap_neutralize(
@@ -64,27 +68,33 @@ def cap_neutralize(
         Neutralized factor values as Series (regression residuals).
     """
     def _neutralize_date(group):
-        fv = group["factor_value"].values
-        cap = group[cap_col].values
-        # Log transform
-        log_cap = np.log(cap + 1)
-        # Simple OLS: factor = a + b * log_cap + residual
-        valid = ~(np.isnan(fv) | np.isnan(log_cap) | (log_cap == 0))
-        if valid.sum() < 5:
-            return pd.Series(fv, index=group.index)
-        X = np.column_stack([np.ones(valid.sum()), log_cap[valid]])
-        y = fv[valid]
-        try:
-            beta = np.linalg.lstsq(X, y, rcond=None)[0]
-            predicted = X @ beta
-            residuals = np.full(len(fv), np.nan)
-            residuals[valid] = y - predicted
-            return pd.Series(residuals, index=group.index)
-        except Exception:
-            return pd.Series(fv, index=group.index)
+        fv = group["factor_value"].values.astype(float)
+        cap = group[cap_col].values.astype(float)
+        return _cap_residual(fv, cap, group.index)
 
-    result = factor_df.groupby("trade_date", group_keys=False).apply(_neutralize_date)
-    return result
+    # FIX(2026-12-05): groupby(...).apply 在只有 1 个日期时会退化成 DataFrame（长度 1），
+    # 导致 neutralize_factor 里 .values 长度不匹配。改为显式按组循环，索引严格对齐。
+    out = pd.Series(np.nan, index=factor_df.index, dtype=float)
+    for _, g in factor_df.groupby("trade_date", sort=False):
+        out.loc[g.index] = _neutralize_date(g).values
+    return out
+
+
+def _cap_residual(fv: np.ndarray, cap: np.ndarray, index) -> pd.Series:
+    """对单日截面做 factor ~ log(cap) 回归，返回残差。"""
+    log_cap = np.log(np.where(cap > 0, cap, np.nan))
+    valid = ~(np.isnan(fv) | np.isnan(log_cap) | (log_cap == 0))
+    if valid.sum() < 5:
+        return pd.Series(fv, index=index)
+    X = np.column_stack([np.ones(valid.sum()), log_cap[valid]])
+    y = fv[valid]
+    try:
+        beta = np.linalg.lstsq(X, y, rcond=None)[0]
+        residuals = np.full(len(fv), np.nan)
+        residuals[valid] = y - X @ beta
+        return pd.Series(residuals, index=index)
+    except Exception:
+        return pd.Series(fv, index=index)
 
 
 def neutralize_factor(
@@ -122,12 +132,59 @@ def neutralize_factor(
             logger.warning("Industry data not available, skipping industry neutralization")
 
     if market_cap:
-        # Use close * volume as rough market cap proxy (actual cap data not available)
-        work["market_cap"] = market_df["close"].values * market_df["volume"].values
+        # FIX(2026-12-05): 原实现用 close * volume —— 那是成交额，不是市值，
+        # 所谓"市值中性化"实际是按成交额中性化。现优先用行业表中的流通市值 nmc。
+        # 可用环境变量 QUANTGPT_CAP_SOURCE=amount 退回旧口径（便于 A/B）。
+        import os
+        src = os.environ.get("QUANTGPT_CAP_SOURCE", "nmc").lower()
+        caps = _load_nmc_caps(work["stock_code"]) if src == "nmc" else None
+        if caps is not None and caps.notna().mean() >= 0.5:
+            fill = caps.median()
+            work["market_cap"] = caps.fillna(fill).values
+            logger.info("market_cap neutralization: nmc (coverage %.0f%%; 缺失按中位数填充)",
+                        100 * caps.notna().mean())
+        else:
+            work["market_cap"] = market_df["close"].values * market_df["volume"].values
+            if src == "nmc":
+                logger.warning("market_cap neutralization: nmc coverage %.0f%% < 50%%, "
+                               "FALLBACK to close*volume (=turnover, not market cap)",
+                               (100 * caps.notna().mean()) if caps is not None else 0)
+            else:
+                logger.info("market_cap neutralization: close*volume (QUANTGPT_CAP_SOURCE=%s, 旧口径)", src)
         work["factor_value"] = cap_neutralize(work).values
         work = work.drop(columns=["market_cap"])
 
     return pd.Series(work["factor_value"].values, index=factor_values.index)
+
+
+def _load_nmc_caps(stock_codes: pd.Series) -> pd.Series | None:
+    """从行业表读取流通市值 nmc，按 stock_code 匹配。
+
+    nmc 为快照值（非时变），仅用作规模暴露的横截面控制变量；
+    因 cap_neutralize 取 log，单位（元/万元）不影响结果。
+    返回与输入等长的 Series（缺失为 NaN），失败返回 None。
+    """
+    cache_dir = _PROJECT_ROOT / "data" / "industry"
+    if not cache_dir.exists():
+        return None
+    files = sorted(cache_dir.glob("industry_*.parquet"))
+    if not files:
+        return None
+    for path in reversed(files):
+        try:
+            df = pd.read_parquet(path)
+        except Exception:
+            continue
+        if "nmc" not in df.columns or "stock_code" not in df.columns:
+            continue
+        codes = df["stock_code"].astype(str).str.replace(".", "", regex=False)
+        vals = pd.to_numeric(df["nmc"], errors="coerce")
+        vals = vals.where(vals > 0)          # nmc=0 视为缺失（否则 log 后变成极端负值）
+        mapping = pd.Series(vals.values, index=codes.values)
+        mapping = mapping[~mapping.index.duplicated(keep="last")]
+        want = stock_codes.astype(str).str.replace(".", "", regex=False)
+        return pd.Series(want.map(mapping).values, index=stock_codes.index)
+    return None
 
 
 def get_industry_data(stock_codes: list) -> pd.DataFrame | None:

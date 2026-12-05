@@ -555,24 +555,28 @@ class MarketDataFetcher:
                 bs_fetched = set()
                 if HAS_BAOSTOCK:
                     logger.info(f"[baostock] Fetching {len(to_fetch)} stocks...")
-                    with _bs_lock:
-                        _baostock_login()
-                        try:
-                            for code in to_fetch:
-                                df = self._fetch_remote_bs(code, start_date, end_date, already_logged_in=True)
-                                if df is not None and len(df) > 0:
-                                    existing = self._load_cache(code)
-                                    if existing is not None:
-                                        df = pd.concat([existing, df]).drop_duplicates("trade_date", keep="last").sort_values("trade_date")
-                                    self._save_cache(code, df)
-                                    filtered = df[(df["trade_date"] >= req_start) & (df["trade_date"] <= req_end)]
-                                    if len(filtered) > 0:
-                                        all_data.append(filtered)
-                                    bs_fetched.add(self._normalize_stock_code(code))
-                        finally:
-                            _baostock_logout()
+                    try:
+                        with _bs_lock:
+                            _baostock_login()
+                            try:
+                                for code in to_fetch:
+                                    df = self._fetch_remote_bs(code, start_date, end_date, already_logged_in=True)
+                                    if df is not None and len(df) > 0:
+                                        existing = self._load_cache(code)
+                                        if existing is not None:
+                                            df = pd.concat([existing, df]).drop_duplicates("trade_date", keep="last").sort_values("trade_date")
+                                        self._save_cache(code, df)
+                                        filtered = df[(df["trade_date"] >= req_start) & (df["trade_date"] <= req_end)]
+                                        if len(filtered) > 0:
+                                            all_data.append(filtered)
+                                        bs_fetched.add(self._normalize_stock_code(code))
+                            finally:
+                                _baostock_logout()
+                    except RuntimeError as bse:
+                        logger.warning(f"[baostock] unavailable (login failed): {bse}; falling back")
 
-                # Fallback: rqdatac for remaining stocks (optional, paid)
+                # Fallback 1: rqdatac for remaining stocks (optional, paid)
+                rq_fetched = set()
                 rq_remaining = [c for c in to_fetch if self._normalize_stock_code(c) not in bs_fetched]
                 if rq_remaining and _rqdatac_init():
                     for i in range(0, len(rq_remaining), 200):
@@ -587,6 +591,26 @@ class MarketDataFetcher:
                                 filtered = df[(df["trade_date"] >= req_start) & (df["trade_date"] <= req_end)]
                                 if len(filtered) > 0:
                                     all_data.append(filtered)
+                                rq_fetched.add(bs_code)
+
+                # Fallback 2: akshare（补丁：baostock 不可用/黑名单时自动降级，对齐多源设计）
+                ak_remaining = [c for c in to_fetch
+                                if self._normalize_stock_code(c) not in bs_fetched | rq_fetched]
+                if ak_remaining:
+                    import time as _time
+                    logger.info(f"[akshare] Fallback fetching {len(ak_remaining)} stocks...")
+                    for code in ak_remaining:
+                        bs_norm = self._normalize_stock_code(code)
+                        df = _fetch_akshare(bs_norm, start_date, end_date)
+                        if df is not None and len(df) > 0:
+                            existing = self._load_cache(bs_norm)
+                            if existing is not None:
+                                df = pd.concat([existing, df]).drop_duplicates("trade_date", keep="last").sort_values("trade_date")
+                            self._save_cache(bs_norm, df)
+                            filtered = df[(df["trade_date"] >= req_start) & (df["trade_date"] <= req_end)]
+                            if len(filtered) > 0:
+                                all_data.append(filtered)
+                        _time.sleep(0.6)
 
         if all_data:
             result = pd.concat(all_data, ignore_index=True)
@@ -739,7 +763,8 @@ def _fetch_akshare(bs_code: str, start_date: str, end_date: str) -> pd.DataFrame
         ak_start = start_date.replace("-", "")
         ak_end = end_date.replace("-", "")
 
-        df = ak.stock_zh_a_hist(
+        fn = getattr(ak, "stock_zh_a_hist_em", None) or ak.stock_zh_a_hist
+        df = fn(
             symbol=symbol, period="daily",
             start_date=ak_start, end_date=ak_end, adjust="qfq",
         )

@@ -245,15 +245,10 @@ def run_factor_backtest(
     top_g = actual_groups[-1]
     bot_g = actual_groups[0]
 
-    # Auto-detect factor direction: if bottom group outperforms top group,
-    # flip the labeling so "top" always means the best-performing group.
-    top_mean = daily_group_ret[top_g].mean()
-    bot_mean = daily_group_ret[bot_g].mean()
+    # FIXED(2026-12-05): 原实现用"全样本"分组收益均值决定因子方向（前视偏差），
+    # 导致 X 与 -X 得到完全相同的 fitness/Sharpe。现固定方向：高因子值 = 多头。
+    # 需要反向验证时，请在表达式中显式取负（如 -1 * ...）。
     flipped = False
-    if bot_mean > top_mean:
-        flipped = True
-        top_g, bot_g = bot_g, top_g
-        logger.info("Factor direction flipped: low factor values outperform high values")
 
     # 7. Strategy = best-performing group (long-only, A-share)
     strategy_series = daily_group_ret[top_g].copy()
