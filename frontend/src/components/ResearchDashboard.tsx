@@ -1,9 +1,11 @@
 import { useState, useEffect, useCallback } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
+import { ChevronLeft, ChevronRight, ExternalLink, Star } from "lucide-react";
 import { useColorMode } from "../contexts/ColorModeContext";
 import { useLang } from "../contexts/LangContext";
 import { authFetch } from "../api/client";
 import { getReportUrl } from "../api/client";
+import { ApiError, saveFactorFromTask } from "../api/factorLibrary";
+import { categoryLabel } from "../utils/factorCategories";
 import RobustnessCard from "./RobustnessCard";
 import type { Task } from "../types/backtest";
 
@@ -71,6 +73,11 @@ export default function ResearchDashboard() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [ratingFilter, setRatingFilter] = useState<RatingFilter>("all");
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  // T11：任务详情里的「保存因子」按钮状态（成功 / 已存在 409 / 失败都要有提示）
+  const [saveState, setSaveState] = useState<{ status: "idle" | "saving" | "ok" | "exists" | "err"; text: string }>({
+    status: "idle",
+    text: "",
+  });
   const pageSize = 20;
 
   const loadStats = useCallback(async () => {
@@ -102,6 +109,28 @@ export default function ResearchDashboard() {
     const id = setInterval(() => { loadStats(); loadTasks(); }, interval);
     return () => clearInterval(id);
   }, [hasActiveTasks, loadStats, loadTasks]);
+
+  useEffect(() => {
+    setSaveState({ status: "idle", text: "" });
+  }, [selectedTask?.task_id]);
+
+  const handleSaveFactor = async (task: Task) => {
+    setSaveState({ status: "saving", text: "" });
+    try {
+      const saved = await saveFactorFromTask(task.task_id);
+      setSaveState({
+        status: "ok",
+        text: t("saved_factor_ok").replace("%CATEGORY%", categoryLabel(t, saved.factor.category)),
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setSaveState({ status: "exists", text: t("saved_factor_exists") });
+      } else {
+        const reason = err instanceof Error ? err.message : String(err);
+        setSaveState({ status: "err", text: t("saved_factor_failed").replace("%REASON%", reason) });
+      }
+    }
+  };
 
   const handleFilterChange = (f: StatusFilter) => { setStatusFilter(f); setPage(1); };
   const handleRatingFilter = (r: RatingFilter) => { setRatingFilter(r); setPage(1); };
@@ -513,6 +542,29 @@ export default function ResearchDashboard() {
                   {t("report_failed")}
                 </span>
               ) : null}
+
+              {selectedTask.status === "completed" && getExpression(selectedTask) !== "—" && (
+                <div className="flex items-center gap-3 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={saveState.status === "saving"}
+                    onClick={() => void handleSaveFactor(selectedTask)}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-600 text-white text-sm font-medium hover:bg-teal-700 transition-colors disabled:opacity-50"
+                  >
+                    <Star className="h-4 w-4" />
+                    {saveState.status === "saving" ? t("saving_factor") : t("save_factor")}
+                  </button>
+                  {saveState.status === "ok" && (
+                    <span className={`text-sm ${isDark ? "text-emerald-400" : "text-emerald-700"}`}>{saveState.text}</span>
+                  )}
+                  {saveState.status === "exists" && (
+                    <span className={`text-sm ${isDark ? "text-amber-400" : "text-amber-700"}`}>{saveState.text}</span>
+                  )}
+                  {saveState.status === "err" && (
+                    <span className="text-sm text-red-500">{saveState.text}</span>
+                  )}
+                </div>
+              )}
 
               {selectedTask.result?.params && (
                 <div>

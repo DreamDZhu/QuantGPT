@@ -51,7 +51,7 @@ export default function FactorComparison({ savedExpressions }: Props) {
     setPickerLoading(true);
     try {
       const data = await fetchFactors();
-      setLibraryFactors(data);
+      setLibraryFactors(data.factors);
     } catch {
       setLibraryFactors([]);
     } finally {

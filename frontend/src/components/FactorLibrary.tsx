@@ -88,7 +88,7 @@ export default function FactorLibrary() {
     try {
       setLoading(true);
       const data = await fetchFactors();
-      setFactors(data);
+      setFactors(data.factors);
     } catch (e) {
       console.error("Failed to load factors:", e);
     } finally {

@@ -1,7 +1,11 @@
-import { useEffect, useState } from "react";
-import { Send, Loader2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Send, Loader2, Library } from "lucide-react";
 import type { BacktestRequest } from "../types/backtest";
 import { useColorMode } from "../contexts/ColorModeContext";
+import { useLang } from "../contexts/LangContext";
+import { FACTOR_CATEGORIES, fetchFactors } from "../api/factorLibrary";
+import type { FactorCategory, SavedFactor } from "../api/factorLibrary";
+import { CATEGORY_LABEL_KEY } from "../utils/factorCategories";
 import { fetchDateDefaults } from "../api/dataHealth";
 import AdvancedSettings, { type AdvancedSettingsValues } from "./AdvancedSettings";
 
@@ -18,6 +22,7 @@ interface Props {
 const FALLBACK_MIN_START = "2014-01-01";
 const todayIso = () => new Date().toISOString().slice(0, 10);
 
+
 export default function BacktestForm({ onSubmit, isLoading }: Props) {
   const { isDark } = useColorMode();
   const [prompt, setPrompt] = useState("");
@@ -32,6 +37,10 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
     neutralize_cap: true,
   });
   const [minStartDate, setMinStartDate] = useState(FALLBACK_MIN_START);
+  const { t } = useLang();
+  const [importCategory, setImportCategory] = useState<FactorCategory | "all">("all");
+  const [libraryFactors, setLibraryFactors] = useState<SavedFactor[]>([]);
+  const [importId, setImportId] = useState("");
 
   useEffect(() => {
     let alive = true;
@@ -49,6 +58,25 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
       alive = false;
     };
   }, []);
+
+  const loadLibrary = useCallback(async (category: FactorCategory | "all") => {
+    try {
+      const data = await fetchFactors(category === "all" ? {} : { category });
+      setLibraryFactors(data.factors);
+    } catch {
+      setLibraryFactors([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLibrary(importCategory);
+  }, [importCategory, loadLibrary]);
+
+  const selectClass = `mt-1 block w-full rounded-lg border px-3 py-2 text-sm focus:outline-none focus:ring-2 ${
+    isDark
+      ? "border-gray-700 bg-gray-800 text-gray-100 focus:ring-teal-500/20 focus:border-teal-500"
+      : "border-gray-200 bg-white focus:ring-teal-500/20 focus:border-teal-500"
+  }`;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -85,6 +113,51 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
           </button>
         </div>
       </div>
+      {/* T11：从因子库导入 —— 选中因子即把表达式填进输入框 */}
+      <div className={`rounded-xl border px-4 py-3 ${
+        isDark ? "border-gray-700 bg-gray-900" : "border-gray-200 bg-white"
+      }`}>
+        <div className="flex items-center gap-2 mb-2">
+          <Library className={`h-4 w-4 ${isDark ? "text-teal-400" : "text-teal-600"}`} />
+          <p className={`text-sm font-medium ${isDark ? "text-gray-200" : "text-gray-700"}`}>{t("import_title")}</p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label className="block">
+            <span className={`text-xs ${isDark ? "text-gray-400" : "text-gray-500"}`}>{t("import_category")}</span>
+            <select
+              value={importCategory}
+              onChange={(e) => { setImportCategory(e.target.value as FactorCategory | "all"); setImportId(""); }}
+              className={selectClass}
+            >
+              <option value="all">{t("cat_all")}</option>
+              {FACTOR_CATEGORIES.map((category) => (
+                <option key={category} value={category}>{t(CATEGORY_LABEL_KEY[category])}</option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className={`text-xs ${isDark ? "text-gray-400" : "text-gray-500"}`}>{t("import_pick")}</span>
+            <select
+              value={importId}
+              disabled={libraryFactors.length === 0}
+              onChange={(e) => {
+                const chosen = libraryFactors.find((f) => f.id === e.target.value);
+                setImportId(e.target.value);
+                if (chosen) setPrompt(chosen.expression);
+              }}
+              className={selectClass}
+            >
+              <option value="">{libraryFactors.length === 0 ? t("import_empty") : "—"}</option>
+              {libraryFactors.map((factor) => (
+                <option key={factor.id} value={factor.id}>
+                  {(factor.name || factor.expression).slice(0, 70)}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      </div>
+
       <AdvancedSettings values={settings} onChange={setSettings} minStartDate={minStartDate} />
     </form>
   );

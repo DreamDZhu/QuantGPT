@@ -1,13 +1,15 @@
-import { FlaskConical, Layers, BarChart3, LayoutDashboard, Activity } from "lucide-react";
+import { FlaskConical, Layers, BarChart3, LayoutDashboard, Activity, Library } from "lucide-react";
 import { useLang } from "../contexts/LangContext";
 
-export type MainTab = "backtest" | "composite" | "comparison" | "dashboard" | "health";
+export type MainTab = "backtest" | "composite" | "comparison" | "factors" | "dashboard" | "health";
 
 export const TABS: { id: MainTab; label: string; icon: typeof FlaskConical; color: string }[] = [
   { id: "dashboard", label: "研究总览", icon: LayoutDashboard, color: "amber" },
   { id: "backtest", label: "单因子回测", icon: FlaskConical, color: "blue" },
   { id: "composite", label: "多因子组合", icon: Layers, color: "purple" },
   { id: "comparison", label: "因子对比", icon: BarChart3, color: "emerald" },
+  // T11: 因子库 Tab —— 固定在「因子对比」之后、「数据健康」之前
+  { id: "factors", label: "因子库", icon: Library, color: "teal" },
   { id: "health", label: "数据健康", icon: Activity, color: "rose" },
 ];
 

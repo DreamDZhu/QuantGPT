@@ -12,6 +12,7 @@ import IterationPanel from "./components/IterationPanel";
 import CompositeBuilder from "./components/CompositeBuilder";
 import FactorComparison from "./components/FactorComparison";
 import ResearchDashboard from "./components/ResearchDashboard";
+import FactorLibraryPage from "./components/FactorLibraryPage";
 import DataHealth from "./components/DataHealth";
 import TabNavigation, { TABS } from "./components/TabNavigation";
 import type { MainTab } from "./components/TabNavigation";
@@ -50,8 +51,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchFactors().then((factors) => {
-      setSavedExpressions(new Set(factors.map((f) => f.expression)));
+    fetchFactors().then((data) => {
+      setSavedExpressions(new Set(data.factors.map((f) => f.expression)));
     }).catch(() => {});
   }, [factorLibKey]);
 
@@ -142,11 +143,15 @@ export default function App() {
     if (savedExpressions.has(expr)) return;
     setSaving(true);
     try {
+      // 评级快照一起存：因子库卡片要显示保存当时的评级
+      const summary = { ...((activeTask.result.backtest_summary as unknown as Record<string, unknown>) ?? {}) };
+      const rating = activeTask.result.interpretation?.rating;
+      if (rating) summary.rating = rating;
       await saveFactor({
         task_id: activeTask.task_id,
         expression: expr,
         metrics: activeTask.result.metrics as unknown as Record<string, unknown>,
-        backtest_summary: activeTask.result.backtest_summary as unknown as Record<string, unknown>,
+        backtest_summary: summary,
         params: activeTask.result.params as unknown as Record<string, unknown>,
         report_url: activeTask.result.report_url,
       });
@@ -236,6 +241,10 @@ export default function App() {
 
           {activeTab === "comparison" && (
             <FactorComparison savedExpressions={Array.from(savedExpressions)} />
+          )}
+
+          {activeTab === "factors" && (
+            <FactorLibraryPage onChanged={() => setFactorLibKey((k) => k + 1)} />
           )}
 
           {activeTab === "health" && (

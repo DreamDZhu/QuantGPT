@@ -225,7 +225,9 @@ from .routes.comparison import router as comparison_router
 from .routes.composite import router as composite_router
 from .routes.data_health import router as data_health_router
 from .routes.daily_summary import router as daily_summary_router
+from .routes.factor_library import legacy_router as factor_library_legacy_router
 from .routes.factor_library import router as factor_library_router
+from .routes.factor_library import task_router as factor_task_router
 from .routes.factor_values import router as factor_values_router
 from .routes.feedback import router as feedback_router
 from .routes.iteration_routes import router as iteration_router
@@ -236,6 +238,8 @@ from .routes.wq_brain_batch import router as wq_brain_batch_router
 app.include_router(sessions_router)
 app.include_router(admin_router)
 app.include_router(factor_library_router)
+app.include_router(factor_library_legacy_router)  # T11: 旧前缀 /api/v1/factor-library 保留兼容
+app.include_router(factor_task_router)             # T11: POST /api/v1/tasks/{task_id}/save_factor
 app.include_router(composite_router)
 app.include_router(comparison_router)
 app.include_router(daily_summary_router)

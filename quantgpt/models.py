@@ -123,10 +123,36 @@ class SavedFactor(Base):
     params = Column(JSON, nullable=True)            # 回测参数
     report_url = Column(String(500), nullable=True)
     market = Column(String(20), default="a_share", nullable=False)
+    # T11: 因子分类（自动推断，可被用户手动覆盖）。取值见 quantgpt/factor_classify.CATEGORIES
+    category = Column(String(32), nullable=False, default="custom", server_default="custom")
     created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
 
     user = relationship("User")
+    reports = relationship(
+        "SavedFactorReport",
+        back_populates="factor",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+
+class SavedFactorReport(Base):
+    """T11: 因子 ↔ 报告关联。同一个因子可以关联多次回测产出的报告。"""
+
+    __tablename__ = "saved_factor_reports"
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    factor_id = Column(Uuid, ForeignKey("saved_factors.id", ondelete="CASCADE"), nullable=False, index=True)
+    task_id = Column(String(12), nullable=False, index=True)
+    report_url = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    factor = relationship("SavedFactor", back_populates="reports")
+
+    __table_args__ = (
+        Index("ix_saved_factor_reports_factor_task", "factor_id", "task_id", unique=True),
+    )
 
 
 class Feedback(Base):

@@ -68,15 +68,46 @@ def _migrate_add_columns(connection):
         connection, inspector, "submitted_alphas", "tag",
         "ALTER TABLE submitted_alphas ADD COLUMN tag VARCHAR(100)",
     )
+    # T11: saved_factors.category（旧库升级）。列是新建的才回填，避免覆盖用户手动分类。
+    if _add_column_if_missing(
+        connection, inspector, "saved_factors", "category",
+        "ALTER TABLE saved_factors ADD COLUMN category VARCHAR(32) NOT NULL DEFAULT 'custom'",
+    ):
+        _backfill_factor_categories(connection)
 
 
-def _add_column_if_missing(connection, inspector, table, column, ddl):
+def _add_column_if_missing(connection, inspector, table, column, ddl) -> bool:
+    """幂等加列：已存在返回 False，真正加了列返回 True。"""
     import sqlalchemy as sa
-    if inspector.has_table(table):
-        cols = [c["name"] for c in inspector.get_columns(table)]
-        if column not in cols:
-            connection.execute(sa.text(ddl))
-            logger.info(f"Migration: added column {table}.{column}")
+    if not inspector.has_table(table):
+        return False
+    cols = [c["name"] for c in inspector.get_columns(table)]
+    if column in cols:
+        return False
+    connection.execute(sa.text(ddl))
+    logger.info(f"Migration: added column {table}.{column}")
+    return True
+
+
+def _backfill_factor_categories(connection) -> int:
+    """给升级前已存在的因子跑一次分类器（只在加列那一次执行）。"""
+    import sqlalchemy as sa
+
+    from .factor_classify import classify_expression
+    from .models import SavedFactor
+
+    rows = connection.execute(
+        sa.select(SavedFactor.id, SavedFactor.expression).where(
+            sa.or_(SavedFactor.category.is_(None), SavedFactor.category == "custom")
+        )
+    ).fetchall()
+    for row in rows:
+        category = classify_expression(row.expression or "").category
+        connection.execute(
+            sa.update(SavedFactor).where(SavedFactor.id == row.id).values(category=category)
+        )
+    logger.info("Migration: backfilled category for %d saved factors", len(rows))
+    return len(rows)
 
 
 async def close_db():

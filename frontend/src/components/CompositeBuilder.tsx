@@ -46,7 +46,7 @@ export default function CompositeBuilder({ onSubmit, isLoading, savedExpressions
     setPickerLoading(true);
     try {
       const data = await fetchFactors();
-      setLibraryFactors(data);
+      setLibraryFactors(data.factors);
     } catch {
       setLibraryFactors([]);
     } finally {
