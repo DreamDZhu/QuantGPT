@@ -538,7 +538,8 @@ def test_build_panel_coverage_threshold_and_financial_column(tmp_path) -> None:
     assert dr["financial_coverage"] == pytest.approx(1.0)
 
 
-def test_load_factor_filters_unusable_quadrant_and_universe(tmp_path) -> None:
+def test_load_factor_filters_unusable_quadrant_and_universe(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("QUANTGPT_PIT_COVERAGE_POLICY", fh.COVERAGE_POLICY_STRICT)  # 旧口径：meta usable 整期剔除
     pull_all(FakeXY(script=all_script()))
     build_panel()
     # 不可用季度（rd_ratio 20231231 覆盖率 25%）→ 自动剔除

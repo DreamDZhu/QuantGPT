@@ -9,12 +9,30 @@
 
 字段口径：表达式里的字段名与 ``fundamental_data.ALL_FUNDAMENTAL_NAMES`` 同源，映射见
 :data:`PIT_INDICATOR_ALIASES`（``roe→roe_ttm``、``roa→roa_ttm``、``gp_margin→gross_margin``
-……；面板里同名的指标同名匹配）。面板没有对应口径、或某字段在请求窗口内所有报告期的
-覆盖率都低于 :data:`COVERAGE_THRESHOLD` ⇒ 字段不可用：不补 0、不补均值，调用方拿到
-:class:`FundamentalDataUnavailable`（中英双语、点名字段与原因）。
+……；面板里同名的指标同名匹配）。面板没有对应口径 ⇒ 字段不可用：不补 0、不补均值，
+调用方拿到 :class:`FundamentalDataUnavailable`（中英双语、点名字段与原因）。
+
+缺失值策略（T16，与 ``fundamental_history`` 共用同一套开关，只改读取口径、不改数据）::
+
+    QUANTGPT_PIT_COVERAGE_POLICY = lenient(默认) | strict
+    QUANTGPT_PIT_MIN_COVERAGE    = 0.10
+    QUANTGPT_PIT_IMPUTE          = none(默认) | industry_median
+
+- **默认 lenient**：字段可用性只问「请求窗口内有没有任何一个有效值」——低覆盖率**不再**判
+  不可用，缺值以 NaN 交付，由 ``rank / zscore / ts_* / IC`` 自行跳过。只有 coverage 低于
+  ``QUANTGPT_PIT_MIN_COVERAGE`` 或有效样本 < ``PIT_MIN_VALID_SAMPLES`` 的报告期才整期不取；
+  窗口内一个有效值都没有 ⇒ 仍然报错（``no_valid_values``，中英双语）。
+- **strict 复现旧行为**：按覆盖率 60% 阈值/meta 的 usable 判定期次，低覆盖字段照旧报
+  ``low_coverage`` 不可用。
+- 每个字段都带覆盖率诊断：``coverage.periods``（逐期 codes/values_ok/coverage/usable/retained
+  与剔除原因）+ ``coverage.summary``（periods / usable / retained 计数），随 ``missing`` 清单
+  与日志一起给出。
+- ``QUANTGPT_PIT_IMPUTE=industry_median`` 时，宽表里的 NaN 才按 (交易日 × 申万一级行业)
+  中位数填（金融单独一组，不跨行业；见 :mod:`quantgpt.pit_impute`），并给出
+  ``<字段>_imputed`` 标记列；默认 ``none`` 时本层不调用它。
 
 覆盖率口径与 ``build_pit_panel`` 的 meta 一致：分母是**该 (指标, 报告期) 在面板里出现的全部
-代码**（不是请求的股票池）；meta.json 有 ``usable`` 标记时以它为准。
+代码**（不是请求的股票池）；meta.json 有 coverage/usable 时以它为准（它是剔除金融行业的口径）。
 
 口径变化提醒（对照 ``reports/计划_T15_基本面接入引擎.md`` §6）：走 PIT 之后 ``roe`` 是
 **TTM 归母净利 / 平均归母权益**（面板 ``roe_ttm``），``roa``/``gross_margin``/``net_margin``
@@ -36,12 +54,25 @@ from typing import Any, Iterable, Mapping
 
 import pandas as pd
 
-from .fundamental_history import INDICATORS, panel_meta_path, panel_path
+from .fundamental_history import (
+    COVERAGE_POLICY_STRICT,
+    INDICATORS,
+    USABLE_COVERAGE_THRESHOLD,
+    coverage_policy,
+    min_valid_samples,
+    panel_meta_path,
+    panel_path,
+    period_coverage_facts,
+    pit_min_coverage,
+    retain_period,
+)
+from .pit_impute import IMPUTE_INDUSTRY_MEDIAN, apply_impute_policy, impute_policy
 
 logger = logging.getLogger(__name__)
 
-#: 字段-报告期覆盖率阈值：低于它的报告期在引擎侧不可用（与 build_pit_panel 的 meta 同一条规则）。
-COVERAGE_THRESHOLD = 0.6
+#: 旧版（strict）的可用性阈值：低于它的报告期在 strict 策略下不可用（与 build_pit_panel 的
+#: meta 同一条规则）。默认 lenient 策略下它只出现在诊断里，不再决定字段可用性。
+COVERAGE_THRESHOLD = USABLE_COVERAGE_THRESHOLD
 
 #: 窗口起点之前还要看多久的公告，用来给「向前取值」做种子（年报最迟次年 4 月末公告）。
 SEED_LOOKBACK_DAYS = 1095
@@ -90,6 +121,8 @@ _REASON_TEXT: dict[str, tuple[str, str]] = {
     "no_rows_in_window": ("请求窗口内没有该字段的公告记录", "no records for this field inside the requested window"),
     "no_rows_for_universe": ("面板里这个字段对请求股票池没有记录", "panel has no rows for the requested universe"),
     "low_coverage": ("窗口内所有报告期的覆盖率都低于阈值，字段不可用", "every report period in the window is below the coverage threshold"),
+    "coverage_below_floor": ("窗口内所有报告期的覆盖率都低于最低覆盖率下限", "every report period in the window is below the minimum coverage floor"),
+    "no_valid_values": ("窗口内这个字段没有任何有效值（面板有记录但全是缺失），因子只能是 NaN", "the field has no valid value inside the requested window (panel rows exist but every value is missing)"),
     "bad_market_frame": ("行情帧缺 stock_code/trade_date 列", "market frame lacks stock_code/trade_date columns"),
 }
 
@@ -421,16 +454,6 @@ def resolve_indicator(field: str) -> dict[str, Any]:
     return result
 
 
-def _meta_periods(meta: Mapping[str, Any] | None, indicator: str) -> dict[str, Mapping[str, Any]]:
-    if not isinstance(meta, Mapping):
-        return {}
-    blob = (meta.get("indicators") or {}).get(indicator) or {}
-    periods = blob.get("periods") or {}
-    if not isinstance(periods, Mapping):
-        return {}
-    return {str(p): info for p, info in periods.items() if isinstance(info, Mapping)}
-
-
 # ─── 覆盖率与取行 ──────────────────────────────────────────────────
 
 
@@ -441,12 +464,21 @@ def indicator_coverage_report(
     *,
     meta: Mapping[str, Any] | None = None,
     frame: pd.DataFrame | None = None,
+    policy: str | None = None,
 ) -> dict[str, Any]:
-    """该指标在窗口内每个报告期的覆盖率（分母 = 面板里该期出现的全部代码）。
+    """该指标在窗口内每个报告期的覆盖率与保留判定（分母 = 面板里该期出现的全部代码）。
 
-    meta.json 有 ``usable`` 时以它为准（它的分母还剔除了金融行业，本地复现不了）；否则用
-    面板自己算：coverage = 有值行数 / 出现过的代码数，低于 :data:`COVERAGE_THRESHOLD` 即不可用。
+    数字口径与 meta 一致（meta 有 coverage/values_ok 时采信 meta，否则按面板现算）。每期给两条
+    结论：``usable`` 是旧口径（meta.usable，没有就现算 coverage ≥ :data:`COVERAGE_THRESHOLD`），
+    ``retained`` 是当前策略实际会用的期次——默认 lenient 只剔 coverage 低于
+    ``QUANTGPT_PIT_MIN_COVERAGE`` 或有效样本 < ``PIT_MIN_VALID_SAMPLES`` 的期，strict 等同 ``usable``。
+    ``summary`` 汇总 periods / usable / retained / 有效值样本数。
+
+    ``reason`` 只在「这个字段真的取不到」时给：面板没有这个指标、窗口内没有行、窗口内一个有效值
+    都没有（``no_valid_values``）；strict 策略下再加旧的 ``low_coverage``。**低覆盖率本身在默认
+    策略下不是错误**——缺值以 NaN 交付，下游 rank/zscore/IC 自己跳过。
     """
+    chosen = coverage_policy(policy)
     if frame is None:
         lower = _shift_date(_compact_date(start_date), -SEED_LOOKBACK_DAYS)
         frame = load_panel_rows([indicator], lower, _compact_date(end_date))
@@ -454,9 +486,14 @@ def indicator_coverage_report(
         meta = load_panel_meta()
     report: dict[str, Any] = {
         "indicator": indicator,
+        "policy": chosen,
         "threshold": COVERAGE_THRESHOLD,
+        "min_coverage": pit_min_coverage(),
+        "min_valid_samples": min_valid_samples(),
         "periods": {},
         "usable_periods": [],
+        "retained_periods": [],
+        "summary": {"periods": 0, "usable": 0, "retained": 0, "valid_value_samples": 0},
         "reason": None,
     }
     if frame is None or "indicator" not in frame.columns:
@@ -474,30 +511,48 @@ def indicator_coverage_report(
         report["reason"] = _reason("no_rows_in_window", f"{start_i}..{end_i}", f"{start_i}..{end_i}")
         return report
 
-    meta_periods = _meta_periods(meta, indicator)
-    for period, group in sub.groupby("report_period"):
-        codes = int(group["code"].nunique())
-        values_ok = int(group["value"].notna().sum())
-        coverage = (values_ok / codes) if codes else 0.0
-        entry = meta_periods.get(str(period))
-        if isinstance(entry, Mapping) and "usable" in entry:
-            usable, source = bool(entry["usable"]), "meta"
-        else:
-            usable, source = coverage >= COVERAGE_THRESHOLD, "panel"
+    facts = period_coverage_facts(
+        indicator, sub, meta=meta, only_periods=sub["report_period"].astype(str).unique()
+    )
+    for period, fact in facts.items():
+        usable, _ = retain_period(fact, policy=COVERAGE_POLICY_STRICT, strict_without_meta="coverage_threshold")
+        retained, drop_reason = retain_period(fact, policy=chosen, strict_without_meta="coverage_threshold")
         report["periods"][str(period)] = {
-            "codes": codes,
-            "values_ok": values_ok,
-            "coverage": coverage,
-            "usable": usable,
-            "coverage_source": source,
+            "codes": int(fact["codes"]),
+            "values_ok": int(fact["values_ok"]),
+            "coverage": fact["coverage"],
+            "usable": bool(usable),
+            "retained": bool(retained),
+            "drop_reason": drop_reason,
+            "coverage_source": fact["coverage_source"],
         }
     report["usable_periods"] = sorted(p for p, info in report["periods"].items() if info["usable"])
-    if not report["usable_periods"]:
-        best = max((info["coverage"] for info in report["periods"].values()), default=0.0)
+    report["retained_periods"] = sorted(p for p, info in report["periods"].items() if info["retained"])
+    report["summary"] = {
+        "periods": len(report["periods"]),
+        "usable": len(report["usable_periods"]),
+        "retained": len(report["retained_periods"]),
+        "valid_value_samples": sum(info["values_ok"] for info in report["periods"].values() if info["retained"]),
+    }
+    if not report["retained_periods"]:
+        best = max((info["coverage"] or 0.0 for info in report["periods"].values()), default=0.0)
+        if chosen == COVERAGE_POLICY_STRICT:
+            report["reason"] = _reason(
+                "low_coverage",
+                f"最高覆盖率 {best:.0%} < 阈值 {COVERAGE_THRESHOLD:.0%}",
+                f"best coverage {best:.0%} < threshold {COVERAGE_THRESHOLD:.0%}",
+            )
+        else:
+            report["reason"] = _reason(
+                "coverage_below_floor",
+                f"最高覆盖率 {best:.0%} < 下限 {report['min_coverage']:.0%} 或有效样本 < {report['min_valid_samples']}",
+                f"best coverage {best:.0%} < floor {report['min_coverage']:.0%} or fewer than {report['min_valid_samples']} valid samples",
+            )
+    elif report["summary"]["valid_value_samples"] == 0:
         report["reason"] = _reason(
-            "low_coverage",
-            f"最高覆盖率 {best:.0%} < 阈值 {COVERAGE_THRESHOLD:.0%}",
-            f"best coverage {best:.0%} < threshold {COVERAGE_THRESHOLD:.0%}",
+            "no_valid_values",
+            f"{start_i}..{end_i} 内 {report['summary']['periods']} 个报告期没有任何有效值",
+            f"no valid value in {report['summary']['periods']} report periods inside {start_i}..{end_i}",
         )
     return report
 
@@ -552,10 +607,23 @@ def build_wide_frame(
                 "reason_code": resolved["reason_code"],
                 "reason": resolved["reason"],
                 "reason_en": resolved["reason_en"],
-                "coverage": {"threshold": COVERAGE_THRESHOLD, "periods": {}, "usable_periods": []},
+                "coverage": {"policy": coverage_policy(), "threshold": COVERAGE_THRESHOLD,
+                            "periods": {}, "usable_periods": [], "retained_periods": [],
+                            "summary": {"periods": 0, "usable": 0, "retained": 0,
+                                        "valid_value_samples": 0}},
             })
             continue
         report = indicator_coverage_report(indicator, start_date, end_date, meta=meta, frame=frame)
+        coverage_block = {
+            "policy": report["policy"],
+            "threshold": report["threshold"],
+            "min_coverage": report["min_coverage"],
+            "min_valid_samples": report["min_valid_samples"],
+            "periods": report["periods"],
+            "usable_periods": report["usable_periods"],
+            "retained_periods": report["retained_periods"],
+            "summary": report["summary"],
+        }
         if report["reason"] is not None:
             coverage_reason: dict[str, str] = report["reason"]
             missing.append({
@@ -564,13 +632,12 @@ def build_wide_frame(
                 "reason_code": coverage_reason["reason_code"],
                 "reason": coverage_reason["reason"],
                 "reason_en": coverage_reason["reason_en"],
-                "coverage": {"threshold": report["threshold"], "periods": report["periods"],
-                            "usable_periods": report["usable_periods"]},
+                "coverage": coverage_block,
             })
             continue
-        usable = set(report["usable_periods"])
+        kept = set(report["retained_periods"])
         rows = frame[(frame["indicator"] == indicator)
-                     & (frame["report_period"].isin(usable))
+                     & (frame["report_period"].isin(kept))
                      & (frame["trade_date"] >= lower_bound)
                      & (frame["trade_date"] <= end_i)
                      & (frame["code"].isin(codes6))]
@@ -582,8 +649,23 @@ def build_wide_frame(
                 "reason_code": reason["reason_code"],
                 "reason": reason["reason"],
                 "reason_en": reason["reason_en"],
-                "coverage": {"threshold": report["threshold"], "periods": report["periods"],
-                            "usable_periods": report["usable_periods"]},
+                "coverage": coverage_block,
+            })
+            continue
+        # 字段可用性 = 窗口内（请求股票池里）是否存在任何一个有效值；低覆盖率本身不是错误。
+        if int(pd.to_numeric(rows["value"], errors="coerce").notna().sum()) == 0:
+            reason = _reason(
+                "no_valid_values",
+                f"指标 {indicator} 对请求的 {len(codes6)} 只票在 {start_i}..{end_i} 没有任何有效值",
+                f"indicator {indicator} has no valid value for the {len(codes6)} requested codes in {start_i}..{end_i}",
+            )
+            missing.append({
+                "field": field,
+                "indicator": indicator,
+                "reason_code": reason["reason_code"],
+                "reason": reason["reason"],
+                "reason_en": reason["reason_en"],
+                "coverage": coverage_block,
             })
             continue
         pivoted = (
@@ -594,8 +676,11 @@ def build_wide_frame(
         pivoted[field] = pd.to_numeric(pivoted[field], errors="coerce")
         wide = pivoted if wide is None else wide.merge(pivoted, on=["code", "trade_date"], how="outer")
         logger.info(
-            "[pit_fundamentals] %s → %s：%s 行 / %s 只 / 可用报告期 %s（生效日窗口 %s..%s，请求窗口 %s..%s）",
-            field, indicator, len(rows), rows["code"].nunique(), len(usable), lower_bound, end_i, start_i, end_i,
+            "[pit_fundamentals] %s → %s：%s 行 / %s 只 / policy=%s 保留报告期 %s（旧口径可用 %s、覆盖率 %s/%s）"
+            "（生效日窗口 %s..%s，请求窗口 %s..%s）",
+            field, indicator, len(rows), rows["code"].nunique(), report["policy"], len(kept),
+            len(report["usable_periods"]), report["summary"]["usable"], report["summary"]["periods"],
+            lower_bound, end_i, start_i, end_i,
         )
     return wide, missing
 
@@ -667,8 +752,22 @@ def enrich_market_data_pit(
         return market_df, missing
     merged = _merge_wide(market_df, wide)
     supplied = sorted({c for c in wide.columns if c not in ("code", "trade_date")})
+    imputed: dict[str, int] = {}
+    if supplied and impute_policy() == IMPUTE_INDUSTRY_MEDIAN:
+        # 只有显式打开 QUANTGPT_PIT_IMPUTE=industry_median 才填：按 (交易日 × 申万一级行业)
+        # 中位数填 NaN（金融单独一组、不跨行业），并给 <字段>_imputed 标记列，便于把这批
+        # 填充样本从 IC/分组检验里排除。默认 none，这条路径不会被走到。
+        for field in supplied:
+            filled, mask = apply_impute_policy(
+                merged[["stock_code", "trade_date", field]].copy(), None,
+                value_col=field, code_col="stock_code", date_col="trade_date", indicator_col=None,
+            )
+            merged[field] = filled[field].to_numpy()
+            merged[f"{field}_imputed"] = mask.to_numpy(dtype=bool)
+            imputed[field] = int(mask.sum())
     logger.info(
-        "[pit_fundamentals] PIT 增列：字段 %s，不可用 %s（面板 %s 行 / 窗口 %s..%s）",
+        "[pit_fundamentals] PIT 增列：字段 %s，不可用 %s（面板 %s 行 / 窗口 %s..%s / imputed %s）",
         supplied, [m["field"] for m in missing], status["rows"], _compact_date(start_date), _compact_date(end_date),
+        imputed or "none",
     )
     return merged, missing

@@ -14,6 +14,7 @@ import pandas as pd
 
 # T15：基本面不可用的异常类型只有一处定义（pit_fundamentals）；这里 re-export 让
 # 路由/调用方可以 `from quantgpt.fundamental_data import FundamentalDataUnavailable`。
+from .fundamental_history import INDICATORS
 from .pit_fundamentals import FundamentalDataUnavailable  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,14 @@ DERIVED_VARIABLES: dict[str, list[str]] = {
 
 ALL_FUNDAMENTAL_NAMES: frozenset = frozenset(FUNDAMENTAL_VARIABLES.keys()) | frozenset(DERIVED_VARIABLES.keys()) | frozenset(["dividend_yield"])
 
+#: 本地 PIT 面板独有的口径（``rd_ratio``、``accruals``…）：T16 起它们也是**可请求字段**——
+#: 表达式里写这些名字必须能解析，``detect_fundamental_vars`` 必须把它们交给增列层（走 PIT）。
+#: 它们不在 baostock/rqdatac 的注册表里，所以 ``get_needed_apis`` 不会为它们去联网拉数。
+PIT_FIELD_NAMES: frozenset = frozenset(INDICATORS.keys())
+
+#: 引擎允许出现在表达式里、并会去取数的全部基本面字段名。
+ALL_REQUESTABLE_FUNDAMENTAL_NAMES: frozenset = ALL_FUNDAMENTAL_NAMES | PIT_FIELD_NAMES
+
 # Reverse map: baostock field -> user-facing name
 _BS_TO_USER: dict[str, str] = {v[1]: k for k, v in FUNDAMENTAL_VARIABLES.items()}
 
@@ -126,9 +135,12 @@ _API_FIELDS: dict[str, list[str]] = {
 
 
 def detect_fundamental_vars(expression: str) -> set[str]:
-    """Scan expression for fundamental variable names. Returns set of matched names."""
+    """Scan expression for fundamental variable names. Returns set of matched names.
+
+    含 PIT 独有口径（见 :data:`PIT_FIELD_NAMES`）：表达式写了 ``rd_ratio`` 就必须去问本地面板要数。
+    """
     tokens = set(re.findall(r'\b[a-z_]+\b', expression.lower()))
-    return tokens & ALL_FUNDAMENTAL_NAMES
+    return tokens & ALL_REQUESTABLE_FUNDAMENTAL_NAMES
 
 
 def get_needed_apis(var_names: set[str]) -> set[str]:

@@ -44,6 +44,20 @@
     data/xingyao/fundamentals_pit/panel.parquet      # 长表 code,trade_date,indicator,value,ann_date,report_period
     data/xingyao/fundamentals_pit/meta.json          # 每指标每报告期覆盖率（<60% usable=false）
 
+PIT 缺失值策略（T16，三个开关都只改**读取口径**，不改数据值、不需要重建面板）::
+
+    QUANTGPT_PIT_COVERAGE_POLICY = lenient | strict   # 默认 lenient
+        lenient：保留 NaN。只剔除 coverage < QUANTGPT_PIT_MIN_COVERAGE 或有效样本
+                 < PIT_MIN_VALID_SAMPLES(5) 的报告期；meta 的 usable 只当覆盖度提示。
+        strict：完全复现旧行为——按 meta.json 的 usable=false 整期剔除。
+    QUANTGPT_PIT_MIN_COVERAGE    = 0.10               # lenient 的报告期覆盖率下限
+    QUANTGPT_PIT_IMPUTE          = none | industry_median   # 默认 none（见 quantgpt/pit_impute.py）
+
+默认 lenient 的理由：下游 ``rank / zscore / ts_* / IC`` 本来就跳过 NaN，整期剔除只会把
+真实存在的值（例如 rd_ratio 披露率低的季度）一起丢掉，人为压缩因子覆盖。需要稠密矩阵时
+再显式打开 ``QUANTGPT_PIT_IMPUTE=industry_median``（交易日 × 申万一级行业中位数，金融单独组，
+填出来的格子带 imputed 标记）。
+
 口径纪律（用户已确认的研究口径）：2014-01-01 起；ANN_DATE+1 交易日生效；缺失保留
 NaN（不填 0/均值，零分母也 NaN）；同一报告期多次公告只取最早有效公告；金融行业
 （申万 sw1 ∈ {银行, 非银金融}）结构性缺失单列（financial 标记，覆盖率分母剔除金融）；
@@ -102,6 +116,16 @@ __all__ = [
     "build_pit_panel",
     "load_factor",
     "load_industry_map",
+    "COVERAGE_POLICY_LENIENT",
+    "COVERAGE_POLICY_STRICT",
+    "USABLE_COVERAGE_THRESHOLD",
+    "PIT_MIN_COVERAGE_DEFAULT",
+    "PIT_MIN_VALID_SAMPLES",
+    "coverage_policy",
+    "pit_min_coverage",
+    "min_valid_samples",
+    "period_coverage_facts",
+    "retain_period",
 ]
 
 STATEMENT_TABLES: tuple[str, ...] = ("income", "balance_sheet", "cash_flow", "dividend")
@@ -163,7 +187,57 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 PANEL_COLUMNS: tuple[str, ...] = ("code", "trade_date", "indicator", "value", "ann_date", "report_period")
 
-#: 覆盖率判可用：分母（非金融样本数）必须 >0 且 coverage >= 0.6
+#: ─── PIT 缺失值策略（T16）──────────────────────────────────────────
+#: meta.json 里 ``usable`` 的旧阈值：分母（非金融样本数）必须 >0 且 coverage >= 0.6。
+#: T16 之后它只是**覆盖度提示**（健康页/诊断用）；只有 ``QUANTGPT_PIT_COVERAGE_POLICY=strict``
+#: 时 load_factor 才按它剔期。
+USABLE_COVERAGE_THRESHOLD = 0.6
+
+COVERAGE_POLICY_LENIENT = "lenient"
+COVERAGE_POLICY_STRICT = "strict"
+
+#: lenient 策略下报告期的最低覆盖率（``QUANTGPT_PIT_MIN_COVERAGE`` 可覆盖）。
+PIT_MIN_COVERAGE_DEFAULT = 0.10
+
+#: lenient 策略下期次最少要有几个有效样本（低于它就剔期：整个季度只剩个位数样本没有统计意义）。
+#: 测试里 monkeypatch 这个常量即可构造边界样本。
+PIT_MIN_VALID_SAMPLES = 5
+
+COVERAGE_RULE_TEXT = (
+    "denominator 排除金融行业（结构性缺失单列）；"
+    f"coverage < {USABLE_COVERAGE_THRESHOLD} ⇒ usable=false（仅作覆盖度提示）"
+)
+
+
+def coverage_policy(raw: str | None = None) -> str:
+    """``QUANTGPT_PIT_COVERAGE_POLICY=lenient|strict``（默认 ``lenient``）。非法值按 lenient 并记日志。"""
+    value = (raw if raw is not None else os.environ.get("QUANTGPT_PIT_COVERAGE_POLICY") or "").strip().lower()
+    if not value:
+        return COVERAGE_POLICY_LENIENT
+    if value in (COVERAGE_POLICY_LENIENT, COVERAGE_POLICY_STRICT):
+        return value
+    logger.warning(
+        "[fundamental_history] QUANTGPT_PIT_COVERAGE_POLICY=%r 不是 lenient|strict，按 lenient 处理", value
+    )
+    return COVERAGE_POLICY_LENIENT
+
+
+def pit_min_coverage() -> float:
+    """``QUANTGPT_PIT_MIN_COVERAGE``（默认 0.10，裁剪到 [0, 1]）。非法值用默认并记日志。"""
+    raw = (os.environ.get("QUANTGPT_PIT_MIN_COVERAGE") or "").strip()
+    if not raw:
+        return PIT_MIN_COVERAGE_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("[fundamental_history] QUANTGPT_PIT_MIN_COVERAGE=%r 不是数字，用默认 %s", raw, PIT_MIN_COVERAGE_DEFAULT)
+        return PIT_MIN_COVERAGE_DEFAULT
+    return min(max(value, 0.0), 1.0)
+
+
+def min_valid_samples() -> int:
+    """lenient 策略下期次的最少有效样本数（常量 :data:`PIT_MIN_VALID_SAMPLES`，非负）。"""
+    return max(0, int(PIT_MIN_VALID_SAMPLES))
 
 #: 指标注册表：name → (分类, 来源表集合)。派生公式见 derive_indicators 内实现。
 INDICATORS: dict[str, tuple[str, frozenset[str]]] = {
@@ -1007,7 +1081,9 @@ def build_pit_panel(
     生效规则：每个指标值在 ANN_DATE 的**下一交易日**生效（公告当日与之前无值）；
     指标公告日 = 其来源表最早公告的最大值；同一报告期多次公告只取最早有效公告
     （derive 层已做）。meta 记录每指标每报告期覆盖率（**分母剔除金融行业**，金融
-    单列 financial_coverage），coverage < 0.6 ⇒ usable=false（load_factor 自动剔除）。
+    单列 financial_coverage），coverage < :data:`USABLE_COVERAGE_THRESHOLD` ⇒
+    usable=false。**T16：usable 只是覆盖度提示**，默认（lenient）不再据此整期剔除，
+    见 :func:`load_factor` 与模块 docstring 的三个环境变量。
     """
     start_i = _compact_date(start)
     end_i = _compact_date(end) if end is not None else int(_date.today().strftime("%Y%m%d"))
@@ -1050,7 +1126,7 @@ def build_pit_panel(
     meta: dict[str, Any] = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "window": [start_i, end_i],
-        "coverage_rule": "denominator 排除金融行业（结构性缺失单列）；coverage < 0.6 ⇒ usable=false",
+        "coverage_rule": COVERAGE_RULE_TEXT,
         "indicators": {},
     }
     grouped = derived_df.groupby(["indicator", "report_period"], sort=False)
@@ -1068,7 +1144,7 @@ def build_pit_panel(
             "coverage": coverage,
             "financial_codes": fin_denom,
             "financial_coverage": (fin_ok / fin_denom) if fin_denom else None,
-            "usable": bool(denom > 0 and coverage is not None and coverage >= 0.6),
+            "usable": bool(denom > 0 and coverage is not None and coverage >= USABLE_COVERAGE_THRESHOLD),
         }
         meta["indicators"].setdefault(str(indicator), {"periods": {}})["periods"][str(period)] = entry
     for indicator in INDICATORS:
@@ -1099,13 +1175,131 @@ def build_pit_panel(
     return {"panel": panel, "meta": meta, "stats": stats}
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
+
+
+def _meta_period_entries(meta: Mapping[str, Any] | None, indicator: str) -> dict[str, Mapping[str, Any]]:
+    if not isinstance(meta, Mapping):
+        return {}
+    blob = (meta.get("indicators") or {}).get(indicator) or {}
+    periods = blob.get("periods") or {}
+    if not isinstance(periods, Mapping):
+        return {}
+    return {str(p): info for p, info in periods.items() if isinstance(info, Mapping)}
+
+
+def period_coverage_facts(
+    indicator: str,
+    frame: pd.DataFrame | None,
+    *,
+    meta: Mapping[str, Any] | None = None,
+    only_periods: Iterable[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """每个报告期的覆盖率**事实**（只报数，不判断能不能用）。
+
+    口径与 meta 一致：分母 = 该 (指标, 报告期) 在面板里出现过的全部代码，``values_ok`` = 其中
+    至少有一个非 NaN 值的代码数，``coverage = values_ok / codes``。meta.json 里有该期记录时
+    直接采信 meta（它的分母剔除了金融行业，面板现算复现不了），没有就按面板现算
+    （``coverage_source`` 标明用了哪一边）。``usable_meta`` 是 meta 的 usable 原值（没有就 None）。
+    给了 ``only_periods`` 就只报这些期次（调用方用它把范围限定在自己真正读到的行）。
+    保留/剔除的判断在 :func:`retain_period`。
+    """
+    entries = _meta_period_entries(meta, indicator)
+    observed: dict[str, dict[str, int]] = {}
+    if frame is not None and len(frame) and {"report_period", "code"} <= set(frame.columns):
+        work = frame.copy()
+        work["report_period"] = work["report_period"].astype(str)
+        values = (pd.to_numeric(work["value"], errors="coerce") if "value" in work.columns
+                  else pd.Series(index=work.index, dtype="float64"))
+        for period, group in work.groupby("report_period", sort=False):
+            group_values = values.loc[group.index]
+            observed[str(period)] = {
+                "codes": int(group["code"].astype(str).nunique()),
+                "values_ok": int(group.loc[group_values.notna(), "code"].astype(str).nunique()),
+            }
+
+    facts: dict[str, dict[str, Any]] = {}
+    wanted_periods = {str(p) for p in only_periods} if only_periods is not None else None
+    for period in sorted(set(entries) | set(observed)):
+        if wanted_periods is not None and str(period) not in wanted_periods:
+            continue
+        entry = entries.get(period) or {}
+        obs = observed.get(period) or {}
+        if _is_number(entry.get("coverage")) and entry.get("values_ok") is not None:
+            codes = int(entry.get("codes") or 0)
+            values_ok = int(entry.get("values_ok") or 0)
+            coverage: float | None = float(entry["coverage"])
+            source = "meta"
+        else:
+            codes = int(obs.get("codes") or entry.get("codes") or 0)
+            values_ok = int(obs.get("values_ok") or (entry.get("values_ok") or 0))
+            coverage = (values_ok / codes) if codes else None
+            source = "panel" if period in observed else "meta"
+        usable = entry.get("usable")
+        facts[str(period)] = {
+            "period": str(period),
+            "codes": codes,
+            "values_ok": values_ok,
+            "coverage": coverage,
+            "usable_meta": usable if isinstance(usable, bool) else None,
+            "coverage_source": source,
+        }
+    return facts
+
+
+def retain_period(
+    fact: Mapping[str, Any],
+    *,
+    policy: str | None = None,
+    min_coverage: float | None = None,
+    min_samples: int | None = None,
+    strict_without_meta: str = "usable_true",
+) -> tuple[bool, str | None]:
+    """这个报告期保不保留 → ``(保留?, 剔除原因)``。
+
+    - ``lenient``（默认）：只剔 coverage < :func:`pit_min_coverage` 或有效样本 < :func:`min_valid_samples`
+      的期；其余**整期保留**，缺值就是 NaN（下游 rank/zscore/IC 自己跳过）。
+    - ``strict``：复现旧行为——按 meta 的 ``usable`` 整期剔。meta 里没这个期次时按
+      ``strict_without_meta``：``usable_true`` = load_factor 的旧语义（没记录就当可用），
+      ``coverage_threshold`` = pit_fundamentals 的旧语义（现算 coverage < 0.6 即不可用）。
+    """
+    chosen = coverage_policy(policy)
+    coverage = fact.get("coverage")
+    if chosen == COVERAGE_POLICY_STRICT:
+        usable = fact.get("usable_meta")
+        if usable is None:
+            if strict_without_meta == "coverage_threshold" and coverage is not None:
+                if coverage >= USABLE_COVERAGE_THRESHOLD:
+                    return True, None
+                return False, "low_coverage"
+            return True, None
+        if bool(usable):
+            return True, None
+        return False, "low_coverage"
+    if coverage is not None and coverage < (pit_min_coverage() if min_coverage is None else float(min_coverage)):
+        return False, "coverage_below_floor"
+    if int(fact.get("values_ok") or 0) < (min_valid_samples() if min_samples is None else int(min_samples)):
+        return False, "too_few_valid_samples"
+    return True, None
+
+
 def load_factor(
     indicator: str,
     start: str | None = None,
     end: str | None = None,
     universe: Iterable[str] | None = None,
+    *,
+    policy: str | None = None,
 ) -> pd.DataFrame:
-    """读 PIT 面板取某指标（自动剔除 usable=false 的报告期）；无缓存/无该指标 → 空 DataFrame。"""
+    """读 PIT 面板取某指标；无缓存/无该指标 → 空 DataFrame。
+
+    缺失值策略（T16）：默认 **lenient** —— 保留 NaN（rank/zscore/ts_*/IC 本来就跳过 NaN），
+    只剔除 coverage < ``QUANTGPT_PIT_MIN_COVERAGE``（默认 0.10）或有效样本 <
+    :data:`PIT_MIN_VALID_SAMPLES`（5）的报告期；meta 的 ``usable`` 只当覆盖度提示。
+    ``QUANTGPT_PIT_COVERAGE_POLICY=strict``（或参数 ``policy="strict"``）完全复现旧行为：
+    按 meta.json 的 usable=false 整期剔除。覆盖率判定用全市场口径（不受 universe 影响）。
+    """
     name = str(indicator)
     panel = _read_parquet_or_none(panel_path())
     if panel is None or len(panel) == 0 or "indicator" not in panel.columns:
@@ -1115,15 +1309,29 @@ def load_factor(
         try:
             meta = json.loads(panel_meta_path().read_text(encoding="utf-8"))
         except Exception as exc:
-            logger.warning("[fundamental_history] meta 不可读（不剔除不可用季度）: %s", exc)
-    if isinstance(meta, Mapping):
-        periods = ((meta.get("indicators") or {}).get(name) or {}).get("periods") or {}
-        unusable = {str(p) for p, info in periods.items() if isinstance(info, Mapping) and not info.get("usable", True)}
-        if unusable:
-            panel = panel[~panel["report_period"].astype(str).isin(unusable)]
+            logger.warning("[fundamental_history] meta 不可读（覆盖率改用面板现算）: %s", exc)
     frame = panel[panel["indicator"] == name].copy()
     if len(frame) == 0:
         return pd.DataFrame(columns=list(PANEL_COLUMNS))
+
+    facts = period_coverage_facts(name, frame, meta=meta,
+                                  only_periods=frame["report_period"].astype(str).unique())
+    chosen = coverage_policy(policy)
+    dropped: dict[str, str] = {}
+    for period, fact in facts.items():
+        keep, reason = retain_period(fact, policy=chosen, strict_without_meta="usable_true")
+        if not keep:
+            dropped[str(period)] = str(reason or "unknown")
+    if dropped:
+        frame = frame[~frame["report_period"].astype(str).isin(set(dropped))]
+        if len(frame) == 0:
+            return pd.DataFrame(columns=list(PANEL_COLUMNS))
+        kept_ok = sum(int(facts[p]["values_ok"]) for p in facts if p not in dropped)
+        logger.info(
+            "[fundamental_history] load_factor(%s) policy=%s 保留 %s/%s 期（有效样本 %s 个），剔除 %s 期: %s",
+            name, chosen, len(facts) - len(dropped), len(facts), kept_ok, len(dropped),
+            ", ".join(f"{p}:{r}" for p, r in sorted(dropped.items())[:10]),
+        )
     frame["trade_date"] = pd.to_numeric(frame["trade_date"], errors="coerce")
     if start is not None:
         frame = frame[frame["trade_date"] >= _compact_date(start)]

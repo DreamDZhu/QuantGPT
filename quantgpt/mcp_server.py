@@ -23,7 +23,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from .expression_parser import __doc__ as _expr_module_doc
 from .expression_parser import parse_expression
-from .fundamental_data import ALL_FUNDAMENTAL_NAMES
+from .fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES
 from .market_data import BENCHMARK_CODES, UNIVERSES, MarketDataFetcher, fetch_benchmark_returns, get_universe
 from .mcp_task_helper import complete_mcp_task, start_mcp_task
 from .report import generate_report
@@ -77,7 +77,7 @@ _VALIDATION_DUMMY = pd.DataFrame({
     "volume": [100, 200, 300], "amount": [100, 400, 900],
     "pct_change": [0, 100, 50],
     "trade_date": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"]),
-    **{name: [1.0, 1.1, 1.2] for name in ALL_FUNDAMENTAL_NAMES},
+    **{name: [1.0, 1.1, 1.2] for name in ALL_REQUESTABLE_FUNDAMENTAL_NAMES},
 })
 
 

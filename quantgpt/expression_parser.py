@@ -851,9 +851,10 @@ class ExpressionParser:
 
         # Column reference — only allow known columns (case-insensitive)
         col_name = expr_lower.strip()
-        from .fundamental_data import ALL_FUNDAMENTAL_NAMES
+        from .fundamental_data import ALL_FUNDAMENTAL_NAMES, ALL_REQUESTABLE_FUNDAMENTAL_NAMES
         _PRICE_COLUMNS = {'open', 'high', 'low', 'close', 'volume', 'amount', 'pct_change', 'market_cap', 'shares'}
-        _ALLOWED_COLUMNS = _PRICE_COLUMNS | ALL_FUNDAMENTAL_NAMES
+        # T16：本地 PIT 面板独有的口径（rd_ratio 等）也是合法列名（取数走 pit_fundamentals）
+        _ALLOWED_COLUMNS = _PRICE_COLUMNS | ALL_REQUESTABLE_FUNDAMENTAL_NAMES
         _ALIAS_MAP = {
             'pe_ratio': 'pe', 'pe_ttm': 'pe', 'pb_ratio': 'pb', 'ps_ratio': 'ps',
             'eps': 'eps_ttm', 'roe_avg': 'roe', 'div_yield': 'dividend_yield',

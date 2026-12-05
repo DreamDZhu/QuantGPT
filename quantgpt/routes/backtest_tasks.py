@@ -244,7 +244,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         user_text = req.prompt.strip()
         if _looks_like_expression(user_text):
             try:
-                from ..fundamental_data import ALL_FUNDAMENTAL_NAMES as _FUND_NAMES
+                from ..fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES as _FUND_NAMES
                 _test_dummy = pd.DataFrame({
                     "open": [1.0, 2.0, 3.0], "high": [1.1, 2.1, 3.1],
                     "low": [0.9, 1.9, 2.9], "close": [1.0, 2.0, 3.0],
@@ -273,7 +273,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         logger.info(f"[{task_id}] expression: {expression}")
 
         task["status"] = "validating"
-        from ..fundamental_data import ALL_FUNDAMENTAL_NAMES as _FUND_NAMES2
+        from ..fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES as _FUND_NAMES2
         dummy = pd.DataFrame({
             "open": [1.0, 2.0, 3.0], "high": [1.1, 2.1, 3.1],
             "low": [0.9, 1.9, 2.9], "close": [1.0, 2.0, 3.0],

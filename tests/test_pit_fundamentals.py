@@ -3,7 +3,8 @@
 覆盖：
 - 字段映射：roe→roe_ttm / roa→roa_ttm / 其余按面板指标名直连；引擎字段逐个有明确结论
 - PIT 对齐：值在 ANN_DATE 的下一交易日才出现；公告日当天与之前仍是上一期（无未来函数）
-- 覆盖率阈值 60%：低覆盖期次不可用；meta.json 的 usable 标记优先于本地估算
+- 覆盖率：默认 lenient（低覆盖期次照样供，缺值保持 NaN）；QUANTGPT_PIT_COVERAGE_POLICY=strict
+  复现旧口径（60% 阈值 + meta usable 整期剔除），这批回归保护在 strict 模式下跑
 - 缺失字段：中英双语错误文案，点名字段与原因（不再是「内部错误」）
 - 取源顺序：QUANTGPT_FUNDAMENTALS_SOURCE=pit|baostock|auto（默认 auto = PIT 优先，
   不可用才回退 baostock；pit 模式绝不碰 baostock；两者都不行 → 明确报错带原因）
@@ -56,6 +57,10 @@ def xy_root(tmp_path, monkeypatch):
     monkeypatch.setenv("QUANTGPT_XINGYAO_DIR", str(tmp_path))
     monkeypatch.delenv("QUANTGPT_FUNDAMENTALS_SOURCE", raising=False)
     monkeypatch.delenv("QUANTGPT_FUNDAMENTAL_SOURCE", raising=False)
+    # 这套夹具只有 4 只票：默认的「有效样本 <5 就剔期」会把每一期都剔掉（真实面板每期是几千只，
+    # 走不到这条）。这里把样本下限降到 1，让 PIT 对齐 / 缓存 / 数据源测试照旧可跑；
+    # 样本下限本身由 tests/test_pit_coverage_policy.py 用 100 码夹具双向验证。
+    monkeypatch.setattr(fh, "PIT_MIN_VALID_SAMPLES", 1)
     pit_fundamentals.clear_panel_cache()
     yield tmp_path
     pit_fundamentals.clear_panel_cache()
@@ -236,8 +241,9 @@ def test_market_df_columns_and_shape_preserved(xy_root) -> None:
 # ─── 覆盖率阈值 60% ────────────────────────────────────────────────
 
 
-def test_coverage_threshold_drops_low_coverage_field(xy_root) -> None:
+def test_coverage_threshold_drops_low_coverage_field(xy_root, monkeypatch) -> None:
     assert COVERAGE_THRESHOLD == 0.6
+    monkeypatch.setenv("QUANTGPT_PIT_COVERAGE_POLICY", fh.COVERAGE_POLICY_STRICT)  # 旧口径回归保护
     write_panel(xy_root, mock_rows())
     out, missing = enrich_market_data_pit(
         market_frame(), {"roe", "gp_margin"}, UNIVERSE, START, END
@@ -255,8 +261,9 @@ def test_coverage_threshold_drops_low_coverage_field(xy_root) -> None:
     assert periods[P1[0]]["usable"] is False
 
 
-def test_meta_usable_flag_overrides_local_estimate(xy_root) -> None:
-    """meta.json 说这个报告期不可用时，引擎必须丢掉它（分母口径由 build_pit_panel 统一定义）。"""
+def test_meta_usable_flag_overrides_local_estimate(xy_root, monkeypatch) -> None:
+    """meta.json 说这个报告期不可用时，strict 模式必须丢掉它（分母口径由 build_pit_panel 统一定义）。"""
+    monkeypatch.setenv("QUANTGPT_PIT_COVERAGE_POLICY", fh.COVERAGE_POLICY_STRICT)  # 旧口径回归保护
     meta = {"indicators": {"roe_ttm": {"periods": {P1[0]: {"coverage": 0.99, "usable": True},
                                                     P2[0]: {"coverage": 0.30, "usable": False}}}}}
     write_panel(xy_root, mock_rows(), meta=meta)
@@ -286,6 +293,7 @@ def test_indicator_absent_from_panel_is_reported_not_silently_nan(xy_root) -> No
 
 
 def test_unavailable_message_is_bilingual_and_specific(xy_root, monkeypatch) -> None:
+    monkeypatch.setenv("QUANTGPT_PIT_COVERAGE_POLICY", fh.COVERAGE_POLICY_STRICT)  # 旧口径：低覆盖→不可用
     write_panel(xy_root, mock_rows())
     stub_rq(monkeypatch)
     stub_baostock(monkeypatch)
