@@ -134,8 +134,11 @@ async def lifespan(app: FastAPI):
             logger.error(f"Market data refresh failed: {e}")
             record_job_run("market_data_refresh", "failed", str(e))
 
-    scheduler.add_job(_market_data_refresh_job, CronTrigger(hour=15, minute=10, day_of_week="mon-fri", timezone=CST), id="market_data_refresh")
-    register_job("market_data_refresh", "行情数据增量更新", "收盘后从 akshare/baostock 增量更新缓存（禁用 rqdatac）", "周一至周五 15:10 CST")
+    # 旧的多源刷新（akshare/baostock 缓存）已废弃：本地只保留 星耀/baostock/stockdb 三源，
+    # 镜像增量由 data_sync（18:00）负责。仅在显式 QUANTGPT_LEGACY_REFRESH=1 时保留。
+    if os.environ.get("QUANTGPT_LEGACY_REFRESH", "0") == "1":
+        scheduler.add_job(_market_data_refresh_job, CronTrigger(hour=15, minute=10, day_of_week="mon-fri", timezone=CST), id="market_data_refresh")
+        register_job("market_data_refresh", "行情数据增量更新（旧链路，默认关）", "收盘后从 akshare/baostock 增量更新缓存（禁用 rqdatac）", "周一至周五 15:10 CST")
 
     async def _weekly_report_job():
         from .db import _get_session_factory
