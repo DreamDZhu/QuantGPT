@@ -1,6 +1,7 @@
 import { useState, useRef, useCallback } from "react";
 import type { Task, BacktestRequest } from "../types/backtest";
 import { submitBacktest, streamTask, submitIteration, selectCandidate, cancelTask } from "../api/client";
+import { useLang } from "../contexts/LangContext";
 
 export function useBacktest(onComplete?: (task: Task) => void, sessionId?: string | null) {
   const [activeTask, setActiveTask] = useState<Task | null>(null);
@@ -9,6 +10,8 @@ export function useBacktest(onComplete?: (task: Task) => void, sessionId?: strin
   const [iterationMap, setIterationMap] = useState<Record<string, Task>>({});
   const [isIterating, setIsIterating] = useState(false);
   const closeRef = useRef<(() => void) | null>(null);
+  // T13：提交时带上当前界面语言，完整报告按语言生成（切换语言后新任务即新语言）
+  const { lang } = useLang();
 
   // Derived: iteration task for the currently active task
   const iterationTask = activeTask ? (iterationMap[activeTask.task_id] ?? null) : null;
@@ -24,8 +27,9 @@ export function useBacktest(onComplete?: (task: Task) => void, sessionId?: strin
       setIsLoading(true);
       setIsIterating(false);
       try {
-        const { task_id } = await submitBacktest(req, sessionId ?? undefined);
-        const initial: Task = { task_id, status: "pending", params: req };
+        const payload: BacktestRequest = { ...req, lang };
+        const { task_id } = await submitBacktest(payload, sessionId ?? undefined);
+        const initial: Task = { task_id, status: "pending", params: payload };
         setActiveTask(initial);
 
         closeRef.current = streamTask(
@@ -49,7 +53,7 @@ export function useBacktest(onComplete?: (task: Task) => void, sessionId?: strin
         });
       }
     },
-    [stopStream, onComplete, sessionId]
+    [stopStream, onComplete, sessionId, lang]
   );
 
   const iterate = useCallback(

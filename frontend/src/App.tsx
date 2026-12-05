@@ -19,6 +19,7 @@ import type { MainTab } from "./components/TabNavigation";
 import AppSidebar from "./components/AppSidebar";
 import { saveFactor, fetchFactors } from "./api/factorLibrary";
 import { submitCompositeBacktest } from "./api/composite";
+import { useLang } from "./contexts/LangContext";
 import type { CompositeBacktestPayload } from "./api/composite";
 
 function getTabFromHash(): MainTab {
@@ -67,6 +68,8 @@ export default function App() {
   } = useSession();
 
   const { tasks, addTask } = useTaskHistory(activeSessionId);
+  // T13：组合回测报告语言同样跟随界面语言
+  const { lang } = useLang();
 
   const onComplete = useCallback(
     (task: Task) => {
@@ -114,6 +117,7 @@ export default function App() {
       try {
         const { task_id } = await submitCompositeBacktest({
           ...payload,
+          lang,
           session_id: activeSessionId ?? undefined,
         });
         const { streamTask } = await import("./api/client");

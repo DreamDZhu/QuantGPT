@@ -23,6 +23,8 @@ export interface BacktestRequest {
   benchmark?: string;
   neutralize_industry?: boolean;
   neutralize_cap?: boolean;
+  /** 完整报告语言：跟随当前界面语言，缺省 zh（服务端同款缺省） */
+  lang?: "zh" | "en";
 }
 
 export interface BacktestMetrics {

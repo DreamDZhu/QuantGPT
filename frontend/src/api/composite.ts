@@ -16,6 +16,8 @@ export interface CompositeBacktestPayload {
   holding_period: number;
   benchmark: string;
   session_id?: string;
+  /** 完整报告语言：跟随当前界面语言，缺省 zh */
+  lang?: "zh" | "en";
 }
 
 export interface CorrelationResult {
