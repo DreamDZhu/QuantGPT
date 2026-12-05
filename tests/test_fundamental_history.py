@@ -569,7 +569,7 @@ def test_integration_real_income_balance_sheet_600519_single_quarter(monkeypatch
     client = fh.default_client(timeout=120)
     try:
         stats = fh.pull_statements(["income", "balance_sheet"], start="20240401", end="20240430",
-                                   codes=["600519"], client=client)
+                                   codes=["600519"], client=client, resume=False)
     except FundamentalHistoryError as exc:
         pytest.skip(f"上游不可用/繁忙: {exc}")
     assert stats["tables"]["income"]["batches_ok"] == 1
