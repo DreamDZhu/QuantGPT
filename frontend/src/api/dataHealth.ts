@@ -71,12 +71,59 @@ export interface Summary {
     anomaly_files: number | null;
     latest_date: string | null;
   };
+  /** 方案A：停牌占位行单列，不与真异常混算 */
+  placeholder_rows: number | null;
+  placeholder: PlaceholderStats;
+}
+
+export interface PlaceholderKindLabels {
+  zh?: string;
+  en?: string;
+}
+
+export interface PlaceholderStats {
+  available: boolean;
+  reason?: string | null;
+  source?: string | null;
+  generated_at?: string | number | null;
+  rows: number | null;
+  files?: number | null;
+  files_scanned?: number | null;
+  rows_scanned?: number | null;
+  by_kind?: Record<string, number>;
+  by_year?: Record<string, { total?: number; ohl_zero?: number; zero_volume_frozen?: number }>;
+  unclassified_zero_volume?: number | null;
+  unmarked_placeholder_rows?: number | null;
+  samples?: {
+    file?: string;
+    code?: string;
+    date?: number;
+    kind?: string;
+    open?: number | null;
+    high?: number | null;
+    low?: number | null;
+    close?: number | null;
+    volume?: number | null;
+  }[];
+  definition?: { zh: string; en: string } | Record<string, string>;
+  kind_labels?: Record<string, PlaceholderKindLabels>;
 }
 
 export interface Anomaly {
   code: string;
   ohlc_violations?: number;
   error?: string;
+  kind?: string;
+}
+
+export interface AnomaliesPayload {
+  count: number;
+  true_anomaly_rows?: number;
+  items: Anomaly[];
+  definition?: string;
+  definition_en?: string;
+  placeholder_rows: number | null;
+  placeholder: PlaceholderStats;
 }
 
 // ─── /sources ─────────────────────────────────────────────────────
@@ -362,9 +409,22 @@ export function fetchCompare(date: string, sample: number, refresh = false): Pro
   return getJson(`/compare?${params.toString()}`);
 }
 
-export async function fetchAnomalies(limit = 50): Promise<Anomaly[]> {
+export async function fetchAnomalies(limit = 50): Promise<AnomaliesPayload> {
   const body = await getJson(`/anomalies?limit=${limit}`);
-  return Array.isArray(body?.items) ? body.items : [];
+  const placeholder: PlaceholderStats = body?.placeholder ?? {
+    available: false,
+    reason: "response has no placeholder block",
+    rows: null,
+  };
+  return {
+    count: Number(body?.count ?? 0),
+    true_anomaly_rows: Number(body?.true_anomaly_rows ?? 0),
+    items: Array.isArray(body?.items) ? body.items : [],
+    definition: body?.definition,
+    definition_en: body?.definition_en,
+    placeholder_rows: body?.placeholder_rows ?? placeholder.rows ?? null,
+    placeholder,
+  };
 }
 
 export async function runMirrorAudit(): Promise<void> {

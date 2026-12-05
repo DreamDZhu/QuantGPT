@@ -21,7 +21,8 @@
   GET  /api/v1/data-health/compare      星耀日K vs 镜像 raw 抽样对账（缓存 10 分钟）
   GET  /api/v1/data-health/diff         已废弃：/compare 的兼容别名（deprecated=true）
   GET  /api/v1/data-health/summary      镜像覆盖概览 + 回测默认日期口径（min/default_start/default_end，T10）
-  GET  /api/v1/data-health/anomalies    OHLC 异常明细（保留）
+                                        + 停牌占位行统计（placeholder_rows / placeholder，方案A）
+  GET  /api/v1/data-health/anomalies    真异常明细；停牌占位行单列在 placeholder 小节，不计入真异常
   POST /api/v1/data-health/audit        重新跑全量镜像审计（保留）
 """
 from __future__ import annotations
@@ -68,6 +69,23 @@ _XY_KLINE_TIMEOUT = 30.0
 
 SUMMARY_FILE_NAME = "sync_status.json"
 EXPECTED_SCHEDULE = "18:00"
+
+#: 占位行统计（由 `python -m quantgpt.mirror_placeholder_clean --apply` 写，这里只读）。
+PLACEHOLDER_STATS_NAME = "placeholder_stats.json"
+#: 与 quantgpt/placeholder_rows.py 同一条口径的对外说明（健康页展示用）。
+PLACEHOLDER_DEFINITION = {
+    "zh": ("占位行：volume=0 且 (open=high=low=0 或 open=high=low=close 冻结价)。"
+           "一字板/涨跌停（volume>0）不算占位。占位行的开高低已置 NaN，收盘保留，不删除任何行；"
+           "占位行不计入真异常。"),
+    "en": ("Placeholder row: volume=0 and (open=high=low=0 or a frozen open=high=low=close). "
+           "Limit-up/down one-price bars with volume>0 are never placeholders. "
+           "Placeholder rows have O/H/L set to NaN while close is kept; no row is deleted, "
+           "and they are excluded from real anomalies."),
+}
+PLACEHOLDER_KIND_LABELS = {
+    "ohl_zero": {"zh": "停牌占位（开高低=0 且零成交）", "en": "Suspended placeholder (O=H=L=0, zero volume)"},
+    "zero_volume_frozen": {"zh": "零成交冻结价", "en": "Zero-volume frozen price"},
+}
 
 _summary_cache: dict = {"ts": 0.0, "data": None, "key": None}
 _diff_cache: dict = {"ts": 0.0, "data": None, "key": None}
@@ -191,6 +209,55 @@ def _latest_audit() -> tuple[str | None, dict | None, float | None]:
         return path.name, json.loads(path.read_text(encoding="utf-8")), path.stat().st_mtime
     except Exception:
         return path.name, None, None
+
+
+def _placeholder_unavailable(reason: str) -> dict:
+    return {"available": False, "reason": reason, "rows": None, "files": None,
+            "by_kind": {}, "by_year": {}, "unclassified_zero_volume": None,
+            "unmarked_placeholder_rows": None, "samples": [],
+            "definition": PLACEHOLDER_DEFINITION, "kind_labels": PLACEHOLDER_KIND_LABELS}
+
+
+def _placeholder_stats() -> dict:
+    """停牌占位行统计（只读）。缺文件一律 available=false，不抛 404/500。
+
+    首选 ``<mirror>/placeholder_stats.json``（清洗工具写的验收快照）；
+    没有则退回最新审计文件里的 ``placeholder_*`` 字段；都没有就报不可用。
+    """
+    stats = _read_json(MIRROR / PLACEHOLDER_STATS_NAME)
+    if isinstance(stats, Mapping) and stats.get("placeholder_rows") is not None:
+        return {
+            "available": True, "reason": None,
+            "source": f"mirror/{PLACEHOLDER_STATS_NAME}",
+            "generated_at": stats.get("generated_at"),
+            "rows": int(stats.get("placeholder_rows") or 0),
+            "files": int(stats.get("files_with_placeholder") or 0),
+            "files_scanned": stats.get("files_scanned"),
+            "rows_scanned": stats.get("rows_scanned"),
+            "by_kind": dict(stats.get("by_kind") or {}),
+            "by_year": dict(stats.get("by_year") or {}),
+            "unclassified_zero_volume": int(stats.get("unclassified_zero_volume") or 0),
+            "unmarked_placeholder_rows": int(stats.get("unmarked_placeholder_rows") or 0),
+            "samples": list(stats.get("samples") or [])[:10],
+            "definition": PLACEHOLDER_DEFINITION,
+            "kind_labels": stats.get("kinds") or PLACEHOLDER_KIND_LABELS,
+        }
+    _, audit, audit_mtime = _latest_audit()
+    if isinstance(audit, Mapping) and (audit.get("placeholder_rows") is not None
+                                       or audit.get("placeholder_files") is not None):
+        return {
+            "available": True, "reason": None, "source": "mirror_audit (audit 快照)",
+            "generated_at": audit_mtime,
+            "rows": int(audit.get("placeholder_rows") or 0),
+            "files": int(audit.get("placeholder_files") or 0),
+            "by_kind": dict(audit.get("placeholder_by_kind") or {}),
+            "by_year": {}, "unclassified_zero_volume": None,
+            "unmarked_placeholder_rows": audit.get("unmarked_placeholder_rows"),
+            "samples": [], "definition": PLACEHOLDER_DEFINITION,
+            "kind_labels": PLACEHOLDER_KIND_LABELS,
+        }
+    return _placeholder_unavailable(
+        f"缺少 mirror/{PLACEHOLDER_STATS_NAME}：先跑 python -m quantgpt.mirror_placeholder_clean --apply")
 
 
 # ─── 星耀客户端与在线探测 ──────────────────────────────────────────
@@ -1052,6 +1119,7 @@ def summary():
 
     audit_name, audit, audit_mtime = _latest_audit()
     latest_raw = max(last_dates) if last_dates else None
+    placeholder = _placeholder_stats()
     data = {
         # T10：回测表单的默认日期口径（前端不得写死日期，一律从这里取）
         "min_start_date": FACTOR_RESEARCH_MIN_DATE,
@@ -1078,21 +1146,35 @@ def summary():
             "latest_date": (audit or {}).get("latest_date"),
             "anomaly_files": (audit or {}).get("anomaly_files"),
         },
+        # 方案A：停牌占位行单列，不与真异常混算（口径见 quantgpt/placeholder_rows.py）
+        "placeholder_rows": placeholder.get("rows"),
+        "placeholder": placeholder,
         "generated_at": now,
     }
     _summary_cache.update(ts=now, data=data)
     return data
 
 
-@router.get("/anomalies", summary="OHLC 异常明细")
+@router.get("/anomalies", summary="真异常明细（停牌占位行单列，不计入真异常）")
 def anomalies(limit: int = Query(100, ge=1, le=1000)):
     _, audit, _ = _latest_audit()
     if audit is None:
         raise HTTPException(404, "尚无审计结果，请先 POST /audit")
-    rows = audit.get("anomalies", [])
-    rows = sorted(rows, key=lambda x: -(x.get("ohlc_violations") or 0))
-    return {"count": len(rows), "items": rows[:limit],
-            "definition": "high<low 或 close 越出 [low,high] 的日记录数"}
+    rows = [dict(item, kind="ohlc_violation") for item in audit.get("anomalies", [])]
+    rows = sorted(rows, key=lambda x: -int(x.get("ohlc_violations") or 0))
+    placeholder = _placeholder_stats()
+    return {
+        "count": len(rows),
+        "true_anomaly_rows": sum(int(x.get("ohlc_violations") or 0) for x in rows),
+        "items": rows[:limit],
+        "definition": "真异常：high<low 或 close 越出 [low,high] 的日记录数（停牌占位行不计入，见 placeholder 小节）",
+        "definition_en": ("Real anomalies: daily rows with high<low or close outside [low,high]; "
+                          "suspension placeholder rows are excluded (see the placeholder block)"),
+        "placeholder_rows": placeholder.get("rows"),
+        "placeholder": placeholder,
+        "note": ("占位行（open=high=low=0 且 volume=0，或 volume=0 的冻结价）已在 mirror/面板里标 is_placeholder "
+                 "并把开高低置 NaN（收盘保留、不删行）；它们不是行情缺陷，所以单列在这里。"),
+    }
 
 
 @router.post("/audit", summary="重新运行全量审计")

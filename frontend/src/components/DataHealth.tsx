@@ -22,10 +22,11 @@ import {
   fetchSummary,
   fetchSyncStatus,
   runMirrorAudit,
-  type Anomaly,
+  type AnomaliesPayload,
   type CompareResult,
   type DhNamedItem,
   type DhStats,
+  type PlaceholderStats,
   type SourcesResponse,
   type Summary,
   type SyncStatusResponse,
@@ -161,7 +162,7 @@ function namedItemRows(
 
 export default function DataHealth() {
   const { isDark } = useColorMode();
-  const { t } = useLang();
+  const { t, lang } = useLang();
 
   const th: Theme = useMemo(
     () => ({
@@ -182,7 +183,7 @@ export default function DataHealth() {
   const [sources, setSources] = useState<SourcesResponse | null>(null);
   const [sync, setSync] = useState<SyncStatusResponse | null>(null);
   const [compare, setCompare] = useState<CompareResult | null>(null);
-  const [anomalies, setAnomalies] = useState<Anomaly[] | null>(null);
+  const [anomalies, setAnomalies] = useState<AnomaliesPayload | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [auditing, setAuditing] = useState(false);
@@ -264,21 +265,31 @@ export default function DataHealth() {
   const card = `rounded-xl border ${th.border} ${th.surface} p-4`;
   const innerCard = `rounded-lg border ${th.border} ${th.inner} p-3`;
 
+  const stockdb = sources?.sources?.stockdb;
+  const xingyao = sources?.sources?.xingyao;
+  const baostock = sources?.sources?.baostock ?? sync?.baostock;
+  const problems = [...(sources?.problems ?? []), ...(sync?.problems ?? [])];
+  // 方案A：占位行统计（/anomalies 与 /summary 都给同一份结构）
+  const placeholder: PlaceholderStats | null = anomalies?.placeholder ?? summary?.placeholder ?? null;
+  const placeholderRows = placeholder?.rows ?? summary?.placeholder_rows ?? null;
+  const placeholderKindLabel = (kind: string): string => {
+    const labels = placeholder?.kind_labels?.[kind];
+    const text = lang === "en" ? labels?.en || labels?.zh : labels?.zh || labels?.en;
+    return text || kind;
+  };
+  const placeholderKinds = Object.entries(placeholder?.by_kind ?? {});
+  const placeholderYears = Object.entries(placeholder?.by_year ?? {});
+  const years = Object.entries(summary?.first_year_histogram ?? {});
+  const maxYear = Math.max(...years.map(([, v]) => v), 1);
   const statCards = [
     { label: t("dh_built_at"), value: fmtText(summary?.built_at) },
     { label: t("dh_codes"), value: summary ? `${fmtInt(summary.codes_in_mirror)} / ${fmtInt(summary.codes_in_snapshot)}` : DASH },
     { label: t("dh_rows"), value: fmtInt(summary?.total_rows) },
     { label: t("dh_latest"), value: fmtDay(summary?.latest_date) },
     { label: t("dh_anomaly_files"), value: fmtInt(summary?.audit?.anomaly_files) },
+    { label: t("dh_placeholder_rows"), value: fmtInt(placeholderRows) },
     { label: t("dh_missing"), value: fmtInt(summary?.missing_count) },
   ];
-
-  const stockdb = sources?.sources?.stockdb;
-  const xingyao = sources?.sources?.xingyao;
-  const baostock = sources?.sources?.baostock ?? sync?.baostock;
-  const problems = [...(sources?.problems ?? []), ...(sync?.problems ?? [])];
-  const years = Object.entries(summary?.first_year_histogram ?? {});
-  const maxYear = Math.max(...years.map(([, v]) => v), 1);
   const indexItems = Object.entries(xingyao?.index_constituent?.items ?? {});
   const benchmarkItems = Object.entries(xingyao?.benchmark?.items ?? {});
   const financialItems = Object.entries(xingyao?.financials?.items ?? {});
@@ -786,14 +797,16 @@ export default function DataHealth() {
         )}
       </div>
 
-      {/* ─── 异常明细（/anomalies，保留） ─── */}
+      {/* ─── 真异常（/anomalies）与停牌占位行（方案A：两者不混算） ─── */}
       <div className={card}>
         <h3 className={`flex items-center gap-2 text-sm font-semibold ${th.textPrimary}`}>
-          <AlertTriangle className={`h-4 w-4 ${summary?.audit?.anomaly_files ? "text-amber-500" : "text-emerald-500"}`} />
+          <AlertTriangle className={`h-4 w-4 ${anomalies?.count || summary?.audit?.anomaly_files ? "text-amber-500" : "text-emerald-500"}`} />
           {t("dh_anomalies")}
-          <span className={`text-xs font-normal ${th.textSecondary}`}>({fmtInt(summary?.audit?.anomaly_files)})</span>
+          <span className={`text-xs font-normal ${th.textSecondary}`}>
+            ({fmtInt(anomalies?.count ?? summary?.audit?.anomaly_files)})
+          </span>
         </h3>
-        {anomalies && anomalies.length > 0 ? (
+        {anomalies?.items && anomalies.items.length > 0 ? (
           <div className="mt-3 overflow-x-auto">
             <table className="min-w-full text-sm">
               <thead>
@@ -803,7 +816,7 @@ export default function DataHealth() {
                 </tr>
               </thead>
               <tbody className={th.divide}>
-                {anomalies.map((a) => (
+                {anomalies.items.map((a) => (
                   <tr key={a.code}>
                     <td className={`${th.td} font-mono`}>{a.code}</td>
                     <td className={th.td}>{a.ohlc_violations ?? a.error ?? DASH}</td>
@@ -817,6 +830,120 @@ export default function DataHealth() {
             <CheckCircle2 className="h-4 w-4 text-emerald-500" /> {t("dh_ok")}
           </p>
         )}
+
+        {/* 停牌占位行：不是行情缺陷，单独列在这里 */}
+        <div className={`mt-4 border-t pt-3 ${th.border}`}>
+          <h4 className={`flex items-center gap-2 text-sm font-semibold ${th.textPrimary}`}>
+            <Snowflake className={`h-4 w-4 ${placeholderRows ? "text-sky-500" : "text-emerald-500"}`} />
+            {t("dh_placeholder")}
+            <span className={`text-xs font-normal ${th.textSecondary}`}>({fmtInt(placeholderRows)})</span>
+          </h4>
+          <p className={`mt-1 text-xs ${th.textSecondary}`}>{t("dh_placeholder_note")}</p>
+          {placeholder && placeholder.available ? (
+            <>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {[
+                  { label: t("dh_placeholder_rows"), value: fmtInt(placeholder.rows) },
+                  { label: t("dh_placeholder_files"), value: fmtInt(placeholder.files) },
+                  { label: t("dh_placeholder_unmarked"), value: fmtInt(placeholder.unmarked_placeholder_rows) },
+                  { label: t("dh_placeholder_unclassified"), value: fmtInt(placeholder.unclassified_zero_volume) },
+                ].map((item) => (
+                  <div key={item.label} className={innerCard}>
+                    <p className={`text-[11px] uppercase tracking-wider ${th.textSecondary}`}>{item.label}</p>
+                    <p className={`mt-1 text-xl font-semibold ${th.textPrimary}`}>{item.value}</p>
+                  </div>
+                ))}
+              </div>
+              <p className={`mt-3 text-xs ${th.textSecondary}`}>
+                {(placeholder.definition && (placeholder as Record<string, any>)[lang]) ||
+                  (typeof placeholder.definition === "string" ? placeholder.definition : "")}
+              </p>
+              {placeholderKinds.length > 0 && (
+                <div className="mt-3 overflow-x-auto">
+                  <table className="min-w-full text-sm">
+                    <thead>
+                      <tr>
+                        <th className={th.th}>{t("dh_placeholder_kind")}</th>
+                        <th className={th.th}>{t("dh_col_rows")}</th>
+                      </tr>
+                    </thead>
+                    <tbody className={th.divide}>
+                      {placeholderKinds.map(([kind, count]) => (
+                        <tr key={kind}>
+                          <td className={th.td}>
+                            {placeholderKindLabel(kind)}
+                            <span className={`ml-2 font-mono text-xs ${th.textSecondary}`}>{kind}</span>
+                          </td>
+                          <td className={th.td}>{fmtInt(count)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {placeholderYears.length > 0 && (
+                <div className="mt-3 overflow-x-auto">
+                  <h5 className={`text-xs font-semibold ${th.textSecondary}`}>{t("dh_placeholder_years")}</h5>
+                  <table className="mt-1 min-w-full text-sm">
+                    <thead>
+                      <tr>
+                        <th className={th.th}>{t("dh_col_first")}</th>
+                        <th className={th.th}>{t("dh_col_rows")}</th>
+                        <th className={th.th}>{t("dh_placeholder_rows")}</th>
+                      </tr>
+                    </thead>
+                    <tbody className={th.divide}>
+                      {placeholderYears.map(([year, info]) => (
+                        <tr key={year}>
+                          <td className={`${th.td} font-mono`}>{year}</td>
+                          <td className={th.td}>{fmtInt(info?.total)}</td>
+                          <td className={th.td}>
+                            {fmtInt(info?.ohl_zero)} / {fmtInt(info?.zero_volume_frozen)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {(placeholder.samples ?? []).length > 0 && (
+                <div className="mt-3 overflow-x-auto">
+                  <h5 className={`text-xs font-semibold ${th.textSecondary}`}>{t("dh_placeholder_samples")}</h5>
+                  <table className="mt-1 min-w-full text-sm">
+                    <thead>
+                      <tr>
+                        <th className={th.th}>{t("dh_col_code")}</th>
+                        <th className={th.th}>{t("dh_col_date")}</th>
+                        <th className={th.th}>{t("dh_placeholder_kind")}</th>
+                        <th className={th.th}>{t("dh_placeholder_ohl")}</th>
+                        <th className={th.th}>{t("dh_placeholder_close")}</th>
+                      </tr>
+                    </thead>
+                    <tbody className={th.divide}>
+                      {(placeholder.samples ?? []).map((s, i) => (
+                        <tr key={`${s.code}-${s.date}-${i}`}>
+                          <td className={`${th.td} font-mono`}>{s.code ?? DASH}</td>
+                          <td className={`${th.td} font-mono`}>{fmtDay(s.date)}</td>
+                          <td className={th.td}>{placeholderKindLabel(s.kind || "")}</td>
+                          <td className={th.td}>
+                            {s.open == null || s.kind === "ohl_zero"
+                              ? t("dh_placeholder_nan")
+                              : `${s.open} / ${s.high} / ${s.low}`}
+                          </td>
+                          <td className={`${th.td} font-mono`}>{s.close ?? DASH}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          ) : (
+            <p className={`mt-2 text-sm ${th.textSecondary}`}>
+              {t("dh_placeholder_unavailable")}: {fmtText(placeholder?.reason)}
+            </p>
+          )}
+        </div>
       </div>
 
       {/* ─── 镜像覆盖细节（保留） ─── */}
