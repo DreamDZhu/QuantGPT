@@ -472,8 +472,15 @@ def pull_statements(
     codes: Iterable[str] | None = None,
     client: Any | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    is_local: bool | None = None,
 ) -> dict[str, Any]:
     """按 code_list 批次拉取财报表，落 ``financials/{table}.parquet``（合并去重）。
+
+    ⚠️ 关键口径（2026-12-05 实测）：SDK **本地读会忽略 code_list**——请求 1 只
+    ``600519`` 时 income 实际返回 376 只股票 / 200,000 行并触发 truncated。
+    因此默认走**服务器查询**（``is_local=False``）；只有在明确知道本地文件只含
+    目标标的时才传 ``is_local=True``（建议永远不要）。
+    可用环境变量 ``QUANTGPT_FUNDAMENTALS_LOCAL=1`` 覆盖默认（仅排障用）。
 
     - 请求只带 ``code_list``（实测 start_date/end_date 无服务端过滤；begin_date 禁传），
       ``[start, end]`` 窗口在客户端按 ANN_DATE 过滤后落盘（存窗口内的公告）。
@@ -497,6 +504,8 @@ def pull_statements(
     if not table_list:
         raise FundamentalHistoryError("pull_statements: tables 不能为空")
     batch_size = max(1, int(batch))
+    if is_local is None:
+        is_local = os.environ.get("QUANTGPT_FUNDAMENTALS_LOCAL", "0").strip().lower() in ("1", "true", "yes")
 
     xingyao = client if client is not None else default_client()
     code_list: list[str] = []
@@ -526,19 +535,23 @@ def pull_statements(
         stats["tables"][table] = t_stats
         for batch_codes in batches:
             _process_batch(batch_codes, state, state_path, table, t_stats, xingyao,
-                           start_i, end_i, sleep)
+                           start_i, end_i, sleep, is_local=is_local)
     return stats
 
 
 def _process_batch(batch_codes, state, state_path, table, t_stats, xingyao,
-                   start_i, end_i, sleep, depth: int = 0) -> None:
+                   start_i, end_i, sleep, depth: int = 0, is_local: bool = False) -> None:
     """拉取一个批次；truncated 时自适应对半拆分重拉，其他校验错误记 failed 并继续。"""
     batch_id = hashlib.sha1("|".join(batch_codes).encode("utf-8")).hexdigest()[:16]
     if batch_id in state["done_batches"]:
         t_stats["resumed_skipped"] += 1
         return
     try:
-        data = _query_with_retry(xingyao, table, {"code_list": list(batch_codes)}, sleep=sleep)
+        data = _query_with_retry(
+            xingyao, table,
+            {"code_list": list(batch_codes), "is_local": bool(is_local)},
+            sleep=sleep,
+        )
     except FundamentalHistoryError as exc:
         t_stats["batches_failed"] += 1
         state["failed_batches"][batch_id] = str(exc)
@@ -555,9 +568,9 @@ def _process_batch(batch_codes, state, state_path, table, t_stats, xingyao,
             logger.warning("[fundamental_history] %s 批次 %s 被截断，自适应拆分 %d+%d",
                            table, batch_id, mid, len(batch_codes) - mid)
             _process_batch(batch_codes[:mid], state, state_path, table, t_stats, xingyao,
-                           start_i, end_i, sleep, depth + 1)
+                           start_i, end_i, sleep, depth + 1, is_local=is_local)
             _process_batch(batch_codes[mid:], state, state_path, table, t_stats, xingyao,
-                           start_i, end_i, sleep, depth + 1)
+                           start_i, end_i, sleep, depth + 1, is_local=is_local)
             return
         # 非截断的校验失败（n 不符/缺列）：保持 fail-fast，旧缓存保留
         if "truncated" not in msg:

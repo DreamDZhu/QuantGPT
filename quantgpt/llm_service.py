@@ -348,14 +348,82 @@ def call_interpret_factor(
             timeout=30,
         )
         raw = (resp.choices[0].message.content or "").strip()
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        return json.loads(raw)
+        parsed = _extract_json_object(raw)
+        if parsed is not None:
+            return parsed
+        # 首次失败：让模型只回 JSON 再试一次（温度 0）
+        logger.warning(f"Factor interpretation JSON 解析失败，重试一次: {raw[:160]!r}")
+        resp = client.chat.completions.create(
+            model=_get_model(),
+            messages=[
+                {"role": "system", "content": _INTERPRET_SYSTEM},
+                {"role": "user", "content": user_msg},
+                {"role": "assistant", "content": raw},
+                {"role": "user", "content": "上面的回复不是合法 JSON。请只输出一个 JSON 对象，不要任何解释、前后缀或 Markdown 代码块。"},
+            ],
+            temperature=0,
+            max_tokens=600,
+            timeout=30,
+        )
+        raw2 = (resp.choices[0].message.content or "").strip()
+        parsed = _extract_json_object(raw2)
+        if parsed is not None:
+            return parsed
+        logger.warning(f"Factor interpretation 二次解析仍失败: {raw2[:160]!r}")
+        return {}
     except Exception as e:
         logger.warning(f"Factor interpretation failed: {e}")
         return {}
+
+
+def _extract_json_object(raw: str) -> dict | None:
+    """从模型输出中尽量捞出第一个合法 JSON 对象。
+
+    兼容：```json 代码块、前后解释文字、对象内含 } 字符串、\\n 转义。
+    失败返回 None（调用方决定重试）。
+    """
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.startswith("```"):
+        # 去掉首个代码块围栏
+        body = text[3:]
+        if body.lstrip().lower().startswith("json"):
+            body = body.lstrip()[4:]
+        text = body.split("```")[0].strip()
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    # 扫描第一个平衡的 {...}
+    start = text.find("{")
+    while start != -1:
+        depth, in_str, esc = 0, False, False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start:i + 1]
+                    try:
+                        obj = json.loads(candidate)
+                        return obj if isinstance(obj, dict) else None
+                    except Exception:
+                        break
+        start = text.find("{", start + 1)
+    return None
 
 
 _EXPR_KEYWORDS = re.compile(

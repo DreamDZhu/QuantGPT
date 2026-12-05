@@ -625,3 +625,18 @@ def test_pull_statements_truncated_single_code_recorded_failed(xy_cache_dir):
                                codes=["600001"], batch=1, resume=False, client=client)
     t = stats["tables"]["income"]
     assert t["batches_failed"] == 1 and t["batches_ok"] == 0
+
+
+def test_pull_statements_defaults_to_server_side_read(xy_cache_dir):
+    """SDK 本地读会忽略 code_list（实测 1 码→376 码/20 万行截断）→ 默认必须 is_local=False。"""
+    client = FakeXY({"income": [resp("income", [inc_row("600001", "20240331", "20240426", 100, 60, 20, 20, 20)])]})
+    fh.pull_statements(["income"], start="20240401", end="20240430",
+                       codes=["600001"], batch=10, resume=False, client=client)
+    params = client.calls_for("income")[0]
+    assert params.get("is_local") is False
+
+    client2 = FakeXY({"income": [resp("income", [inc_row("600001", "20240331", "20240426", 100, 60, 20, 20, 20)])]})
+    fh.pull_statements(["income"], start="20240401", end="20240430",
+                       codes=["600001"], batch=10, resume=False, client=client2,
+                       is_local=True)
+    assert client2.calls_for("income")[0].get("is_local") is True
