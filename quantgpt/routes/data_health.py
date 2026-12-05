@@ -1,16 +1,28 @@
-"""数据健康 / 校验 API（P5）
+"""数据健康 / 校验 API（P5 + T5 v2）
 
-数据来源:
-- 镜像元数据: data/mirror/meta.json（构建时间/每码 rows/first/last）
-- 代码快照: data/mirror/codes.json
-- 审计结果: logs/mirror_audit_*.json（build_mirror.py --audit 生成）
-- 多源对照: market2/daily_full/stock_sina/*.parquet（sina 全历史，不复权）
+数据来源（只读，不改任何数据）:
+- stockdb 镜像: `data/mirror/{meta.json, codes.json, daily/*.parquet, panel/panel_YYYY.parquet}`
+- 星耀落盘: `data/xingyao/` —— `60m/*.parquet` + 覆盖统计 meta.json + 回补断点 state.json、
+  `index_constituent/{hs300,zz500,csi1000}.parquet`、`financials/*`、
+  `fundamentals_pit/{panel.parquet,meta.json}`、`fundamentals/{period}/indicators.parquet`
+- 星耀基准: `data/benchmark_xingyao/{hs300,zz500,csi1000}.parquet`
+- 每日同步编排: `data/state/sync_status.json`（18:00 编排写，缺失即视为未运行）
+- baostock 守卫状态: `quantgpt/baostock_guard.state()`
+- 审计结果: `logs/mirror_audit_*.json`（build_mirror.py --audit 生成）
+
+边界纪律:
+- 缺文件/缺目录一律 `available=false` + `reason`，**不抛 404/500**；参数校验失败返回 `error` 字段。
+- 所有读操作不阻塞超过 ~3s：星耀 healthz 用 2s HTTP 超时 + 2.5s 硬截止（超时也按不可用处理）。
+- 对账一律「星耀日K(source=sdk) ↔ stockdb 镜像 raw」（两侧都不复权）；旧的新浪对照数据集已删除。
 
 端点:
-  GET  /api/v1/data-health/summary    覆盖概览 + 缺失清单 + 最新审计摘要
-  GET  /api/v1/data-health/anomalies  OHLC 异常明细（来自最近审计）
-  GET  /api/v1/data-health/diff       与 sina 源抽样对账（缓存 10 分钟）
-  POST /api/v1/data-health/audit      重新跑全量审计（约 30-60s）
+  GET  /api/v1/data-health/sources      三源清单 + 每个数据集的明细/缺失项
+  GET  /api/v1/data-health/sync-status  每日同步状态（编排文件 + 镜像/60m/冻结状态）
+  GET  /api/v1/data-health/compare      星耀日K vs 镜像 raw 抽样对账（缓存 10 分钟）
+  GET  /api/v1/data-health/diff         已废弃：/compare 的兼容别名（deprecated=true）
+  GET  /api/v1/data-health/summary      镜像覆盖概览（保留）
+  GET  /api/v1/data-health/anomalies    OHLC 异常明细（保留）
+  POST /api/v1/data-health/audit        重新跑全量镜像审计（保留）
 """
 from __future__ import annotations
 
@@ -20,34 +32,891 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as _FutureTimeout
+from datetime import date as _date
+from datetime import datetime
 from pathlib import Path
+from typing import Any, Iterable, Mapping
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
+
+from ..baostock_guard import state as baostock_state
+from ..xingyao_client import XingYao, XingYaoError
 
 router = APIRouter(prefix="/api/v1/data-health", tags=["data-health"])
 
 MIRROR = Path(os.environ.get("QUANTGPT_MIRROR_DIR", r"G:/ptrade/data/mirror"))
 LOG_DIR = Path(os.environ.get("QUANTGPT_LOG_DIR", r"G:/ptrade/logs"))
-LEGACY_DIR = Path(os.environ.get("QUANTGPT_LEGACY_DIR", r"G:/ptrade/data/market2/daily_full/stock_sina"))
+XINGYAO_DIR = Path(os.environ.get("QUANTGPT_XINGYAO_DIR", r"G:/ptrade/data/xingyao"))
+BENCHMARK_DIR = Path(os.environ.get("QUANTGPT_BENCHMARK_XINGYAO_DIR", r"G:/ptrade/data/benchmark_xingyao"))
+STATE_DIR = Path(os.environ.get("QUANTGPT_STATE_DIR") or (MIRROR.parent / "state"))
 BUILD_SCRIPT = Path(os.environ.get("QUANTGPT_MIRROR_SCRIPT", r"G:/ptrade/tools/market_data/build_mirror.py"))
+XY_BASE_URL = (os.environ.get("XINGYAO_BASE_URL") or "http://localhost:8686").rstrip("/")
 
-_summary_cache: dict = {"ts": 0.0, "data": None}
-_diff_cache: dict = {"ts": 0.0, "data": None}
+#: 指数名 → 星耀指数代码（与 universe_service / benchmark_service 一致）。
+INDEX_NAMES: dict[str, str] = {"hs300": "000300.SH", "zz500": "000905.SH", "csi1000": "000852.SH"}
+
+#: healthz 的 HTTP 超时与请求侧硬截止：星耀卡住也不许把 /sources 拖慢。
+_XY_HEALTH_TIMEOUT = 2.0
+_XY_HEALTH_DEADLINE = 2.5
+#: 对账的日K 请求超时（对账结果缓存 10 分钟，不会每问一次打一次上游）。
+_XY_KLINE_TIMEOUT = 30.0
+
+SUMMARY_FILE_NAME = "sync_status.json"
+EXPECTED_SCHEDULE = "18:00"
+
+_summary_cache: dict = {"ts": 0.0, "data": None, "key": None}
+_diff_cache: dict = {"ts": 0.0, "data": None, "key": None}
+_sources_cache: dict = {"ts": 0.0, "data": None, "key": None, "ttl": 60}
+_compare_cache: dict = {"ts": 0.0, "data": None, "key": None, "ttl": 600}
 _SUMMARY_TTL = 60
 _DIFF_TTL = 600
+_SOURCES_TTL = 60
+_COMPARE_TTL = 600
+
+
+# ─── 通用读取助手（一律容错，不抛） ────────────────────────────────
+
+def _read_json(path: Path) -> Any:
+    try:
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _count_parquets(directory: Path) -> int:
+    try:
+        return sum(1 for p in directory.glob("*.parquet") if p.is_file())
+    except Exception:
+        return 0
+
+
+def _first_existing(candidates: Iterable[Path]) -> Path | None:
+    for candidate in candidates:
+        try:
+            if candidate.exists():
+                return candidate
+        except Exception:
+            continue
+    return None
+
+
+def _parquet_rows(path: Path) -> int | None:
+    """parquet 行数（只读 footer，不载入数据）。读不到返回 None。"""
+    try:
+        import pyarrow.parquet as pq
+
+        return int(pq.ParquetFile(str(path)).metadata.num_rows)
+    except Exception:
+        pass
+    try:
+        return int(len(pd.read_parquet(path)))
+    except Exception:
+        return None
+
+
+def _parquet_columns(path: Path) -> list[str]:
+    try:
+        import pyarrow.parquet as pq
+
+        return [str(field.name) for field in pq.ParquetFile(str(path)).schema]
+    except Exception:
+        try:
+            return [str(column) for column in pd.read_parquet(path).columns]
+        except Exception:
+            return []
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return int(number)
+
+
+def _compact_date(value: Any) -> int | None:
+    """任意日期表示 → yyyymmdd 整数；解析失败返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, (_date, datetime)):
+        return int(value.strftime("%Y%m%d"))
+    direct = _as_int(value)
+    if direct is not None and 19000101 <= direct <= 21001231:
+        return direct
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d", "%Y%m%d", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return int(datetime.strptime(text[: len(fmt) + 2].strip(), fmt).strftime("%Y%m%d"))
+        except ValueError:
+            continue
+    return None
+
+
+def _iso_age_hours(iso: Any) -> float | None:
+    """ISO 时间字符串 → 距今小时数；不可解析返回 None。"""
+    if not iso:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(iso))
+    except ValueError:
+        return None
+    return round((datetime.now() - parsed).total_seconds() / 3600.0, 2)
+
+
+def _stats(values: Iterable[float]) -> dict:
+    """一组相对差的 median/p95/max（入参已 round 8 位）。"""
+    vals = [float(v) for v in values]
+    if not vals:
+        return {"n": 0, "median": None, "p95": None, "max": None}
+    series = pd.Series(vals, dtype="float64")
+    return {"n": int(len(series)), "median": round(float(series.median()), 8),
+            "p95": round(float(series.quantile(0.95)), 8), "max": round(float(series.max()), 8)}
 
 
 def _latest_audit() -> tuple[str | None, dict | None, float | None]:
     files = sorted(LOG_DIR.glob("mirror_audit_*.json"))
     if not files:
         return None, None, None
-    p = files[-1]
+    path = files[-1]
     try:
-        return p.name, json.loads(p.read_text(encoding="utf-8")), p.stat().st_mtime
+        return path.name, json.loads(path.read_text(encoding="utf-8")), path.stat().st_mtime
     except Exception:
-        return p.name, None, None
+        return path.name, None, None
 
+
+# ─── 星耀客户端与在线探测 ──────────────────────────────────────────
+
+def _xy_client(timeout: float, *, retries: int = 0, backoff: float = 0.0) -> Any:
+    token = os.environ.get("XINGYAO_API_TOKEN") or os.environ.get("XY_API_TOKEN") or None
+    return XingYao(XY_BASE_URL, token=token, timeout=timeout, max_retries=retries, backoff_base=backoff)
+
+
+def _probe_xingyao_health() -> dict:
+    """healthz：2s HTTP 超时 + 硬截止；任何失败都是 online=false，不抛。"""
+    started = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xy-health")
+
+    def elapsed_ms() -> int:
+        return int((time.monotonic() - started) * 1000)
+
+    try:
+        future = pool.submit(_xy_client(_XY_HEALTH_TIMEOUT).healthz)
+        try:
+            detail = future.result(timeout=max(0.01, _XY_HEALTH_DEADLINE))
+        except _FutureTimeout:
+            return {"online": False, "latency_ms": elapsed_ms(),
+                    "reason": f"healthz 超时（硬截止 >{_XY_HEALTH_DEADLINE}s），已放弃等待", "detail": None}
+        except XingYaoError as exc:
+            return {"online": False, "latency_ms": elapsed_ms(),
+                    "reason": f"星耀不可用: [{exc.code}] {exc.message}", "detail": None}
+        except Exception as exc:  # 客户端构造/未知异常也不许冒到 HTTP 层
+            return {"online": False, "latency_ms": elapsed_ms(),
+                    "reason": f"healthz 探测失败: {type(exc).__name__}: {exc}", "detail": None}
+        if isinstance(detail, Mapping):
+            slim = {key: value for key, value in list(detail.items())[:10]
+                    if isinstance(value, (str, int, float, bool)) or value is None}
+        elif isinstance(detail, (str, int, float, bool)) or detail is None:
+            slim = detail
+        else:
+            slim = str(detail)[:200]
+        return {"online": True, "latency_ms": elapsed_ms(), "reason": None, "detail": slim}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+# ─── 各数据集明细（available=false 而非异常） ──────────────────────
+
+def _mirror_codes(codes_meta: Mapping[str, Any]) -> set[str]:
+    """meta["codes"] 的键（`{ex}_{code}`）→ 裸 6 位码集合。"""
+    codes: set[str] = set()
+    for key in (codes_meta or {}):
+        name = str(key)
+        codes.add(name.split("_", 1)[1] if "_" in name else name)
+    return codes
+
+
+def _stockdb_section(problems: list[str]) -> dict:
+    meta_path = MIRROR / "meta.json"
+    meta = _read_json(meta_path)
+    meta_ok = isinstance(meta, Mapping)
+    if not meta_ok:
+        problems.append(f"stockdb.meta: {meta_path} 不存在或不可读（未运行 build_mirror.py）")
+
+    codes_meta: Mapping[str, Any] = (meta.get("codes") or {}) if meta_ok else {}
+    firsts = [d for d in (_as_int((info or {}).get("first")) for info in codes_meta.values()) if d]
+    lasts = [d for d in (_as_int((info or {}).get("last")) for info in codes_meta.values()) if d]
+    daily_dir = MIRROR / "daily"
+    daily_files = _count_parquets(daily_dir)
+
+    panel_dir = MIRROR / "panel"
+    panel_files = _count_parquets(panel_dir)
+    years = sorted({y for y in (_as_int(p.stem.rsplit("_", 1)[-1]) for p in panel_dir.glob("panel_*.parquet")) if y})
+
+    sample_file = None
+    if daily_files:
+        try:
+            matches = sorted(daily_dir.glob("*.parquet"))
+            sample_file = matches[0] if matches else None
+        except Exception:
+            sample_file = None
+    columns = _parquet_columns(sample_file) if sample_file else []
+    q_cols = [c for c in columns if c.startswith("q_")]
+    adj_cols = q_cols + (["adj_factor"] if "adj_factor" in columns else [])
+    if q_cols:
+        adjustment = {"available": True, "method": "qfq", "columns": adj_cols,
+                      "factor_column": "adj_factor" if "adj_factor" in columns else None,
+                      "reason": None,
+                      "note": "镜像 raw 不复权 + q_* 前复权列（由 stockdb 复权表事件派生）；引擎默认读 q_*"}
+    else:
+        problems.append("stockdb.adjustment: 镜像日K 未找到 q_* 复权列")
+        adjustment = {"available": False, "method": None, "columns": [], "factor_column": None,
+                      "reason": "缺 q_* 复权列（复权口径未构建，或样本文件不可读）"}
+
+    minute_dir = _first_existing([MIRROR / "60m", MIRROR / "minute"])
+    minute_files = _count_parquets(minute_dir) if minute_dir else 0
+    if minute_dir:
+        minute = {"available": minute_files > 0, "dir": str(minute_dir), "files": minute_files,
+                  "rows": None, "reason": None if minute_files else "镜像分钟目录为空"}
+    else:
+        minute = {"available": False, "dir": None, "files": 0, "rows": None, "by_design": True,
+                  "reason": "一期镜像只含日线；分钟口径以星耀 60m 为主源（stockdb 分钟仅 2025 起）"}
+
+    snapshot = _read_json(MIRROR / "codes.json")
+    want = {str(item.get("code")) for item in snapshot
+            if isinstance(item, Mapping) and item.get("code")} if isinstance(snapshot, list) else set()
+    have = _mirror_codes(codes_meta) if codes_meta else set()
+    missing = sorted(want - have)
+
+    return {
+        "role": "本地权威源（stockdb 镜像）：日K 全历史 + 复权表；研究热路径只读 parquet",
+        "available": bool(meta_ok and daily_files),
+        "mirror_dir": str(MIRROR),
+        "meta": {
+            "available": meta_ok,
+            "path": str(meta_path),
+            "reason": None if meta_ok else "缺 meta.json",
+            "built_at": meta.get("built_at") if meta_ok else None,
+            "files": meta.get("files") if meta_ok else None,
+            "rows": meta.get("total_rows") if meta_ok else None,
+            "mode": (meta.get("stats") or {}).get("mode") if meta_ok else None,
+            "age_hours": _iso_age_hours(meta.get("built_at")) if meta_ok else None,
+        },
+        "daily": {
+            "available": daily_files > 0,
+            "dir": str(daily_dir),
+            "files": daily_files,
+            "rows": meta.get("total_rows") if meta_ok else None,
+            "latest": max(lasts) if lasts else None,
+            "start": min(firsts) if firsts else None,
+            "end": max(lasts) if lasts else None,
+            "coverage": {
+                "daily_start": min(firsts) if firsts else None,
+                "daily_end": max(lasts) if lasts else None,
+                "codes_with_data": len(have),
+                "note": "日K 口径：raw 不复权全字段 + q_* 前复权；起点受 stockdb 源限制（2000-01-04 起）",
+            },
+        },
+        "panel": {
+            "available": bool(years),
+            "dir": str(panel_dir),
+            "files": panel_files,
+            "years": list(years),
+            "reason": None if years else "缺 panel/panel_YYYY.parquet（按年全市场面板未构建）",
+        },
+        "minute": minute,
+        "adjustment": adjustment,
+        "codes": {"snapshot": len(want), "mirror": len(have)},
+        "missing": {"count": len(missing), "sample": missing[:50]},
+    }
+
+
+def _xy_60m_section(problems: list[str]) -> dict:
+    daily_dir = XINGYAO_DIR / "60m"
+    meta_path = _first_existing([daily_dir / "meta.json", XINGYAO_DIR / "meta.json"])
+    state_path = _first_existing([daily_dir / "state.json", XINGYAO_DIR / "state.json"])
+    meta = _read_json(meta_path) if meta_path else None
+    meta_ok = isinstance(meta, Mapping)
+    files = _count_parquets(daily_dir)
+    state_raw = _read_json(state_path) if state_path else None
+    windows = (state_raw.get("windows") or {}) if isinstance(state_raw, Mapping) else {}
+
+    if not meta_ok:
+        problems.append("xingyao.60m: 缺 meta.json（未运行 xingyao_sync build-meta）")
+    return {
+        "available": bool(meta_ok),
+        "dir": str(daily_dir),
+        "files": files,
+        "rows": _as_int(meta.get("rows")) if meta_ok else None,
+        "first": meta.get("first") if meta_ok else None,
+        "last": meta.get("last") if meta_ok else None,
+        "built_at": meta.get("built_at") if meta_ok else None,
+        "meta_file": str(meta_path) if meta_path else None,
+        "meta_available": meta_ok,
+        "reason": None if meta_ok else "缺 60m 覆盖统计 meta.json（只有 parquet 时给不出 rows/first/last）",
+        "state": {
+            "available": isinstance(state_raw, Mapping),
+            "path": str(state_path) if state_path else None,
+            "windows_total": len(windows),
+            "reason": None if isinstance(state_raw, Mapping) else "缺回补断点 state.json",
+        },
+        "note": "60m 为星耀主源（时间戳是 bar 起点，bfq 不复权）；1m/5m 不落库",
+    }
+
+
+def _constituent_dir() -> Path:
+    """成分缓存目录：优先 <xingyao 根>/index_constituent，兼容把 QUANTGPT_XINGYAO_DIR 直接指向该目录的写法。"""
+    candidates = [XINGYAO_DIR / "index_constituent", XINGYAO_DIR]
+    for candidate in candidates:
+        try:
+            if any((candidate / f"{name}.parquet").exists() for name in INDEX_NAMES):
+                return candidate
+        except Exception:
+            continue
+    return candidates[0]
+
+
+def _constituent_items(as_of: int, problems: list[str]) -> dict:
+    directory = _constituent_dir()
+    items: dict[str, dict] = {}
+    for name, index_code in INDEX_NAMES.items():
+        path = directory / f"{name}.parquet"
+        base = {"available": False, "index_code": index_code, "path": str(path),
+                "records": 0, "current_members": 0}
+        if not path.exists():
+            problems.append(f"xingyao.index_constituent.{name}: 缺 {path}")
+            items[name] = {**base, "reason": "缺成分缓存文件（未运行成分刷新）"}
+            continue
+        try:
+            frame = pd.read_parquet(path, columns=["stock6", "indate", "outdate"])
+        except Exception as exc:
+            problems.append(f"xingyao.index_constituent.{name}: 读取失败 {type(exc).__name__}")
+            items[name] = {**base, "reason": f"缓存不可读: {type(exc).__name__}"}
+            continue
+        if frame.empty:
+            problems.append(f"xingyao.index_constituent.{name}: 缓存为空")
+            items[name] = {**base, "reason": "缓存为空"}
+            continue
+        indate = pd.to_numeric(frame["indate"], errors="coerce")
+        outdate = pd.to_numeric(frame["outdate"], errors="coerce")
+        current = frame[(indate <= as_of) & (outdate.isna() | (outdate > as_of))]
+        items[name] = {
+            "available": True, "index_code": index_code, "path": str(path),
+            "records": int(len(frame)), "current_members": int(current["stock6"].nunique()),
+            "first_indate": int(indate.min()) if indate.notna().any() else None,
+            "last_indate": int(indate.max()) if indate.notna().any() else None,
+            "reason": None,
+        }
+    return items
+
+
+def _benchmark_items(problems: list[str]) -> dict:
+    items: dict[str, dict] = {}
+    for name, index_code in INDEX_NAMES.items():
+        path = BENCHMARK_DIR / f"{name}.parquet"
+        base = {"available": False, "index_code": index_code, "path": str(path),
+                "rows": 0, "first": None, "last": None}
+        if not path.exists():
+            problems.append(f"xingyao.benchmark.{name}: 缺 {path}")
+            items[name] = {**base, "reason": "缺基准缓存文件"}
+            continue
+        rows = _parquet_rows(path)
+        first = last = None
+        try:
+            series = pd.to_datetime(pd.read_parquet(path, columns=["trade_date"])["trade_date"], errors="coerce")
+            if series.notna().any():
+                first = int(series.min().strftime("%Y%m%d"))
+                last = int(series.max().strftime("%Y%m%d"))
+        except Exception:
+            first = last = None
+        if not rows:
+            problems.append(f"xingyao.benchmark.{name}: 缓存无数据行")
+        items[name] = {
+            "available": bool(rows), "index_code": index_code, "path": str(path),
+            "rows": int(rows or 0), "first": first, "last": last,
+            "reason": None if rows else "基准缓存为空/不可读",
+        }
+    return items
+
+
+def _financials_section(problems: list[str]) -> dict:
+    directory = XINGYAO_DIR / "financials"
+    files = sorted(directory.glob("*.parquet")) if directory.exists() else []
+    items: dict[str, dict] = {}
+    for path in files:
+        table = path.stem
+        state = _read_json(directory / f"{table}.state.json")
+        done = state.get("done_batches") if isinstance(state, Mapping) else None
+        failed = state.get("failed_batches") if isinstance(state, Mapping) else None
+        rows = _parquet_rows(path)
+        items[table] = {
+            "available": bool(rows), "path": str(path), "rows": int(rows or 0),
+            "state": {
+                "available": isinstance(state, Mapping),
+                "done_batches": len(done) if isinstance(done, Mapping) else 0,
+                "failed_batches": len(failed) if isinstance(failed, Mapping) else 0,
+            },
+            "reason": None if rows else "财报表为空/不可读",
+        }
+    if not items:
+        problems.append("xingyao.financials: 缺财报表缓存（financials/*.parquet 为空）")
+    return {
+        "available": bool(items), "dir": str(directory), "items": items,
+        "reason": None if items else "缺 financials/*.parquet（未运行财报复补）",
+    }
+
+
+def _pit_section(problems: list[str]) -> dict:
+    directory = XINGYAO_DIR / "fundamentals_pit"
+    panel_path = directory / "panel.parquet"
+    meta_path = directory / "meta.json"
+    rows = _parquet_rows(panel_path) if panel_path.exists() else None
+    meta = _read_json(meta_path)
+    meta_ok = isinstance(meta, Mapping)
+    indicators = meta.get("indicators") if meta_ok else None
+    indicators = indicators if isinstance(indicators, Mapping) else {}
+    periods_total = periods_usable = indicators_with_usable = 0
+    for body in indicators.values():
+        periods = body.get("periods") if isinstance(body, Mapping) else None
+        if not isinstance(periods, Mapping):
+            continue
+        periods_total += len(periods)
+        usable = sum(1 for value in periods.values() if isinstance(value, Mapping) and value.get("usable") is True)
+        periods_usable += usable
+        indicators_with_usable += int(usable > 0)
+    available = bool(rows)
+    if not available:
+        problems.append("xingyao.fundamentals_pit: 缺 panel.parquet（未构建 PIT 面板）")
+    return {
+        "available": available,
+        "panel_path": str(panel_path),
+        "panel_rows": int(rows or 0),
+        "meta": {
+            "available": meta_ok, "path": str(meta_path),
+            "reason": None if meta_ok else "缺 fundamentals_pit/meta.json",
+            "generated_at": meta.get("generated_at") if meta_ok else None,
+            "window": meta.get("window") if meta_ok else None,
+            "coverage_rule": meta.get("coverage_rule") if meta_ok else None,
+            "indicator_count": len(indicators),
+            "periods_total": periods_total,
+            "periods_usable": periods_usable,
+            "indicators_with_usable": indicators_with_usable,
+        },
+        "reason": None if available else "缺 fundamentals_pit/panel.parquet",
+    }
+
+
+def _fundamentals_snapshots(problems: list[str]) -> dict:
+    directory = XINGYAO_DIR / "fundamentals"
+    items: list[dict] = []
+    if directory.exists():
+        try:
+            subdirs = sorted((p for p in directory.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
+        except Exception:
+            subdirs = []
+        for snapshot in subdirs:
+            indicators = snapshot / "indicators.parquet"
+            rows = _parquet_rows(indicators) if indicators.exists() else None
+            items.append({
+                "period": snapshot.name,
+                "available": bool(rows),
+                "rows": int(rows or 0),
+                "path": str(indicators),
+                "state_available": (snapshot / "state.json").exists(),
+                "reason": None if rows else "快照缺 indicators.parquet 或为空",
+            })
+    if not items:
+        problems.append("xingyao.fundamentals: 无基本面快照（fundamentals/{date}/indicators.parquet）")
+    else:
+        problems.extend(f"xingyao.fundamentals.{item['period']}: {item['reason']}"
+                        for item in items if not item["available"])
+    return {
+        "available": any(item["available"] for item in items), "dir": str(directory), "items": items,
+        "reason": None if any(item["available"] for item in items) else "缺可用基本面快照（未运行基本面刷新）",
+    }
+
+
+def _xingyao_section(as_of: int, problems: list[str]) -> dict:
+    health = _probe_xingyao_health()
+    minute_60m = _xy_60m_section(problems)
+    constituents = _constituent_items(as_of, problems)
+    benchmark = _benchmark_items(problems)
+    financials = _financials_section(problems)
+    pit = _pit_section(problems)
+    snapshots = _fundamentals_snapshots(problems)
+    local_ok = any([
+        minute_60m["available"], financials["available"], pit["available"], bool(snapshots["items"]),
+        any(item["available"] for item in constituents.values()),
+        any(item["available"] for item in benchmark.values()),
+    ])
+    return {
+        "role": "星耀服务（HTTP only）：基本面/成分/基准 + 60 分钟主源；日K 只用于与镜像对账",
+        "available": bool(health["online"] or local_ok),
+        "base_url": XY_BASE_URL,
+        "health": health,
+        "minute_60m": minute_60m,
+        "index_constituent": {
+            "available": any(item["available"] for item in constituents.values()),
+            "dir": str(_constituent_dir()),
+            "as_of": as_of,
+            "rule": "INDATE<=as_of 且 (OUTDATE 为空 或 as_of<OUTDATE)：入池当日算入，出池当日不算",
+            "items": constituents,
+        },
+        "benchmark": {
+            "available": any(item["available"] for item in benchmark.values()),
+            "dir": str(BENCHMARK_DIR),
+            "items": benchmark,
+        },
+        "financials": financials,
+        "fundamentals_pit": pit,
+        "fundamentals_snapshots": snapshots,
+    }
+
+
+def _baostock_section() -> dict:
+    """baostock 守卫视图（备用源；必须经配额/黑名单守卫）。"""
+    fallback = {"role": "备用源（低配额，必须走 baostock_guard）", "available": False,
+                "used": None, "limit": None, "remaining": None, "blocked_until": None,
+                "blocked_until_iso": None, "blocked_now": None, "year_blacklist_events": None}
+    try:
+        state = baostock_state()
+    except Exception as exc:
+        return {**fallback, "reason": f"守卫状态不可读: {type(exc).__name__}: {exc}"}
+    blocked_until = state.get("blocked_until")
+    iso = None
+    if blocked_until:
+        try:
+            iso = datetime.fromtimestamp(float(blocked_until)).isoformat(timespec="seconds")
+        except (TypeError, ValueError, OSError):
+            iso = None
+    return {
+        "role": "备用源（低配额，必须走 baostock_guard）",
+        "available": True,
+        "date": state.get("date"),
+        "used": state.get("used"),
+        "limit": state.get("limit"),
+        "remaining": state.get("remaining"),
+        "blocked_until": blocked_until,
+        "blocked_until_iso": iso,
+        "blocked_now": bool(state.get("blocked_now")),
+        "year_blacklist_events": state.get("year_blacklist_events"),
+        "state_file": state.get("state_file"),
+        "reason": None,
+    }
+
+
+# ─── GET /sources ──────────────────────────────────────────────────
+
+@router.get("/sources", summary="三源清单与数据集明细")
+def sources(as_of: str | None = Query(None, description="成分在册判定基准日 YYYYMMDD（默认今天）"),
+           refresh: bool = False):
+    now = time.time()
+    as_of_int = _compact_date(as_of) if as_of else int(_date.today().strftime("%Y%m%d"))
+    if as_of_int is None:
+        return {"available": False, "error": "as_of 需为 YYYYMMDD（8 位）", "reason": "参数校验失败"}
+    if not refresh and _sources_cache["data"] is not None and now - _sources_cache["ts"] < _SOURCES_TTL:
+        return {**_sources_cache["data"], "cache_age_seconds": round(now - _sources_cache["ts"], 1)}
+
+    problems: list[str] = []
+    data = {
+        "available": True,
+        "generated_at": now,
+        "ttl_seconds": _SOURCES_TTL,
+        "cache_age_seconds": None,
+        "data_root": {"mirror": str(MIRROR), "xingyao": str(XINGYAO_DIR),
+                      "benchmark_xingyao": str(BENCHMARK_DIR), "state": str(STATE_DIR)},
+        "sources": {
+            "stockdb": _stockdb_section(problems),
+            "xingyao": _xingyao_section(as_of_int, problems),
+            "baostock": _baostock_section(),
+        },
+        "problems": problems,
+    }
+    _sources_cache.update(ts=now, data=data, key=None)
+    return data
+
+
+# ─── GET /sync-status ──────────────────────────────────────────────
+
+@router.get("/sync-status", summary="每日同步状态（18:00 编排 + 各源新鲜度）")
+def sync_status():
+    path = STATE_DIR / SUMMARY_FILE_NAME
+    raw = _read_json(path)
+    known = {"ran_at", "finished_at", "started_at", "date", "steps", "duration_seconds"}
+    if isinstance(raw, Mapping):
+        raw_steps = raw.get("steps")
+        steps: Mapping[str, Any] = raw_steps if isinstance(raw_steps, Mapping) else {}
+        failed = [name for name, step in steps.items()
+                  if isinstance(step, Mapping)
+                  and str(step.get("status", "ok")).lower() not in ("ok", "success", "done", "skip", "skipped")]
+        status = {
+            "available": True, "has_run": True, "path": str(path), "reason": None,
+            "ran_at": raw.get("ran_at") or raw.get("finished_at"),
+            "started_at": raw.get("started_at"),
+            "date": raw.get("date"),
+            "duration_seconds": raw.get("duration_seconds"),
+            "steps": dict(steps),
+            "failed_steps": failed,
+            "extra_fields": sorted(key for key in raw if key not in known),
+        }
+    else:
+        status = {
+            "available": False, "has_run": False, "path": str(path),
+            "reason": f"缺 {SUMMARY_FILE_NAME}（18:00 编排尚未运行或未落状态文件）",
+            "ran_at": None, "started_at": None, "date": None, "duration_seconds": None,
+            "steps": {}, "failed_steps": [], "extra_fields": [],
+        }
+
+    problems: list[str] = []
+    stockdb = _stockdb_section(problems)
+    xingyao_60m = _xy_60m_section(problems)
+    baostock = _baostock_section()
+    return {
+        "available": True,
+        "generated_at": time.time(),
+        "expected_schedule": EXPECTED_SCHEDULE,
+        "sync_status": status,
+        "mirror": {
+            "available": stockdb["available"],
+            "built_at": stockdb["meta"]["built_at"],
+            "age_hours": stockdb["meta"]["age_hours"],
+            "files": stockdb["meta"]["files"],
+            "rows": stockdb["meta"]["rows"],
+            "latest_date": stockdb["daily"]["latest"],
+            "panel_years": stockdb["panel"]["years"],
+            "missing_count": stockdb["missing"]["count"],
+            "reason": stockdb["meta"]["reason"],
+        },
+        "xingyao_60m": {
+            "available": xingyao_60m["available"],
+            "built_at": xingyao_60m["built_at"],
+            "files": xingyao_60m["files"],
+            "rows": xingyao_60m["rows"],
+            "first": xingyao_60m["first"],
+            "last": xingyao_60m["last"],
+            "state": xingyao_60m["state"],
+            "reason": xingyao_60m["reason"],
+        },
+        "baostock": {
+            "available": baostock["available"],
+            "used": baostock["used"],
+            "limit": baostock["limit"],
+            "remaining": baostock["remaining"],
+            "blocked_until": baostock["blocked_until"],
+            "blocked_until_iso": baostock["blocked_until_iso"],
+            "blocked_now": baostock["blocked_now"],
+            "year_blacklist_events": baostock["year_blacklist_events"],
+            "reason": baostock["reason"],
+        },
+        "problems": problems,
+    }
+
+
+# ─── GET /compare（星耀日K ↔ stockdb 镜像 raw） ────────────────────
+
+def _unavailable(reason: str, target: int | None = None, error: str | None = None) -> dict:
+    return {
+        "available": False, "reason": reason, "error": error,
+        "date": target, "source": "sdk",
+        "compared_against": "stockdb 镜像 raw（不复权）：close/volume/amount",
+        "sample_codes": 0, "codes_requested": 0, "codes_returned": 0, "rows_compared": 0,
+        "skipped": {"no_xingyao_row": 0, "no_mirror_row": 0},
+        "close": _stats([]), "volume": _stats([]), "amount": _stats([]),
+        "worst": [], "worst_rank_basis": "max(close_rel, volume_rel, amount_rel)",
+        "flagged_over_1pct": 0, "ttl_seconds": _COMPARE_TTL, "cached": False,
+        "generated_at": time.time(),
+    }
+
+
+def _mirror_latest_date() -> int | None:
+    meta = _read_json(MIRROR / "meta.json")
+    if not isinstance(meta, Mapping):
+        return None
+    codes_meta = meta.get("codes") or {}
+    lasts = [d for d in (_as_int((info or {}).get("last")) for info in codes_meta.values()) if d]
+    return max(lasts) if lasts else None
+
+
+def _mirror_row(path: Path, target: int) -> Mapping[str, Any] | None:
+    try:
+        frame = pd.read_parquet(path, columns=["date", "close", "volume", "amount"])
+        frame = frame[pd.to_numeric(frame["date"], errors="coerce") == target]
+    except Exception:
+        return None
+    if frame.empty:
+        return None
+    return frame.iloc[-1]
+
+
+def _rel_diff(value: Any, base: Any, floor: float) -> float | None:
+    """相对差（分母下限 floor 防 0 除）；无法计算返回 None。"""
+    try:
+        xingyao_value = float(value)
+        mirror_value = float(base)
+    except (TypeError, ValueError):
+        return None
+    if xingyao_value != xingyao_value or mirror_value != mirror_value:
+        return None
+    return round(abs(xingyao_value - mirror_value) / max(abs(mirror_value), floor), 8)
+
+
+def _compare_impl(target: int | None, sample: int) -> dict:
+    if target is None:
+        return _unavailable("未指定 date，且镜像 meta 没有 latest（无法确定对账日）")
+    daily_dir = MIRROR / "daily"
+    if not daily_dir.exists():
+        return _unavailable(f"镜像 daily 目录不存在: {daily_dir}", target)
+    try:
+        files = sorted(p for p in daily_dir.glob("*.parquet") if "_" in p.stem)
+    except Exception as exc:
+        return _unavailable(f"镜像 daily 目录不可读: {type(exc).__name__}", target)
+    if not files:
+        return _unavailable(f"镜像 daily 目录为空: {daily_dir}", target)
+
+    step = max(1, len(files) // sample)
+    codes: list[str] = []
+    by_code: dict[str, Path] = {}
+    for path in files[::step][:sample]:
+        code = path.stem.split("_", 1)[1]
+        codes.append(code)
+        by_code[code] = path
+    if not codes:
+        return _unavailable("镜像文件名里没有可解析的 code", target)
+
+    try:
+        payload = _xy_client(_XY_KLINE_TIMEOUT, retries=1, backoff=1.0).kline(
+            codes, "day", str(target), str(target), source="sdk")
+    except XingYaoError as exc:
+        return _unavailable(f"星耀日K 请求失败: [{exc.code}] {exc.message}", target)
+    except Exception as exc:
+        return _unavailable(f"星耀日K 请求异常: {type(exc).__name__}: {exc}", target)
+
+    rows = list(payload.get("rows") or []) if isinstance(payload, Mapping) else []
+    xy_rows: dict[str, Mapping[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        code = "".join(ch for ch in str(row.get("code") or "") if ch.isdigit())
+        if code:
+            xy_rows[code] = row
+
+    close_rel: list[float] = []
+    volume_rel: list[float] = []
+    amount_rel: list[float] = []
+    worst: list[dict] = []
+    no_xingyao = no_mirror = 0
+    for code in codes:
+        xrow = xy_rows.get(code)
+        if xrow is None:
+            no_xingyao += 1
+            continue
+        mrow = _mirror_row(by_code[code], target)
+        if mrow is None:
+            no_mirror += 1
+            continue
+        close = _rel_diff(xrow.get("close"), mrow.get("close"), 1e-9)
+        volume = _rel_diff(xrow.get("volume"), mrow.get("volume"), 1.0)
+        amount = _rel_diff(xrow.get("amount"), mrow.get("amount"), 1.0)
+        if close is None and volume is None and amount is None:
+            no_xingyao += 1
+            continue
+        if close is not None:
+            close_rel.append(close)
+        if volume is not None:
+            volume_rel.append(volume)
+        if amount is not None:
+            amount_rel.append(amount)
+        worst.append({
+            "code": code, "date": target, "close_rel": close, "volume_rel": volume,
+            "amount_rel": amount,
+            "max_rel": max([v for v in (close, volume, amount) if v is not None] or [0.0]),
+        })
+
+    if not worst:
+        return {**_unavailable(
+            f"无可对账样本：星耀返回 {len(xy_rows)}/{len(codes)} 行，镜像命中 0 行"
+            "（星耀不覆盖该日/该批代码，或镜像缺该交易日）", target),
+            "codes_requested": len(codes), "codes_returned": len(xy_rows),
+            "skipped": {"no_xingyao_row": no_xingyao, "no_mirror_row": no_mirror}}
+
+    worst.sort(key=lambda item: -item["max_rel"])
+    return {
+        "available": True, "reason": None, "error": None,
+        "date": target, "source": "sdk",
+        "compared_against": "stockdb 镜像 raw（不复权）：close/volume/amount",
+        "codes_requested": len(codes), "codes_returned": len(xy_rows),
+        "sample_codes": len(worst), "rows_compared": len(worst),
+        "skipped": {"no_xingyao_row": no_xingyao, "no_mirror_row": no_mirror},
+        "close": _stats(close_rel), "volume": _stats(volume_rel), "amount": _stats(amount_rel),
+        "worst": worst[:10], "worst_rank_basis": "max(close_rel, volume_rel, amount_rel)",
+        "flagged_over_1pct": sum(1 for item in worst if item["max_rel"] > 0.01),
+        "tolerance_note": "两侧都不复权，正常应≈0；>1% 需查（星耀日K 仅 source=sdk，深度约 2013 起）",
+        "ttl_seconds": _COMPARE_TTL, "cached": False, "generated_at": time.time(),
+    }
+
+
+@router.get("/compare", summary="星耀日K vs stockdb 镜像 抽样对账")
+def compare(date: str | None = Query(None, description="对账日 YYYYMMDD（默认取镜像最新交易日）"),
+            sample: int = Query(120, ge=1, le=500), refresh: bool = False):
+    if date and _compact_date(date) is None:
+        return _unavailable("date 需为 YYYYMMDD（8 位）", None, error="date 需为 YYYYMMDD（8 位）")
+    target = _compact_date(date) if date else _mirror_latest_date()
+    now = time.time()
+    key = f"{target}:{sample}"
+    if not refresh and _compare_cache["data"] is not None and _compare_cache.get("key") == key \
+            and now - _compare_cache["ts"] < _COMPARE_TTL:
+        return {**_compare_cache["data"], "cached": True,
+                "cache_age_seconds": round(now - _compare_cache["ts"], 1)}
+
+    data_out = _compare_impl(target, sample)
+    _compare_cache.update(ts=now, data=data_out, key=key)
+    return data_out
+
+
+# ─── GET /diff（已废弃：/compare 的兼容别名） ──────────────────────
+
+def _legacy_diff_shape(body: dict) -> dict:
+    """旧前端字段（median_abs_rel_diff / worst_codes）：只加在别名上，不污染 /compare 缓存。
+
+    旧口径按 per-code 中位数聚合；现在是单日逐码对账，所以 rows 恒为 1、
+    median_rel_diff 就是该码当日 close 的相对差。
+    """
+    close = body.get("close") or {}
+    legacy_worst = []
+    for item in body.get("worst", []):
+        rel = item.get("close_rel")
+        legacy_worst.append({"code": item.get("code"), "rows": 1,
+                            "median_rel_diff": rel,
+                            "max_rel_diff": item.get("max_rel", rel)})
+    body["median_abs_rel_diff"] = close.get("median")
+    body["p95_abs_rel_diff"] = close.get("p95")
+    body["max_abs_rel_diff"] = close.get("max")
+    body["worst_codes"] = legacy_worst
+    body["window_days"] = 1
+    body["legacy_field_note"] = "rows 恒为 1（单日对账）；median/max_rel_diff 即该码当日 close 相对差"
+    return body
+
+
+@router.get("/diff", summary="[已废弃] 旧多源对账端点，现为 /compare 的别名")
+def diff(date: str | None = Query(None), sample: int = Query(120, ge=1, le=500),
+         days: int = Query(250, ge=1, le=2000), refresh: bool = False):
+    body = _legacy_diff_shape(dict(compare(date=date, sample=sample, refresh=refresh)))
+    body["deprecated"] = True
+    body["alias_of"] = "/api/v1/data-health/compare"
+    body["superseded_note"] = (
+        "旧 /diff 对照的是新浪全历史缓存（该数据集已随数据源切换删除）；现在等价于 "
+        "GET /api/v1/data-health/compare 的单日抽样对账，days 参数已忽略。"
+    )
+    return body
+
+
+# ─── 保留的 P5 端点（行为不变） ────────────────────────────────────
 
 @router.get("/summary", summary="镜像覆盖概览")
 def summary():
@@ -144,71 +1013,3 @@ def run_audit(timeout: int = Query(300, ge=30, le=900)):
     _summary_cache.update(ts=0.0, data=None)
     return {"ok": True, "seconds": round(time.time() - t0, 1), "file": name,
             "mtime": mtime, "summary": audit}
-
-
-@router.get("/diff", summary="与 sina 源抽样对账")
-def diff(sample: int = Query(120, ge=10, le=500), days: int = Query(250, ge=20, le=2000),
-         refresh: bool = False):
-    now = time.time()
-    key = f"{sample}:{days}"
-    if not refresh and _diff_cache["data"] is not None and _diff_cache.get("key") == key \
-            and now - _diff_cache["ts"] < _DIFF_TTL:
-        return _diff_cache["data"]
-
-    if not MIRROR.exists() or not LEGACY_DIR.exists():
-        raise HTTPException(404, "镜像或 sina 数据目录不存在")
-    files = sorted((MIRROR / "daily").glob("*.parquet"))
-    # 只对照股票前缀（sina 源只含 0/3/6/9）
-    files = [p for p in files if p.stem.split("_")[1][:1] in ("0", "3", "6", "9")]
-    if not files:
-        raise HTTPException(404, "镜像 daily 目录为空")
-    # 均匀抽样，保证覆盖不同板块
-    step = max(1, len(files) // sample)
-    picked = files[::step][:sample]
-
-    rel_diffs = []
-    worst = []
-    compared = 0
-    for p in picked:
-        code = p.stem.split("_", 1)[1]
-        lp = LEGACY_DIR / f"{p.stem.split('_')[0]}{code}.parquet"
-        if not lp.exists():
-            continue
-        try:
-            m = pd.read_parquet(p, columns=["date", "close", "amount"])
-            s = pd.read_parquet(lp, columns=["date", "close", "amount"])
-        except Exception:
-            continue
-        s["date"] = pd.to_datetime(s["date"]).dt.strftime("%Y%m%d").astype("int64")
-        m = m.dropna(subset=["close"])
-        s = s.dropna(subset=["close"])
-        tail = m.sort_values("date").tail(days)
-        merged = tail.merge(s, on="date", suffixes=("_m", "_s"))
-        if merged.empty:
-            continue
-        merged = merged[merged["close_s"] > 0]
-        rel = ((merged["close_m"] - merged["close_s"]).abs() / merged["close_s"])
-        compared += len(rel)
-        if len(rel):
-            rel_diffs.append(float(rel.median()))
-            worst.append({"code": code, "rows": int(len(rel)),
-                          "median_rel_diff": round(float(rel.median()), 6),
-                          "max_rel_diff": round(float(rel.max()), 6)})
-    if not worst:
-        raise HTTPException(404, "无可对照样本")
-
-    all_med = pd.Series([w["median_rel_diff"] for w in worst])
-    worst_sorted = sorted(worst, key=lambda x: -x["median_rel_diff"])[:10]
-    data = {
-        "sample_codes": len(worst),
-        "rows_compared": compared,
-        "median_abs_rel_diff": round(float(all_med.median()), 8),
-        "p95_abs_rel_diff": round(float(all_med.quantile(0.95)), 8),
-        "max_abs_rel_diff": round(float(all_med.max()), 8),
-        "worst_codes": worst_sorted,
-        "window_days": days,
-        "note": "close 均为不复权；差异应≈0（同源新浪），>0.5% 属可疑",
-        "generated_at": now,
-    }
-    _diff_cache.update(ts=now, data=data, key=key)
-    return data

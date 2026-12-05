@@ -17,8 +17,6 @@ def env(tmp_path, monkeypatch):
     (mirror / "daily").mkdir(parents=True)
     logs = tmp_path / "logs"
     logs.mkdir()
-    legacy = tmp_path / "legacy"
-    legacy.mkdir()
 
     meta = {
         "built_at": "2026-12-05T00:00:00",
@@ -41,7 +39,6 @@ def env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(dh, "MIRROR", mirror)
     monkeypatch.setattr(dh, "LOG_DIR", logs)
-    monkeypatch.setattr(dh, "LEGACY_DIR", legacy)
     dh._summary_cache.update(ts=0.0, data=None)
     dh._diff_cache.update(ts=0.0, data=None)
     return mirror
