@@ -54,32 +54,17 @@ class AntiOverfitDetector:
         self._prepare_forward_returns()
 
     def _prepare_forward_returns(self):
-        """Compute forward N-day return for IC calculations."""
+        """Compute forward N-day return for IC calculations (vectorized)."""
+        from .ic_utils import forward_return_by_group
         self.df = self.df.sort_values(["stock_code", "trade_date"])
-        self.df["fwd_ret"] = (
-            self.df.groupby("stock_code")["daily_ret"]
-            .transform(
-                lambda s: s.shift(-1)
-                .rolling(self.holding_period, min_periods=self.holding_period)
-                .sum()
-                .shift(-(self.holding_period - 1))
-            )
-        )
+        self.df["fwd_ret"] = forward_return_by_group(self.df, "daily_ret", "stock_code",
+                                                     self.holding_period)
 
     def _calc_daily_ic(self, df: pd.DataFrame | None = None) -> pd.Series:
-        """Calculate daily Spearman IC between factor_value and fwd_ret."""
+        """Calculate daily Spearman IC between factor_value and fwd_ret (vectorized)."""
         data = df if df is not None else self.df
-        valid = data.dropna(subset=["factor_value", "fwd_ret"])
-        if valid.empty:
-            return pd.Series(dtype=float)
-
-        def _spearman(g):
-            if len(g) < 5 or g["factor_value"].nunique() < 2:
-                return np.nan
-            corr, _ = sp_stats.spearmanr(g["factor_value"], g["fwd_ret"])
-            return corr if not np.isnan(corr) else 0.0
-
-        return valid.groupby("trade_date").apply(_spearman).dropna()
+        from .ic_utils import daily_spearman_ic
+        return daily_spearman_ic(data, "factor_value", "fwd_ret")
 
     def run_all(self) -> AntiOverfitResult:
         """Run all 4 anti-overfit tests and return composite result."""
@@ -284,27 +269,16 @@ class AntiOverfitDetector:
         sampled_dates = sorted(valid["trade_date"].unique())[::3]
         valid = valid[valid["trade_date"].isin(sampled_dates)]
 
+        from .ic_utils import forward_return_by_group
         for p in periods:
-            valid[f"fwd_ret_{p}"] = (
-                valid.groupby("stock_code")["daily_ret"]
-                .transform(
-                    lambda s: s.shift(-1)
-                    .rolling(p, min_periods=p)
-                    .sum()
-                    .shift(-(p - 1))
-                )
-            )
+            valid[f"fwd_ret_{p}"] = forward_return_by_group(valid, "daily_ret", "stock_code", p,
+                                                           out_col=f"fwd_ret_{p}")
             sub = valid.dropna(subset=["factor_value", f"fwd_ret_{p}"])
             if sub.empty:
                 continue
 
-            def _spearman_p(g, col=f"fwd_ret_{p}"):
-                if len(g) < 5 or g["factor_value"].nunique() < 2:
-                    return np.nan
-                corr, _ = sp_stats.spearmanr(g["factor_value"], g[col])
-                return corr if not np.isnan(corr) else 0.0
-
-            ic_s = sub.groupby("trade_date").apply(_spearman_p).dropna()
+            from .ic_utils import daily_spearman_ic as _fast_ic
+            ic_s = _fast_ic(sub, "factor_value", f"fwd_ret_{p}")
             if len(ic_s) > 0:
                 period_ics[p] = abs(float(ic_s.mean()))
 

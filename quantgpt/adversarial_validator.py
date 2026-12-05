@@ -38,17 +38,9 @@ class AdversarialResult:
 
 def _daily_spearman_ic(df: pd.DataFrame, factor_col: str = "factor_value",
                        ret_col: str = "fwd_ret") -> pd.Series:
-    valid = df.dropna(subset=[factor_col, ret_col])
-    if valid.empty:
-        return pd.Series(dtype=float)
-
-    def _sp(g):
-        if len(g) < 5 or g[factor_col].nunique() < 2:
-            return np.nan
-        corr, _ = sp_stats.spearmanr(g[factor_col], g[ret_col])
-        return corr if not np.isnan(corr) else 0.0
-
-    return valid.groupby("trade_date", group_keys=False).apply(_sp).dropna()
+    """日度 Spearman IC（向量化实现，数值等价于 groupby.apply(spearmanr)）。"""
+    from .ic_utils import daily_spearman_ic
+    return daily_spearman_ic(df, factor_col, ret_col)
 
 
 class AdversarialValidator:
@@ -60,16 +52,10 @@ class AdversarialValidator:
         self._prepare_forward_returns()
 
     def _prepare_forward_returns(self):
+        from .ic_utils import forward_return_by_group
         self.df = self.df.sort_values(["stock_code", "trade_date"])
-        self.df["fwd_ret"] = (
-            self.df.groupby("stock_code")["daily_ret"]
-            .transform(
-                lambda s: s.shift(-1)
-                .rolling(self.holding_period, min_periods=self.holding_period)
-                .sum()
-                .shift(-(self.holding_period - 1))
-            )
-        )
+        self.df["fwd_ret"] = forward_return_by_group(self.df, "daily_ret", "stock_code",
+                                                     self.holding_period)
 
     def run_all(self) -> AdversarialResult:
         tests = [
@@ -174,15 +160,9 @@ class AdversarialValidator:
             shuffled["trade_date"] = shuffled["trade_date"].map(date_map)
             shuffled = shuffled.sort_values(["stock_code", "trade_date"])
 
-            shuffled["fwd_ret"] = (
-                shuffled.groupby("stock_code")["daily_ret"]
-                .transform(
-                    lambda s: s.shift(-1)
-                    .rolling(self.holding_period, min_periods=self.holding_period)
-                    .sum()
-                    .shift(-(self.holding_period - 1))
-                )
-            )
+            from .ic_utils import forward_return_by_group
+            shuffled["fwd_ret"] = forward_return_by_group(
+                shuffled, "daily_ret", "stock_code", self.holding_period)
 
             sic = _daily_spearman_ic(shuffled)
             if len(sic) > 0:

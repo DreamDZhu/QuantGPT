@@ -39,6 +39,8 @@ def wq_simulate(
 
     rebal_set = set(rebalance_dates)
     dates = sorted(work_df["trade_date"].unique())
+    # P3: 预分组，避免对每个交易日做全表布尔扫描（原来 750 次 × N 行）
+    grouped = {d: g for d, g in work_df.groupby("trade_date", sort=False)}
 
     daily_pnl = []
     turnovers = []
@@ -48,7 +50,9 @@ def wq_simulate(
     max_weight = 0.0
 
     for date in dates:
-        day_data = work_df[work_df["trade_date"] == date]
+        day_data = grouped.get(date)
+        if day_data is None:
+            continue
 
         if pending_weights is not None:
             prev_weights = current_weights
@@ -171,13 +175,16 @@ def _sub_universe_sharpe(
 
     for stock_set in [half_a, half_b]:
         sub_df = work_df[work_df["stock_code"].isin(stock_set)]
-        dates = sorted(sub_df["trade_date"].unique())
+        grouped_sub = {d: g for d, g in sub_df.groupby("trade_date", sort=False)}
+        dates = sorted(grouped_sub)
         current_weights = None
         pending_weights = None
         daily_pnl = []
 
         for date in dates:
-            day_data = sub_df[sub_df["trade_date"] == date]
+            day_data = grouped_sub.get(date)
+            if day_data is None:
+                continue
 
             if pending_weights is not None:
                 current_weights = pending_weights

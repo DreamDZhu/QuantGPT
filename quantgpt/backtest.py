@@ -427,27 +427,11 @@ def _calc_ic_series(
     if valid.empty:
         return pd.Series(dtype=float), pd.Series(dtype=float)
 
-    def _pearson(g):
-        if len(g) < 10:
-            return np.nan
-        fv = g["factor_value"]
-        fr = g["fwd_ret"]
-        if fv.nunique() < 2 or fr.nunique() < 2:
-            return np.nan
-        return fv.corr(fr)
-
-    def _spearman(g):
-        if len(g) < 10:
-            return np.nan
-        fv = g["factor_value"]
-        fr = g["fwd_ret"]
-        if fv.nunique() < 2 or fr.nunique() < 2:
-            return np.nan
-        corr, _ = sp_stats.spearmanr(fv.values, fr.values)
-        return corr if not np.isnan(corr) else 0.0
-
-    ic_series = valid.groupby("trade_date")[["factor_value", "fwd_ret"]].apply(_pearson).dropna()
-    rank_ic_series = valid.groupby("trade_date")[["factor_value", "fwd_ret"]].apply(_spearman).dropna()
+    # 向量化（P3）：与原 groupby.apply(_pearson/_spearman) 数值等价（min_n=10，常数收益丢弃）
+    from .ic_utils import daily_pearson_ic, daily_spearman_ic
+    ic_series = daily_pearson_ic(valid, "factor_value", "fwd_ret", min_n=10)
+    rank_ic_series = daily_spearman_ic(valid, "factor_value", "fwd_ret", min_n=10,
+                                       ret_const_zero=False)
     return ic_series, rank_ic_series
 
 
