@@ -12,6 +12,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+# T15：基本面不可用的异常类型只有一处定义（pit_fundamentals）；这里 re-export 让
+# 路由/调用方可以 `from quantgpt.fundamental_data import FundamentalDataUnavailable`。
+from .pit_fundamentals import FundamentalDataUnavailable  # noqa: F401
+
 logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -20,6 +24,36 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 def _fundamental_source() -> str:
     """数据源开关：QUANTGPT_FUNDAMENTAL_SOURCE（默认空 = 原 rqdatac/baostock 链路）。"""
     return (os.environ.get("QUANTGPT_FUNDAMENTAL_SOURCE") or "").strip().lower()
+
+
+def _fundamentals_source() -> str:
+    """基本面取源顺序：``QUANTGPT_FUNDAMENTALS_SOURCE=pit|baostock|auto``（默认 ``auto``）。
+
+    - ``auto``：本地 PIT 面板可用即用 PIT，否则回退 rqdatac/baostock；
+    - ``pit``：只用 PIT 面板，不可用直接报错，绝不联网；
+    - ``baostock``：只用原链路（显式回退/对照用）。
+
+    旧开关 ``QUANTGPT_FUNDAMENTAL_SOURCE`` 仍被尊重：``xingyao`` 保持原来的「星耀快照缓存
+    优先」语义，其它取值按新开关解释；非法值按 ``auto`` 处理并记日志。
+    """
+    raw = (os.environ.get("QUANTGPT_FUNDAMENTALS_SOURCE") or "").strip().lower()
+    legacy = _fundamental_source()
+    if not raw:
+        if legacy == "xingyao":
+            return "xingyao"
+        raw = legacy
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("pit", "baostock"):
+        return raw
+    logger.warning(
+        "[fundamental] QUANTGPT_FUNDAMENTALS_SOURCE=%r 不是 pit|baostock|auto，按 auto 处理", raw
+    )
+    return "auto"
+
+
+def _bi(zh: str, en: str) -> dict[str, str]:
+    return {"reason": zh, "reason_en": en}
 
 # ---------------------------------------------------------------------------
 # Variable registry: user-facing name -> (api_name, baostock_field)
@@ -924,18 +958,27 @@ def enrich_market_data(
     start_date: str,
     end_date: str,
 ) -> pd.DataFrame:
-    """Enrich market_df with fundamental data if fund_vars is non-empty.
+    """给 market_df 增列基本面字段。取源顺序见 :func:`_fundamentals_source`（默认 auto = 本地 PIT 优先）。
 
-    Uses rqdatac (daily frequency) as primary source, baostock quarterly as fallback.
+    口径纪律：
 
-    Optional switch: ``QUANTGPT_FUNDAMENTAL_SOURCE=xingyao`` (default off) prefers the
-    XingYao fundamentals cache (quantgpt/fundamentals_xingyao). Cache miss or unsupported
-    variables fall back to the original path — default behavior is unchanged.
+    - PIT 面板给的是 TTM / 公告时点口径，baostock 给的是报告期口径（roeAvg 等）。混合请求
+      （PIT 供 roe、baostock 补 pb）时，PIT 已供字段不会被 baostock 的值覆盖。
+    - 字段取不到不会被吞成「内部错误」：源被拒（PIT 面板未就绪、baostock 被本地守卫冻结）
+      一律抛 ``FundamentalDataUnavailable``（中英双语、点名字段与原因）。源已经试过、只是
+      这只票本来没有数据，则沿用原语义（不补列，因子值为 NaN）。
+
+    ``QUANTGPT_FUNDAMENTAL_SOURCE=xingyao``（旧开关）保持原「星耀快照缓存优先」行为不变。
     """
     if not fund_vars:
         return market_df
 
-    if _fundamental_source() == "xingyao":
+    from . import pit_fundamentals
+    from .baostock_guard import BaostockBlocked, BaostockBudgetExceeded
+
+    source = _fundamentals_source()
+
+    if source == "xingyao":
         try:
             from . import fundamentals_xingyao
 
@@ -948,18 +991,114 @@ def enrich_market_data(
             return xy_result
         logger.warning("[fundamental] 星耀缓存无可用数据，回退 rqdatac/baostock 原链路")
 
-    rq_result = enrich_with_fundamentals_rq(market_df, fund_vars, stock_codes, start_date, end_date)
-    if rq_result is not None:
-        return rq_result
+    remaining: set[str] = set(fund_vars)
+    pit_block: dict[str, str] | None = None
+    field_reasons: dict[str, dict[str, str]] = {}
+    pit_supplied: list[str] = []
+    pit_supply: pd.DataFrame | None = None
 
-    fetcher = FundamentalDataFetcher()
-    non_div_vars = fund_vars - {"dividend_yield"}
-    if non_div_vars:
-        qdf = fetcher.fetch_fundamentals(stock_codes, start_date, end_date, non_div_vars)
-        if qdf is not None and len(qdf) > 0:
-            market_df = fetcher.align_to_daily(qdf, market_df, non_div_vars)
-    if "dividend_yield" in fund_vars:
-        div_df = fetcher.fetch_dividend_data(stock_codes, start_date, end_date)
-        if div_df is not None and len(div_df) > 0:
-            market_df = fetcher.align_dividends_to_daily(div_df, market_df)
-    return market_df
+    if source in ("auto", "pit"):
+        try:
+            market_df, missing = pit_fundamentals.enrich_market_data_pit(
+                market_df, remaining, stock_codes, start_date, end_date
+            )
+        except pit_fundamentals.FundamentalDataUnavailable as exc:
+            status = exc.details.get("pit_status") or {}
+            pit_block = _bi(str(status.get("reason") or exc), str(status.get("reason_en") or ""))
+            if source == "pit":
+                raise
+            logger.info("[fundamental] 本地 PIT 面板不可用（%s）→ 回退 rqdatac/baostock", pit_block["reason"])
+        else:
+            missing_fields = {str(m["field"]) for m in missing}
+            pit_supplied = sorted(remaining - missing_fields)
+            field_reasons = {
+                str(m["field"]): {"reason": str(m["reason"]), "reason_en": str(m.get("reason_en") or "")}
+                for m in missing
+            }
+            if pit_supplied:
+                # 记住 PIT 口径的值：后面若还要用 baostock 补别的字段，不能让它顶掉 TTM 口径
+                pit_supply = market_df[["stock_code", "trade_date", *pit_supplied]].copy()
+            remaining = missing_fields
+            if not remaining:
+                return market_df
+            if source == "pit":
+                raise pit_fundamentals.FundamentalDataUnavailable(
+                    pit_fundamentals.unavailable_message(
+                        remaining,
+                        pit=_bi("本地 PIT 面板没有这些字段的口径", "the local PIT panel has no counterpart for these fields"),
+                        field_reasons=field_reasons,
+                    ),
+                    fields=remaining,
+                    details={"field_reasons": field_reasons, "pit_supplied": pit_supplied, "kind": "pit_field_gap"},
+                )
+
+    if source == "baostock":
+        remaining = set(fund_vars)
+
+    # 回退源不许改 PIT 已供列的口径：先把这些列摘掉（值已存在 pit_supply 里），
+    # 回退链只补 remaining 的字段，最后由 _keep_pit_caliber 贴回 PIT 口径。
+    legacy_market_df = market_df
+    if pit_supplied:
+        dropped = [c for c in pit_supplied if c in legacy_market_df.columns]
+        if dropped:
+            legacy_market_df = legacy_market_df.drop(columns=dropped)
+
+    def _keep_pit_caliber(frame: pd.DataFrame) -> pd.DataFrame:
+        """按 (stock_code, trade_date) 把 PIT 已供字段贴回去：回退源不许改这些列的口径。"""
+        if pit_supply is None or not pit_supplied:
+            return frame
+        base = frame.copy()
+        base["trade_date"] = pd.to_datetime(base["trade_date"]).astype("datetime64[ns]")
+        supply = pit_supply.copy()
+        supply["trade_date"] = pd.to_datetime(supply["trade_date"]).astype("datetime64[ns]")
+        for column in pit_supplied:
+            if column in base.columns:
+                base = base.drop(columns=[column])
+        merged = base.merge(supply, on=["stock_code", "trade_date"], how="left")
+        if len(merged) != len(base):
+            logger.warning("[fundamental] PIT 口径回填时 (stock_code, trade_date) 不唯一，跳过口径保护")
+            return frame
+        return merged
+
+    if remaining:
+        rq_result = enrich_with_fundamentals_rq(legacy_market_df, remaining, stock_codes, start_date, end_date)
+        if rq_result is not None:
+            return _keep_pit_caliber(rq_result)
+
+        fetcher = FundamentalDataFetcher()
+        non_div_vars = remaining - {"dividend_yield"}
+        baostock_block: dict[str, str] | None = None
+        if non_div_vars:
+            try:
+                qdf = fetcher.fetch_fundamentals(stock_codes, start_date, end_date, non_div_vars)
+            except (BaostockBlocked, BaostockBudgetExceeded, RuntimeError) as e:
+                # 守卫拒绝/预算耗尽/登录失败都是「备用源不可用」，不是内部错误
+                baostock_block = _bi(str(e), f"rejected by the local baostock guard: {e}")
+                logger.warning("[fundamental] baostock 取数被拒: %s", e)
+                qdf = None
+            if qdf is not None and len(qdf) > 0:
+                legacy_market_df = fetcher.align_to_daily(qdf, legacy_market_df, non_div_vars)
+        if "dividend_yield" in remaining:
+            try:
+                div_df = fetcher.fetch_dividend_data(stock_codes, start_date, end_date)
+            except (BaostockBlocked, BaostockBudgetExceeded, RuntimeError) as e:
+                baostock_block = _bi(str(e), f"rejected by the local baostock guard: {e}")
+                logger.warning("[fundamental] baostock 分红取数被拒: %s", e)
+                div_df = None
+            if div_df is not None and len(div_df) > 0:
+                legacy_market_df = fetcher.align_dividends_to_daily(div_df, legacy_market_df)
+        if baostock_block is not None:
+            raise pit_fundamentals.FundamentalDataUnavailable(
+                pit_fundamentals.unavailable_message(
+                    remaining, pit=pit_block, baostock=baostock_block, field_reasons=field_reasons
+                ),
+                fields=remaining,
+                details={
+                    "pit": pit_block,
+                    "baostock": baostock_block,
+                    "field_reasons": field_reasons,
+                    "pit_supplied": pit_supplied,
+                    "kind": "no_source_available",
+                },
+            )
+    return _keep_pit_caliber(legacy_market_df)

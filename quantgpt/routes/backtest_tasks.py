@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..auth import GUEST_USER_ID, get_current_user, get_optional_user
 from ..db import get_db
 from ..expression_parser import parse_expression
+from ..fundamental_data import FundamentalDataUnavailable
 from ..iteration import compute_factor_score
 from ..llm_service import (
     call_deepseek as _call_deepseek,
@@ -501,6 +502,11 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
     except CancelledException:
         logger.info(f"[{task_id}] cancelled by user")
         task["status"] = "cancelled"
+    except FundamentalDataUnavailable as e:
+        # T15：基本面数据不可用是「数据源/口径问题」，文案必须能给用户看懂，不是内部错误
+        logger.error(f"[{task_id}] fundamentals unavailable: {e}")
+        task["status"] = "failed"
+        task["error"] = str(e)
     except Exception:
         logger.error(f"[{task_id}] failed: {traceback.format_exc()}")
         task["status"] = "failed"

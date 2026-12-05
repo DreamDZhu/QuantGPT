@@ -22,7 +22,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, update
 
@@ -217,6 +217,20 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Content-Type", "Authorization"],
 )
+
+# ---- 基本面数据不可用 → 422（T15）----------------------------------------------
+# 同步路由（因子对比等）里基本面取不到时不再变 500「内部错误」：给结构化 422，
+# 中英双语 message + 字段清单。异步任务面在 routes/backtest_tasks.py 里直接把同一份
+# 文案写进 task["error"]，两处共用 FundamentalDataUnavailable。
+from .pit_fundamentals import FundamentalDataUnavailable
+
+
+async def fundamental_data_unavailable_handler(request: Request, exc: FundamentalDataUnavailable) -> JSONResponse:
+    logger.warning("基本面数据不可用: %s", exc)
+    return JSONResponse(status_code=422, content=exc.to_dict())
+
+
+app.add_exception_handler(FundamentalDataUnavailable, fundamental_data_unavailable_handler)  # type: ignore[arg-type]
 
 # Register route modules
 from .routes.admin import router as admin_router
