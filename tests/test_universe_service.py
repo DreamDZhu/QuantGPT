@@ -44,15 +44,16 @@ def xy_cache_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
-def row(con_code: str, indate: str | None, outdate: str | None) -> dict[str, Any]:
+def row(con_code: str, indate: str | None, outdate: str | None,
+        index_code: str = INDEX_CODE, index_name: str = "沪深300") -> dict[str, Any]:
     """星耀 index_constituent 的一行（与真实返回同构：CON_CODE 带交易所后缀）。"""
     return {
-        "INDEX_CODE": INDEX_CODE,
+        "INDEX_CODE": index_code,
         "CON_CODE": con_code,
         "INDATE": indate,
         "OUTDATE": outdate,
-        "INDEX_NAME": "沪深300",
-        "code": "000300",
+        "INDEX_NAME": index_name,
+        "code": index_code.split(".")[0],
         "date": 0,
     }
 
@@ -128,7 +129,8 @@ def test_index_codes_maps_the_four_verified_indexes() -> None:
 
 
 def test_refresh_uses_mapped_index_code_and_query_table(monkeypatch) -> None:
-    fake = FakeXingYao(payload([row("600000.SH", "20200101", None)]))
+    fake = FakeXingYao(payload([row("600000.SH", "20200101", None, index_code="000905.SH",
+                                    index_name="中证500")]))
     made: list[str] = []
 
     def factory(base_url: str = "http://localhost:8686", **kwargs: Any) -> FakeXingYao:
@@ -149,6 +151,14 @@ def test_refresh_rejects_unsupported_index_name() -> None:
     with pytest.raises(UniverseServiceError, match="csi2000"):
         refresh("csi2000", client=fake)
     assert fake.calls == []  # 不认识的指数不发请求
+
+
+def test_refresh_rejects_mismatched_index_code(xy_cache_dir) -> None:
+    """实测: 星耀 index_constituent 对 000905.SH 也返回 000300.SH 成分 → 必须拒绝落盘。"""
+    fake = FakeXingYao(payload([row("600000.SH", "20050408", None)]))  # INDEX_CODE=000300.SH
+    with pytest.raises(UniverseServiceError, match="不匹配"):
+        refresh("zz500", client=fake)
+    assert not cache_path("zz500").exists()
 
 
 # ------------------------------------------------------------------ refresh 落盘

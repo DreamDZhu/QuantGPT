@@ -85,11 +85,20 @@ def base_url() -> str:
 
 
 def cache_dir() -> Path:
-    """成分缓存目录：默认 ``<repo>/data/xingyao/index_constituent``（测试用环境变量重定向）。"""
+    """成分缓存目录：默认 ``G:/ptrade/data/xingyao/index_constituent``（与 60m 数据同根）。
+
+    覆盖顺序：QUANTGPT_XINGYAO_DIR（测试重定向）> XINGYAO_DATA_DIR/index_constituent > 默认根。
+    """
     override = os.environ.get("QUANTGPT_XINGYAO_DIR")
     if override:
         return Path(override)
-    return Path(__file__).resolve().parent.parent / "data" / "xingyao" / "index_constituent"
+    root_override = os.environ.get("XINGYAO_DATA_DIR")
+    if root_override:
+        return Path(root_override) / "index_constituent"
+    default_root = Path(r"G:/ptrade/data/xingyao")
+    if not default_root.parent.exists():
+        default_root = Path(__file__).resolve().parent.parent / "data" / "xingyao"
+    return default_root / "index_constituent"
 
 
 def _require_index(name: str) -> str:
@@ -234,6 +243,15 @@ def refresh(name: str, client: Any | None = None) -> int:
     declared = data.get("n")
     if isinstance(declared, (int, float)) and not isinstance(declared, bool) and int(declared) != len(rows):
         raise UniverseServiceError(f"{name}({index_code}) 行数与 n 不符: n={declared}, rows={len(rows)}")
+
+    # 实测发现：星耀 index_constituent 对 000905.SH/000852.SH 也返回 000300.SH 的成分（串数据）。
+    # 必须校验返回的 INDEX_CODE 与请求一致，否则拒绝落盘，绝不让错误指数静默进入股票池。
+    seen_codes = {str(r.get("INDEX_CODE") or "").strip() for r in rows if isinstance(r, Mapping)}
+    mismatched = sorted(code for code in seen_codes if code and code != index_code)
+    if mismatched:
+        raise UniverseServiceError(
+            f"{name}({index_code}) 星耀返回的指数不匹配: 实际 {mismatched}（上游 index_constituent 疑似串数据），拒绝落盘"
+        )
 
     records = _normalize_rows(rows)
     if not records:
