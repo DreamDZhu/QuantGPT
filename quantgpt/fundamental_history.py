@@ -163,6 +163,8 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 PANEL_COLUMNS: tuple[str, ...] = ("code", "trade_date", "indicator", "value", "ann_date", "report_period")
 
+#: 覆盖率判可用：分母（非金融样本数）必须 >0 且 coverage >= 0.6
+
 #: 指标注册表：name → (分类, 来源表集合)。派生公式见 derive_indicators 内实现。
 INDICATORS: dict[str, tuple[str, frozenset[str]]] = {
     "gross_margin": ("profitability", frozenset({"income"})),
@@ -1047,7 +1049,7 @@ def build_pit_panel(
             "coverage": coverage,
             "financial_codes": fin_denom,
             "financial_coverage": (fin_ok / fin_denom) if fin_denom else None,
-            "usable": bool(denom >= 50 and coverage is not None and coverage >= 0.6),
+            "usable": bool(denom > 0 and coverage is not None and coverage >= 0.6),
         }
         meta["indicators"].setdefault(str(indicator), {"periods": {}})["periods"][str(period)] = entry
     for indicator in INDICATORS:
