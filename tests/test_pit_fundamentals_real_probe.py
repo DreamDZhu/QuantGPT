@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Mapping
 
 import pandas as pd
 import pytest
@@ -58,7 +59,10 @@ def test_real_panel_is_ready_and_roe_ttm_is_usable() -> None:
     report = pf.indicator_coverage_report("roe_ttm", *WINDOW)
     assert report["reason"] is None, report["reason"]
     assert report["usable_periods"], "2023–2024 没有任何覆盖率达标的报告期"
-    worst = min(report["periods"][p]["coverage"] for p in report["usable_periods"])
+    # 只对请求窗口内的报告期做阈值断言；lookback 的早期期次只作种子，可能样本极少
+    in_window = [p for p in report["usable_periods"] if p >= WINDOW[0].replace("-", "")]
+    assert in_window, report["usable_periods"]
+    worst = min(report["periods"][p]["coverage"] for p in in_window)
     assert worst >= pf.COVERAGE_THRESHOLD
     # meta 的 usable 判定必须被采信（而不是被本地估算覆盖）
     meta_sources = {info["coverage_source"] for info in report["periods"].values()}
@@ -160,7 +164,8 @@ def test_real_backtest_rank_ts_delta_roe_60_completes() -> None:
     assert summary, "result.backtest_summary 为空"
     assert metrics, "result.metrics 为空"
     groups = summary.get("group_returns")
-    assert isinstance(groups, list) and len(groups) == payload["n_groups"], groups
+    # 真实契约：group_returns 是 {index: {group, mean_return, ...}} 的映射（旧实现可能是 list）
+    assert isinstance(groups, (Mapping, list)) and len(groups) == payload["n_groups"], groups
     # roe 真的进了因子：IC 必须算出来了（全 NaN 因子不会有非零 IC）
     import math
 

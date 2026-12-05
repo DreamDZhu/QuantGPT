@@ -1047,7 +1047,7 @@ def build_pit_panel(
             "coverage": coverage,
             "financial_codes": fin_denom,
             "financial_coverage": (fin_ok / fin_denom) if fin_denom else None,
-            "usable": bool(denom > 0 and coverage is not None and coverage >= 0.6),
+            "usable": bool(denom >= 50 and coverage is not None and coverage >= 0.6),
         }
         meta["indicators"].setdefault(str(indicator), {"periods": {}})["periods"][str(period)] = entry
     for indicator in INDICATORS:

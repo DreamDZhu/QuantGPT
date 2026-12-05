@@ -450,6 +450,8 @@ def indicator_coverage_report(
     if frame is None:
         lower = _shift_date(_compact_date(start_date), -SEED_LOOKBACK_DAYS)
         frame = load_panel_rows([indicator], lower, _compact_date(end_date))
+    if meta is None:
+        meta = load_panel_meta()
     report: dict[str, Any] = {
         "indicator": indicator,
         "threshold": COVERAGE_THRESHOLD,
