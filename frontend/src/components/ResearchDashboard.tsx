@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
 import { useColorMode } from "../contexts/ColorModeContext";
+import { useLang } from "../contexts/LangContext";
 import { authFetch } from "../api/client";
 import { getReportUrl } from "../api/client";
 import RobustnessCard from "./RobustnessCard";
@@ -63,6 +64,7 @@ const IconFailDot = () => (
 
 export default function ResearchDashboard() {
   const { isDark } = useColorMode();
+  const { lang, setLang, t } = useLang();
   const [stats, setStats] = useState<Stats | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [page, setPage] = useState(1);
@@ -184,15 +186,32 @@ export default function ResearchDashboard() {
   const thCenter = `text-center px-5 py-3.5 text-xs font-semibold uppercase tracking-wider ${isDark ? "text-gray-500" : "text-gray-400"}`;
 
   const statCards = stats ? [
-    { label: "Total Tasks", value: stats.total, icon: <IconTasks />, accent: isDark ? "text-gray-100" : "text-gray-900" },
-    { label: "Completed", value: stats.completed, icon: <IconCheck />, accent: "text-emerald-500" },
-    { label: "Running", value: stats.running, icon: <IconPulse />, accent: "text-blue-500" },
-    { label: "Failed", value: stats.failed, icon: <IconAlert />, accent: "text-red-500" },
-    { label: "Success Rate", value: `${stats.success_rate}%`, icon: <IconPercent />, accent: isDark ? "text-gray-100" : "text-gray-900" },
+    { label: t("total_tasks"), value: stats.total, icon: <IconTasks />, accent: isDark ? "text-gray-100" : "text-gray-900" },
+    { label: t("completed"), value: stats.completed, icon: <IconCheck />, accent: "text-emerald-500" },
+    { label: t("running"), value: stats.running, icon: <IconPulse />, accent: "text-blue-500" },
+    { label: t("failed"), value: stats.failed, icon: <IconAlert />, accent: "text-red-500" },
+    { label: t("success_rate"), value: `${stats.success_rate}%`, icon: <IconPercent />, accent: isDark ? "text-gray-100" : "text-gray-900" },
   ] : [];
 
   return (
     <div className="space-y-5">
+      {/* 语言切换（默认中文） */}
+      <div className="flex items-center justify-end gap-1.5">
+        <span className={`text-xs ${textMuted}`}>{t("lang_switch")}</span>
+        {(["zh", "en"] as const).map((l) => (
+          <button
+            key={l}
+            onClick={() => setLang(l)}
+            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+              lang === l
+                ? isDark ? "bg-blue-500/15 text-blue-400" : "bg-blue-50 text-blue-700"
+                : isDark ? "text-gray-400 hover:text-gray-200 hover:bg-[#1c2128]" : "text-gray-500 hover:text-gray-900 hover:bg-gray-100"
+            }`}
+          >
+            {l === "zh" ? "中文" : "English"}
+          </button>
+        ))}
+      </div>
       {/* Stats */}
       {stats && (
         <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
@@ -207,7 +226,7 @@ export default function ResearchDashboard() {
           ))}
           {Object.keys(stats.rating_distribution).length > 0 && (
             <div className={`col-span-2 md:col-span-5 rounded-lg border ${border} ${surface} p-4`}>
-              <p className={`text-xs font-medium uppercase tracking-wider mb-3 ${textMuted}`}>Rating Distribution</p>
+              <p className={`text-xs font-medium uppercase tracking-wider mb-3 ${textMuted}`}>{t("rating_distribution")}</p>
               <div className="flex gap-2.5 flex-wrap">
                 {["A", "B", "C", "D"].map((r) => {
                   const count = stats.rating_distribution[r] || 0;
@@ -228,7 +247,7 @@ export default function ResearchDashboard() {
                     onClick={() => handleRatingFilter("all")}
                     className={`inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${isDark ? "text-gray-400 hover:bg-gray-800" : "text-gray-500 hover:bg-gray-100"}`}
                   >
-                    Reset
+                    {t("reset")}
                   </button>
                 )}
               </div>
@@ -249,7 +268,7 @@ export default function ResearchDashboard() {
                 : isDark ? "text-gray-400 hover:text-gray-200 hover:bg-[#1c2128]" : "text-gray-500 hover:text-gray-900 hover:bg-gray-100"
             }`}
           >
-            {f === "all" ? "ALL" : f === "completed" ? "COMPLETED" : f === "running" ? "RUNNING" : "FAILED"}
+            {f === "all" ? t("filter_all") : f === "completed" ? t("filter_completed") : f === "running" ? t("filter_running") : t("filter_failed")}
           </button>
         ))}
 
@@ -267,7 +286,7 @@ export default function ResearchDashboard() {
                 : isDark ? "text-gray-400 hover:text-gray-200 hover:bg-[#1c2128]" : "text-gray-500 hover:text-gray-900 hover:bg-gray-100"
             }`}
           >
-            {r === "all" ? "ALL RATINGS" : `GRADE ${r}`}
+            {r === "all" ? t("filter_all_ratings") : `${t("filter_grade")} ${r}`}
           </button>
         ))}
       </div>
@@ -278,14 +297,14 @@ export default function ResearchDashboard() {
           <table className="w-full">
             <thead>
               <tr className={`${surfaceAlt} border-b ${border}`}>
-                <th className={thClass}>Task ID</th>
-                <th className={thClass}>Prompt</th>
-                <th className={thClass}>Expression</th>
-                <th className={thCenter}>Tag</th>
-                <th className={thCenter}>Grade</th>
-                <th className={thCenter}>Status</th>
-                <th className={thCenter}>Duration</th>
-                <th className={thCenter}>Timestamp</th>
+                <th className={thClass}>{t("col_task_id")}</th>
+                <th className={thClass}>{t("col_prompt")}</th>
+                <th className={thClass}>{t("col_expression")}</th>
+                <th className={thCenter}>{t("col_tag")}</th>
+                <th className={thCenter}>{t("col_grade")}</th>
+                <th className={thCenter}>{t("col_status")}</th>
+                <th className={thCenter}>{t("col_duration")}</th>
+                <th className={thCenter}>{t("col_timestamp")}</th>
               </tr>
             </thead>
             <tbody className={isDark ? "divide-y divide-[#21262d]" : "divide-y divide-gray-100"}>
@@ -293,7 +312,7 @@ export default function ResearchDashboard() {
                 <tr><td colSpan={8} className={`text-center py-20 ${textMuted}`}>
                   <div className="flex flex-col items-center gap-2">
                     <IconBrain />
-                    <span className="text-sm">No research tasks yet</span>
+                    <span className="text-sm">{t("no_tasks")}</span>
                   </div>
                 </td></tr>
               )}
@@ -343,7 +362,7 @@ export default function ResearchDashboard() {
         >
           <ChevronLeft className="h-4 w-4" />
         </button>
-        <span className={`text-xs font-mono uppercase tracking-wider ${textMuted}`}>Page {page}</span>
+        <span className={`text-xs font-mono uppercase tracking-wider ${textMuted}`}>{t("page")} {page}{t("page_suffix")}</span>
         <button
           onClick={() => setPage((p) => p + 1)}
           disabled={tasks.length < pageSize}
@@ -365,7 +384,7 @@ export default function ResearchDashboard() {
                 <div className={`p-1.5 rounded-md ${isDark ? "bg-blue-500/10 text-blue-400" : "bg-blue-50 text-blue-600"}`}>
                   <IconBrain />
                 </div>
-                <h3 className={`text-lg font-semibold ${textPrimary}`}>Task Detail</h3>
+                <h3 className={`text-lg font-semibold ${textPrimary}`}>{t("task_detail")}</h3>
                 <span className={`font-mono text-xs ${textMuted}`}>{selectedTask.task_id}</span>
               </div>
               <button onClick={() => setSelectedTask(null)} className={`p-1.5 rounded-md transition-colors ${isDark ? "text-gray-400 hover:bg-[#1c2128]" : "text-gray-400 hover:bg-gray-100"}`}>
@@ -375,18 +394,18 @@ export default function ResearchDashboard() {
 
             <div className="space-y-5">
               <div>
-                <p className={`text-xs font-medium uppercase tracking-wider mb-1.5 ${textMuted}`}>Prompt</p>
+                <p className={`text-xs font-medium uppercase tracking-wider mb-1.5 ${textMuted}`}>{t("col_prompt")}</p>
                 <p className={`text-sm leading-relaxed ${textPrimary}`}>{getPrompt(selectedTask)}</p>
               </div>
 
               <div>
-                <p className={`text-xs font-medium uppercase tracking-wider mb-1.5 ${textMuted}`}>Expression</p>
+                <p className={`text-xs font-medium uppercase tracking-wider mb-1.5 ${textMuted}`}>{t("col_expression")}</p>
                 <div className={`font-mono text-sm p-3 rounded-lg border ${border} ${surfaceAlt} ${textPrimary}`}>{getExpression(selectedTask)}</div>
               </div>
 
               {getTag(selectedTask) && (
                 <div>
-                  <p className={`text-xs font-medium uppercase tracking-wider mb-1.5 ${textMuted}`}>Tag</p>
+                  <p className={`text-xs font-medium uppercase tracking-wider mb-1.5 ${textMuted}`}>{t("col_tag")}</p>
                   <span className={`inline-block px-2.5 py-1 rounded-md text-sm font-medium border ${isDark ? "bg-violet-500/10 text-violet-400 border-violet-500/30" : "bg-violet-50 text-violet-700 border-violet-200"}`}>{getTag(selectedTask)}</span>
                 </div>
               )}
@@ -405,17 +424,17 @@ export default function ResearchDashboard() {
 
               {selectedTask.result?.backtest_summary && (
                 <div>
-                  <p className={`text-xs font-medium uppercase tracking-wider mb-2.5 ${textMuted}`}>Key Metrics</p>
+                  <p className={`text-xs font-medium uppercase tracking-wider mb-2.5 ${textMuted}`}>{t("key_metrics")}</p>
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
                     {[
-                      { label: "L/S Sharpe", value: selectedTask.result.backtest_summary.long_short_sharpe?.toFixed(2) },
-                      { label: "L/S Annual", value: selectedTask.result.backtest_summary.long_short_annual != null ? `${(selectedTask.result.backtest_summary.long_short_annual * 100).toFixed(1)}%` : undefined },
-                      { label: "Rank IC", value: (selectedTask.result.backtest_summary.rank_ic_mean as number | undefined)?.toFixed(4) },
-                      { label: "IC IR", value: (selectedTask.result.backtest_summary.ic_ir as number | undefined)?.toFixed(2) },
-                      { label: "Turnover", value: (selectedTask.result.backtest_summary.turnover as number | undefined)?.toFixed(3) },
-                      { label: "Fitness", value: (selectedTask.result.backtest_summary.wq_fitness as number | undefined)?.toFixed(3) },
-                      { label: "Monotonicity", value: selectedTask.result.backtest_summary.monotonicity_score?.toFixed(2) },
-                      { label: "Spread", value: selectedTask.result.backtest_summary.spread?.toFixed(2) },
+                      { label: t("m_ls_sharpe"), value: selectedTask.result.backtest_summary.long_short_sharpe?.toFixed(2) },
+                      { label: t("m_ls_annual"), value: selectedTask.result.backtest_summary.long_short_annual != null ? `${(selectedTask.result.backtest_summary.long_short_annual * 100).toFixed(1)}%` : undefined },
+                      { label: t("m_rank_ic"), value: (selectedTask.result.backtest_summary.rank_ic_mean as number | undefined)?.toFixed(4) },
+                      { label: t("m_ic_ir"), value: (selectedTask.result.backtest_summary.ic_ir as number | undefined)?.toFixed(2) },
+                      { label: t("m_turnover"), value: (selectedTask.result.backtest_summary.turnover as number | undefined)?.toFixed(3) },
+                      { label: t("m_fitness"), value: (selectedTask.result.backtest_summary.wq_fitness as number | undefined)?.toFixed(3) },
+                      { label: t("m_monotonicity"), value: selectedTask.result.backtest_summary.monotonicity_score?.toFixed(2) },
+                      { label: t("m_spread"), value: selectedTask.result.backtest_summary.spread?.toFixed(2) },
                     ].map(({ label, value }) => value != null ? (
                       <div key={label} className={`p-2.5 rounded-lg border ${border} ${surfaceAlt}`}>
                         <p className={`text-xs ${textMuted}`}>{label}</p>
@@ -428,13 +447,13 @@ export default function ResearchDashboard() {
 
               {selectedTask.result?.wq_brain && (
                 <div>
-                  <p className={`text-xs font-medium uppercase tracking-wider mb-2.5 ${textMuted}`}>WQ BRAIN Simulation</p>
+                  <p className={`text-xs font-medium uppercase tracking-wider mb-2.5 ${textMuted}`}>{t("wq_simulation")}</p>
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
                     {[
-                      { label: "WQ Sharpe", value: selectedTask.result.wq_brain.wq_sharpe?.toFixed(2) ?? "—" },
-                      { label: "WQ Fitness", value: selectedTask.result.wq_brain.wq_fitness?.toFixed(3) ?? "—" },
-                      { label: "WQ Returns", value: selectedTask.result.wq_brain.wq_returns != null ? `${(selectedTask.result.wq_brain.wq_returns * 100).toFixed(1)}%` : "—" },
-                      { label: "WQ Rating", value: selectedTask.result.wq_brain.wq_rating ?? "—" },
+                      { label: t("m_wq_sharpe"), value: selectedTask.result.wq_brain.wq_sharpe?.toFixed(2) ?? "—" },
+                      { label: t("m_wq_fitness"), value: selectedTask.result.wq_brain.wq_fitness?.toFixed(3) ?? "—" },
+                      { label: t("m_wq_returns"), value: selectedTask.result.wq_brain.wq_returns != null ? `${(selectedTask.result.wq_brain.wq_returns * 100).toFixed(1)}%` : "—" },
+                      { label: t("m_wq_rating"), value: selectedTask.result.wq_brain.wq_rating ?? "—" },
                     ].map(({ label, value }) => (
                       <div key={label} className={`p-2.5 rounded-lg border ${border} ${surfaceAlt}`}>
                         <p className={`text-xs ${textMuted}`}>{label}</p>
@@ -457,17 +476,17 @@ export default function ResearchDashboard() {
                 <div>
                   <div className={`flex items-center gap-1.5 mb-2.5 ${textMuted}`}>
                     <IconBrain />
-                    <p className="text-xs font-medium uppercase tracking-wider">AI Analysis</p>
+                    <p className="text-xs font-medium uppercase tracking-wider">{t("ai_analysis")}</p>
                   </div>
                   <div className={`p-3.5 rounded-lg border space-y-2.5 text-sm ${border} ${surfaceAlt}`}>
                     {selectedTask.result.interpretation.conclusion && (
-                      <p className={textPrimary}><span className={`font-semibold ${textSecondary}`}>Conclusion: </span>{selectedTask.result.interpretation.conclusion}</p>
+                      <p className={textPrimary}><span className={`font-semibold ${textSecondary}`}>{t("conclusion")}</span>{selectedTask.result.interpretation.conclusion}</p>
                     )}
                     {selectedTask.result.interpretation.logic && (
-                      <p className={textPrimary}><span className={`font-semibold ${textSecondary}`}>Logic: </span>{selectedTask.result.interpretation.logic}</p>
+                      <p className={textPrimary}><span className={`font-semibold ${textSecondary}`}>{t("logic")}</span>{selectedTask.result.interpretation.logic}</p>
                     )}
                     {selectedTask.result.interpretation.guidance && (
-                      <p className={textPrimary}><span className={`font-semibold ${textSecondary}`}>Guidance: </span>{selectedTask.result.interpretation.guidance}</p>
+                      <p className={textPrimary}><span className={`font-semibold ${textSecondary}`}>{t("guidance")}</span>{selectedTask.result.interpretation.guidance}</p>
                     )}
                   </div>
                 </div>
@@ -481,13 +500,13 @@ export default function ResearchDashboard() {
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-500 transition-colors shadow-sm"
                 >
                   <ExternalLink className="h-4 w-4" />
-                  View Full Report
+                  {t("view_report")}
                 </a>
               )}
 
               {selectedTask.result?.params && (
                 <div>
-                  <p className={`text-xs font-medium uppercase tracking-wider mb-1.5 ${textMuted}`}>Parameters</p>
+                  <p className={`text-xs font-medium uppercase tracking-wider mb-1.5 ${textMuted}`}>{t("parameters")}</p>
                   <p className={`text-xs font-mono tabular-nums ${textSecondary}`}>
                     {selectedTask.result.params.universe} · {selectedTask.result.params.start_date} ~ {selectedTask.result.params.end_date} · {selectedTask.result.params.n_groups}G · {selectedTask.result.params.holding_period}D hold · {selectedTask.result.params.stock_count} stocks
                   </p>
