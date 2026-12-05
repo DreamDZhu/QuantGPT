@@ -1,12 +1,14 @@
-import { FlaskConical, Layers, BarChart3, LayoutDashboard } from "lucide-react";
+import { FlaskConical, Layers, BarChart3, LayoutDashboard, Activity } from "lucide-react";
+import { useLang } from "../contexts/LangContext";
 
-export type MainTab = "backtest" | "composite" | "comparison" | "dashboard";
+export type MainTab = "backtest" | "composite" | "comparison" | "dashboard" | "health";
 
 export const TABS: { id: MainTab; label: string; icon: typeof FlaskConical; color: string }[] = [
   { id: "dashboard", label: "研究总览", icon: LayoutDashboard, color: "amber" },
   { id: "backtest", label: "单因子回测", icon: FlaskConical, color: "blue" },
   { id: "composite", label: "多因子组合", icon: Layers, color: "purple" },
   { id: "comparison", label: "因子对比", icon: BarChart3, color: "emerald" },
+  { id: "health", label: "数据健康", icon: Activity, color: "rose" },
 ];
 
 interface Props {
@@ -16,6 +18,7 @@ interface Props {
 }
 
 export default function TabNavigation({ activeTab, onTabChange, isDark }: Props) {
+  const { t } = useLang();
   return (
     <div className={`border-b ${isDark ? "border-gray-800 bg-gray-900" : "border-gray-200 bg-white"}`}>
       <div className="mx-auto max-w-7xl px-6">
@@ -58,7 +61,7 @@ export default function TabNavigation({ activeTab, onTabChange, isDark }: Props)
                 } : undefined}
               >
                 <Icon className="h-4 w-4" />
-                {tab.label}
+                {t(`tab_${tab.id}`)}
               </button>
             );
           })}
