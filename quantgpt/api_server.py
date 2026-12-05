@@ -34,6 +34,58 @@ from .models import User
 logger = logging.getLogger(__name__)
 
 
+# ---- 18:00 三源同步编排（T7）----
+# 默认不注册；只有 QUANTGPT_SYNC_ENABLED=1 时才挂上调度（见 quantgpt/sync_orchestrator.py）。
+
+SYNC_JOB_ID = "data_sync"
+
+
+async def _data_sync_job() -> None:
+    """调度任务体：跑一次同步编排，任何异常都只记录、不外抛（不影响其它任务）。"""
+    import asyncio
+
+    from . import sync_orchestrator
+    from .scheduler_registry import record_job_run
+
+    try:
+        result = await asyncio.to_thread(sync_orchestrator.run_sync)
+    except Exception as exc:
+        logger.exception("Daily data sync job crashed")
+        record_job_run(SYNC_JOB_ID, "failed", str(exc))
+        return
+
+    failed = [str(name) for name in (result.get("failed_steps") or [])]
+    if failed:
+        logger.warning("Daily data sync job partial: %s", ", ".join(failed))
+        record_job_run(SYNC_JOB_ID, "partial", ", ".join(failed))
+    else:
+        logger.info("Daily data sync job completed (ok=%s)", result.get("ok"))
+        record_job_run(SYNC_JOB_ID, "success")
+
+
+def _register_sync_jobs(scheduler, tz) -> bool:
+    """注册每天 18:00（Asia/Shanghai）的三源同步任务；开关关闭时什么都不注册。"""
+    from apscheduler.triggers.cron import CronTrigger
+
+    from .scheduler_registry import register_job
+    from .sync_orchestrator import sync_enabled
+
+    if not sync_enabled():
+        logger.info("Daily data sync disabled (QUANTGPT_SYNC_ENABLED not set)")
+        return False
+
+    scheduler.add_job(_data_sync_job, CronTrigger(hour=18, timezone=tz), id=SYNC_JOB_ID)
+    register_job(
+        SYNC_JOB_ID,
+        "每日 18:00 三源同步",
+        "stockdb 上游(可选) → 镜像增量 → 星耀 daily 收盘校验 → 星耀 60m 当日增量 → 对账快照，"
+        "状态写 data/state/sync_status.json",
+        "每天 18:00 CST",
+    )
+    logger.info("Daily data sync job registered (18:00 Asia/Shanghai)")
+    return True
+
+
 # ---- Lifespan ----
 
 @asynccontextmanager
@@ -119,6 +171,8 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_job(_daily_summary_job, CronTrigger(hour=15, minute=30, day_of_week="mon-fri", timezone=CST), id="daily_summary")
     register_job("daily_summary", "每日大盘报告", "每个交易日收盘后生成因子信号驱动的市场解读报告", "周一至周五 15:30 CST")
+
+    _register_sync_jobs(scheduler, CST)
 
     register_scheduler(scheduler)
     scheduler.start()
