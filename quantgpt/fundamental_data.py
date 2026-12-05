@@ -5,6 +5,7 @@ baostock path: fetches quarterly data from 6 APIs, aligns to daily via pubDate m
 """
 
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -14,6 +15,11 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _fundamental_source() -> str:
+    """数据源开关：QUANTGPT_FUNDAMENTAL_SOURCE（默认空 = 原 rqdatac/baostock 链路）。"""
+    return (os.environ.get("QUANTGPT_FUNDAMENTAL_SOURCE") or "").strip().lower()
 
 # ---------------------------------------------------------------------------
 # Variable registry: user-facing name -> (api_name, baostock_field)
@@ -921,9 +927,26 @@ def enrich_market_data(
     """Enrich market_df with fundamental data if fund_vars is non-empty.
 
     Uses rqdatac (daily frequency) as primary source, baostock quarterly as fallback.
+
+    Optional switch: ``QUANTGPT_FUNDAMENTAL_SOURCE=xingyao`` (default off) prefers the
+    XingYao fundamentals cache (quantgpt/fundamentals_xingyao). Cache miss or unsupported
+    variables fall back to the original path — default behavior is unchanged.
     """
     if not fund_vars:
         return market_df
+
+    if _fundamental_source() == "xingyao":
+        try:
+            from . import fundamentals_xingyao
+
+            xy_result = fundamentals_xingyao.enrich_with_fundamentals_xingyao(market_df, fund_vars)
+        except Exception as e:
+            logger.warning(f"[fundamental] xingyao 缓存读取失败: {e}")
+            xy_result = None
+        if xy_result is not None:
+            logger.info("[fundamental] QUANTGPT_FUNDAMENTAL_SOURCE=xingyao: 使用星耀基本面缓存增列")
+            return xy_result
+        logger.warning("[fundamental] 星耀缓存无可用数据，回退 rqdatac/baostock 原链路")
 
     rq_result = enrich_with_fundamentals_rq(market_df, fund_vars, stock_codes, start_date, end_date)
     if rq_result is not None:
