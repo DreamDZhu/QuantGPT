@@ -4,17 +4,19 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 import traceback
 import uuid
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +42,7 @@ from ..llm_service import (
     validate_parentheses as _validate_parentheses,
 )
 from ..market_data import MarketDataFetcher, fetch_benchmark_returns, get_universe
+from ..memory_guard import check_memory_admission, memory_pressure_message
 from ..models import Task as TaskModel
 from ..models import User
 from ..report import compute_report_metrics, render_report_html
@@ -53,7 +56,7 @@ from ..schemas import validate_date_format as _validate_date_fn
 from ..schemas import validate_factor_research_start as _validate_min_start_fn
 from ..schemas import validate_lang
 from ..schemas import validate_universe_value as _validate_univ_fn
-from ..task_executor import _run_backtest_in_process, _run_backtest_from_file, get_executor
+from ..task_executor import WorkerCrashError, _run_backtest_in_process, _run_backtest_from_file, describe_task_exception, describe_worker_crash, get_executor
 from ..task_filters import (
     apply_report_filters,
     attach_report_summary,
@@ -90,6 +93,9 @@ router = APIRouter()
 
 
 class AutoBacktestRequest(BaseModel):
+    # T18b P2-2：未知字段不再被静默丢掉（实测 unknown_field_xyz → 202，用户以为参数生效了）
+    model_config = ConfigDict(extra="forbid")
+
     prompt: str = Field(..., description="自然语言描述", examples=["帮我测试一个20日动量因子"])
     universe: str = Field("hs300", description="股票池（默认沪深300）")
     # T10：默认区间 = 因子研究下限 → 本地最新数据日（结束日由镜像元数据推导，不写死）
@@ -123,6 +129,18 @@ class AutoBacktestRequest(BaseModel):
     _validate_min_start = field_validator("start_date")(_validate_min_start_fn)
     # mode="before"：显式传 null 也算「没指定」→ zh，其它非法值仍然 422
     _validate_lang = field_validator("lang", mode="before")(validate_lang)
+
+    @model_validator(mode="after")
+    def validate_date_order(self) -> "AutoBacktestRequest":
+        """T18b P2-1：``end < start`` 在请求层就 422。
+
+        原来只在执行路径里查（202 → 跑完一个任务 → failed「开始日期必须早于结束日期」），
+        用户要等一次回测才知道日期写反了。日期口径仍然只在 quantgpt/schemas.py。
+        """
+        message = _date_range_error(self.start_date, self.end_date)
+        if message:
+            raise ValueError(message)
+        return self
 
 
 # T13：报告标题/文案语言只有一处口径 —— quantgpt.report_i18n（这里不再写死英文标题）
@@ -219,6 +237,102 @@ def _start_report_thread(
     return thread
 
 
+# ---------------------------------------------------------------- 表达式输入判定（T18b P1-2）
+#
+# 规则：输入「看起来是表达式」（函数调用 / 已知字段）但解析或求值失败 → 422，且**不进 LLM 改写**。
+# 自然语言仍然走 LLM，但任务里必须留下 expression_original / expression_generated：
+# T18 实测 ts_ret(close,20) 被静默改成 ts_delta(close,20)/ts_shift(close,20) 还 completed，
+# 用户会把结论挂到一个自己没写过的因子定义上。
+
+_FUNCTION_CALL_SHAPE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\s*\(")
+_CODE_SAFE_CHARS_RE = re.compile(r"[A-Za-z0-9_+\-*/().,\[\]<>=:&%|! ]+")
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_]\w*")
+_MAX_ECHO_CHARS = 200
+
+
+def _known_expression_names() -> set[str]:
+    """解析器认识的函数与字段名（只读解析器的白名单，不另写一份）。"""
+    from .. import expression_parser as _ep
+    from ..fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES as _FUND_NAMES
+
+    names: set[str] = set()
+    for attr in ("_WQ_OPERATORS", "_LOCAL_ONLY_OPERATORS", "_WQ_COLUMNS", "_LOCAL_ONLY_COLUMNS"):
+        names |= set(getattr(_ep, attr, None) or set())
+    names |= set(_FUND_NAMES)
+    names |= {"returns", "vwap", "trade_date", "stock_code", "code"}
+    return names
+
+
+def _looks_like_factor_expression(text: str) -> bool:
+    """比 llm_service.looks_like_expression 更严：白名单外的函数调用也算表达式。
+
+    ``ts_ret(close, 20)`` 在旧启发式里既没有已知算子、也不是全已知字段 ⇒ 被判自然语言，
+    于是被 LLM 静默改写 —— 这正是 P1-2 的成因。
+    """
+    if not text or not text.strip():
+        return False
+    if _looks_like_expression(text):
+        return True
+    stripped = text.strip()
+    if _FUNCTION_CALL_SHAPE_RE.search(stripped):
+        return True
+    if ("(" in stripped or ")" in stripped) and _CODE_SAFE_CHARS_RE.fullmatch(stripped):
+        tokens = _IDENTIFIER_RE.findall(stripped)
+        if tokens and all(t in _known_expression_names() for t in tokens):
+            return True
+    return False
+
+
+def _expression_validation_frame() -> pd.DataFrame:
+    """解析/求值用的 3 行 dummy（含全部可申请基本面字段，T16 口径）。"""
+    from ..fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES as _FUND_NAMES
+
+    return pd.DataFrame({
+        "open": [1.0, 2.0, 3.0], "high": [1.1, 2.1, 3.1],
+        "low": [0.9, 1.9, 2.9], "close": [1.0, 2.0, 3.0],
+        "volume": [100, 200, 300], "amount": [100, 400, 900],
+        "pct_change": [0, 100, 50],
+        "trade_date": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"]),
+        **{name: [1.0, 1.1, 1.2] for name in _FUND_NAMES},
+    })
+
+
+def _evaluate_expression(expression: str) -> None:
+    """解析并在 dummy 上求值；失败按异常抛出（原因交给调用方拼文案）。"""
+    parse_expression(expression)(_expression_validation_frame())
+
+
+def expression_input_error(text: str) -> str | None:
+    """表达式型输入的 422 文案（含原文与原因）；不是表达式 / 能通过 ⇒ None。"""
+    if not _looks_like_factor_expression(text):
+        return None
+    try:
+        _evaluate_expression(text)
+    except Exception as exc:
+        reason = " ".join(str(exc).split())[:300]
+        original = " ".join(str(text).split())[:_MAX_ECHO_CHARS]
+        return (
+            f"表达式无效，已拒绝提交：{original}\n"
+            f"原因：{type(exc).__name__}: {reason}\n"
+            "输入看起来是因子表达式：系统不会替你把它改成别的因子定义，请修正后重试。\n"
+            "[EN] Invalid factor expression, request rejected (not rewritten by the LLM): "
+            f"{original} — {type(exc).__name__}: {reason}"
+        )
+    return None
+
+
+def _record_expression_provenance(task: dict, original: str, generated: str, direct: bool) -> None:
+    """把「用户写了什么 / 实际跑了什么」留在任务参数里（前端据此提示「已改写」）。"""
+    rewritten = (not direct) and generated.strip() != original.strip()
+    task["expression_original"] = original
+    task["expression_generated"] = generated
+    task["expression_rewritten"] = rewritten
+    params = task.setdefault("params", {})
+    params["expression_original"] = original
+    params["expression_generated"] = generated
+    params["expression_rewritten"] = rewritten
+
+
 def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
     task = tasks.get(task_id)
     if not task:
@@ -242,22 +356,17 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         task["status"] = "generating_expression"
         expression = None
         user_text = req.prompt.strip()
-        if _looks_like_expression(user_text):
-            try:
-                from ..fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES as _FUND_NAMES
-                _test_dummy = pd.DataFrame({
-                    "open": [1.0, 2.0, 3.0], "high": [1.1, 2.1, 3.1],
-                    "low": [0.9, 1.9, 2.9], "close": [1.0, 2.0, 3.0],
-                    "volume": [100, 200, 300], "amount": [100, 400, 900],
-                    "pct_change": [0, 100, 50],
-                    "trade_date": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"]),
-                    **{name: [1.0, 1.1, 1.2] for name in _FUND_NAMES},
-                })
-                parse_expression(user_text)(_test_dummy)
-                expression = user_text
-                logger.info(f"[{task_id}] user input is a valid expression, using directly: {expression}")
-            except Exception:
-                pass
+        direct_expression = False
+        if _looks_like_factor_expression(user_text):
+            # 表达式直连：解析/求值失败就是用户写错了 → 直接失败，不叫 LLM 改写（P1-2）
+            input_error = expression_input_error(user_text)
+            if input_error:
+                task["status"] = "failed"
+                task["error"] = input_error
+                return
+            expression = user_text
+            direct_expression = True
+            logger.info(f"[{task_id}] user input is a valid expression, using directly: {expression}")
 
         if expression is None:
             if not get_llm_api_key():
@@ -270,25 +379,19 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 return
             expression = _call_deepseek(req.prompt)
         task["expression"] = expression
+        _record_expression_provenance(task, user_text, expression, direct_expression)
         logger.info(f"[{task_id}] expression: {expression}")
 
         task["status"] = "validating"
-        from ..fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES as _FUND_NAMES2
-        dummy = pd.DataFrame({
-            "open": [1.0, 2.0, 3.0], "high": [1.1, 2.1, 3.1],
-            "low": [0.9, 1.9, 2.9], "close": [1.0, 2.0, 3.0],
-            "volume": [100, 200, 300], "amount": [100, 400, 900],
-            "pct_change": [0, 100, 50],
-            "trade_date": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"]),
-            **{name: [1.0, 1.1, 1.2] for name in _FUND_NAMES2},
-        })
+        dummy = _expression_validation_frame()
 
         paren_err = _validate_parentheses(expression)
         if paren_err:
-            if get_llm_api_key():
+            if not direct_expression and get_llm_api_key():
                 logger.warning(f"[{task_id}] parentheses error, attempting fix: {paren_err}")
                 expression = _call_fix_expression(expression, paren_err, req.prompt)
                 task["expression"] = expression
+                _record_expression_provenance(task, user_text, expression, direct_expression)
             else:
                 task["status"] = "failed"
                 task["error"] = f"表达式语法错误: {paren_err}"
@@ -298,7 +401,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             func_ = parse_expression(expression)
             func_(dummy)
         except Exception as e:
-            if get_llm_api_key():
+            if not direct_expression and get_llm_api_key():
                 logger.warning(f"[{task_id}] validation failed, attempting fix: {e}")
                 try:
                     fixed = _call_fix_expression(expression, str(e), req.prompt)
@@ -306,6 +409,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                     func_(dummy)
                     expression = fixed
                     task["expression"] = expression
+                    _record_expression_provenance(task, user_text, expression, direct_expression)
                     logger.info(f"[{task_id}] expression fixed: {expression}")
                 except Exception as e2:
                     task["status"] = "failed"
@@ -479,6 +583,10 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             "nav_series": nav_series,
             "params": {
                 "expression": expression,
+                # T18b P1-2：用户写了什么 / 实际跑了什么，必须分开留痕
+                "expression_original": user_text,
+                "expression_generated": expression,
+                "expression_rewritten": expression.strip() != user_text.strip(),
                 "universe": req.universe,
                 "universe_date": universe_resolve_date,
                 "rebalance_anchor": req.rebalance_anchor,
@@ -494,6 +602,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             "llm": {
                 "prompt": req.prompt,
                 "generated_expression": expression,
+                "rewritten": expression.strip() != user_text.strip(),
             },
         }
         logger.info(f"[{task_id}] completed")
@@ -507,10 +616,20 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         logger.error(f"[{task_id}] fundamentals unavailable: {e}")
         task["status"] = "failed"
         task["error"] = str(e)
-    except Exception:
+    except WorkerCrashError as e:
+        # T18b P0-1：worker 崩溃 + 重建重试仍失败 → 说清楚是内存还是 worker 被杀
+        logger.error(f"[{task_id}] worker 崩溃（已重建进程池并重试 1 次）: {e}")
+        task["status"] = "failed"
+        task["error"] = str(e)[:500]
+    except BrokenProcessPool as e:
+        logger.error(f"[{task_id}] 进程池不可用: {traceback.format_exc()}")
+        task["status"] = "failed"
+        task["error"] = describe_worker_crash(e, rebuilds=0)
+    except Exception as exc:
         logger.error(f"[{task_id}] failed: {traceback.format_exc()}")
         task["status"] = "failed"
-        task["error"] = "回测过程中发生内部错误，请稍后重试"
+        # 内存类失败给可归因文案（原来一律「回测过程中发生内部错误」，用户无从下手）
+        task["error"] = describe_task_exception(exc) or "回测过程中发生内部错误，请稍后重试"
     finally:
         if "completed_at" not in task:
             task["completed_at"] = time.time()
@@ -620,8 +739,22 @@ async def auto_backtest(
     if not check_rate_limit(client_ip):
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
 
+    # T18b P1-2：看起来是表达式但解析/求值失败 → 422（含原文与原因），不进 LLM 改写
+    expression_error = expression_input_error(req.prompt)
+    if expression_error:
+        raise HTTPException(status_code=422, detail=expression_error)
+
     if active_task_count() >= MAX_ACTIVE_TASKS:
         raise HTTPException(status_code=503, detail="当前回测任务已满，请稍后再试")
+
+    # T18b P0-1：内存准入 —— 可用物理内存不足时不让任务进去等 worker 崩
+    allowed, available_mb, threshold_mb = check_memory_admission()
+    if not allowed and available_mb is not None:
+        raise HTTPException(
+            status_code=503,
+            detail=memory_pressure_message(available_mb, threshold_mb),
+            headers={"Retry-After": "30"},
+        )
 
     cleanup_tasks()
 

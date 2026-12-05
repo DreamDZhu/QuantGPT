@@ -21,6 +21,19 @@ def _enable_api_context():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _deterministic_memory_admission(monkeypatch):
+    """单测不跟着真实机器内存走：把可用内存钉成健康值。
+
+    内存准入（T18b P0-1）读的是真机内存，机器紧张时所有提交面测试都会变 503。
+    要验证 503 路径的测试在自己的 monkeypatch 里覆盖它（fixture 先跑，测试后跑 → 测试赢）。
+    真实探测本身由 tests/test_memory_admission.py 直接测 `_available_mb_windows/_available_mb_linux`。
+    """
+    import quantgpt.memory_guard as mg
+
+    monkeypatch.setattr(mg, "available_memory_mb", lambda: 8192.0)
+
+
 @pytest_asyncio.fixture
 async def engine():
     eng = create_async_engine("sqlite+aiosqlite://", echo=False)
