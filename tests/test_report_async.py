@@ -111,7 +111,7 @@ def _install_pipeline_mocks(monkeypatch, tmp_path, render=None, *, metrics=None,
     calls = persist_calls if persist_calls is not None else []
     render_state = {"started": 0.0, "finished": 0.0, "calls": []}
 
-    def _default_render(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252):
+    def _default_render(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252, **_lang_kw):
         render_state["started"] = time.time()
         Path(output_dir).mkdir(parents=True, exist_ok=True)
         path = Path(output_dir) / "backtest_report_fast_ok.html"
@@ -198,7 +198,7 @@ class TestReportStateMachine:
     def test_task_completes_before_report_render_finishes(self, monkeypatch, tmp_path):
         render_state: dict = {"started": 0.0, "finished": 0.0, "calls": []}
 
-        def _slow_render(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252):
+        def _slow_render(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252, **_lang_kw):
             render_state["started"] = time.time()
             time.sleep(0.8)
             Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -261,7 +261,7 @@ class TestReportStateMachine:
 
 class TestReportFailureModes:
     def test_render_exception_keeps_task_completed(self, monkeypatch, tmp_path):
-        def _boom(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252):
+        def _boom(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252, **_lang_kw):
             raise RuntimeError("quantstats 渲染炸了")
 
         calls, _ = _install_pipeline_mocks(monkeypatch, tmp_path, render=_boom)
@@ -282,7 +282,7 @@ class TestReportFailureModes:
         assert calls[-1]["report_filename"] is None
 
     def test_render_timeout_marks_failed(self, monkeypatch, tmp_path):
-        def _hang(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252):
+        def _hang(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252, **_lang_kw):
             time.sleep(4)
             return str(tmp_path / "backtest_report_late.html")
 
@@ -335,7 +335,7 @@ class TestConcurrentTasks:
                     "report_status": (task_data.get("result") or {}).get("report_status"),
                 })
 
-        def _render(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252):
+        def _render(returns, benchmark_returns=None, title="t", output_dir=None, periods_per_year=252, **_lang_kw):
             marker = behaviour[Path(output_dir).name]
             if marker == "bad":
                 raise ValueError("render exploded for bad task")

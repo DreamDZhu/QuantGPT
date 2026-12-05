@@ -11,7 +11,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from ..auth import get_current_user
 from ..models import User
-from ..schemas import fetch_market_data, validate_date_format, validate_universe_value
+from ..report_i18n import normalize_lang, report_title
+from ..schemas import fetch_market_data, validate_date_format, validate_lang, validate_universe_value
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class CompositeBacktestRequest(BaseModel):
     holding_period: int = Field(5, ge=1, le=60)
     benchmark: str = Field("hs300")
     session_id: str | None = Field(None)
+    lang: str = Field("zh", description="完整报告语言: zh(默认) / en")
 
     @field_validator("combination_method")
     @classmethod
@@ -45,6 +47,7 @@ class CompositeBacktestRequest(BaseModel):
 
     _validate_universe = field_validator("universe")(validate_universe_value)
     _validate_dates = field_validator("start_date", "end_date")(validate_date_format)
+    _validate_lang = field_validator("lang", mode="before")(validate_lang)
 
 
 class CorrelationRequest(BaseModel):
@@ -180,11 +183,14 @@ def _run_composite_task(task_id: str, req: CompositeBacktestRequest, user_id: st
         user_report_dir = Path(__file__).resolve().parent.parent.parent / "reports" / user_id
         user_report_dir.mkdir(parents=True, exist_ok=True)
 
+        report_lang = normalize_lang(req.lang)
         report_result = generate_report(
             result["strategy_returns"],
             benchmark_returns=bm_returns,
-            title="Composite Factor Backtest",
+            title=report_title("composite", report_lang),
             output_dir=str(user_report_dir),
+            lang=report_lang,
+            title_kind="composite",
         )
         report_filename = Path(report_result["report_path"]).name
 

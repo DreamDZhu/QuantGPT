@@ -68,6 +68,19 @@ def validate_benchmark_value(cls, v: str) -> str:  # noqa: N805
     return v
 
 
+def validate_lang(cls, v: str | None) -> str:  # noqa: N805 (Pydantic convention)
+    """报告语言：只接受 zh / en（含常见区域写法），缺省 **zh**（界面默认语言）。
+
+    未知语言直接 422，不静默回退：语言错了报告就错了，没人会事后发现。
+    """
+    from .report_i18n import normalize_lang
+
+    try:
+        return normalize_lang(v)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from None
+
+
 def validate_factor_research_start(cls, v: str) -> str:  # noqa: N805
     """开始日期不得早于 :data:`FACTOR_RESEARCH_MIN_DATE`（格式错误交给日期格式校验）。"""
     if v is None:

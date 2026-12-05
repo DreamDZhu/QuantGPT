@@ -24,6 +24,7 @@ from .expression_parser import parse_expression
 from .meta_evolution import EvolutionStrategy, select_strategy
 from .mutation_engine import MutationEngine
 from .report import generate_report
+from .report_i18n import normalize_lang, report_title
 from .task_executor import _run_backtest_in_process, get_executor
 from .trajectory_analyzer import analyze_trajectory
 
@@ -226,9 +227,12 @@ def _evaluate_candidate(
 
     user_report_dir = Path(__file__).resolve().parent.parent / "reports" / user_id
     user_report_dir.mkdir(parents=True, exist_ok=True)
+    # T13：迭代报告语言沿用父任务 params 里的 lang（没有就是 zh），标题与单因子任务同一口径
+    report_lang = normalize_lang(params.get("lang"))
     report_result = generate_report(
         result["strategy_returns"], benchmark_returns=bm_returns,
-        title="Factor Top-Group Backtest", output_dir=str(user_report_dir),
+        title=report_title("top_group", report_lang), output_dir=str(user_report_dir),
+        lang=report_lang, title_kind="top_group",
     )
     report_filename = Path(report_result["report_path"]).name
 

@@ -42,6 +42,7 @@ from ..market_data import MarketDataFetcher, fetch_benchmark_returns, get_univer
 from ..models import Task as TaskModel
 from ..models import User
 from ..report import compute_report_metrics, render_report_html
+from ..report_i18n import normalize_lang, report_title
 from ..schemas import FACTOR_RESEARCH_MIN_DATE
 from ..schemas import date_range_error as _date_range_error
 from ..schemas import default_end_date
@@ -49,6 +50,7 @@ from ..schemas import date_range_hint as _date_range_hint
 from ..schemas import validate_benchmark_value as _validate_bench_fn
 from ..schemas import validate_date_format as _validate_date_fn
 from ..schemas import validate_factor_research_start as _validate_min_start_fn
+from ..schemas import validate_lang
 from ..schemas import validate_universe_value as _validate_univ_fn
 from ..task_executor import _run_backtest_in_process, _run_backtest_from_file, get_executor
 from ..task_filters import (
@@ -100,6 +102,8 @@ class AutoBacktestRequest(BaseModel):
     neutralize_cap: bool = Field(True, description="市值中性化")
     universe_date: str | None = Field(None, description="股票池基准日期，用于子区间验证时固定股票池。为空时使用 start_date")
     rebalance_anchor: str | None = Field(None, description="换仓网格锚定日期，用于跨期比较时对齐换仓时间。为空时从数据起始日开始")
+    # T13：完整报告语言（缺省 zh = 界面默认语言）。历史任务 params 里没有这个字段 → 按 zh 渲染。
+    lang: str = Field("zh", description="完整报告语言: zh(默认) / en")
 
     @field_validator("prompt")
     @classmethod
@@ -116,9 +120,12 @@ class AutoBacktestRequest(BaseModel):
     _validate_dates = field_validator("start_date", "end_date", "universe_date", "rebalance_anchor")(_validate_date_fn)
     # 格式校验之后再做下限校验：start < 2014-01-01 直接 422
     _validate_min_start = field_validator("start_date")(_validate_min_start_fn)
+    # mode="before"：显式传 null 也算「没指定」→ zh，其它非法值仍然 422
+    _validate_lang = field_validator("lang", mode="before")(validate_lang)
 
 
-REPORT_TITLE = "Factor Top-Group Backtest"
+# T13：报告标题/文案语言只有一处口径 —— quantgpt.report_i18n（这里不再写死英文标题）
+REPORT_TITLE_KIND = "top_group"
 DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0
 
 
@@ -152,6 +159,10 @@ def _start_report_thread(
     任何异常只影响 report_status：任务仍是 completed，指标不丢，也不会吞掉主流程异常。
     """
 
+    # T13：报告语言跟任务参数走；历史任务 params 里没有 lang → normalize_lang(None) = zh
+    report_lang = normalize_lang((task.get("params") or {}).get("lang"))
+    report_title_text = report_title(REPORT_TITLE_KIND, report_lang)
+
     def _bg_report():
         box: dict = {}
 
@@ -160,9 +171,11 @@ def _start_report_thread(
                 box["path"] = render_report_html(
                     ls_returns,
                     benchmark_returns=benchmark_returns,
-                    title=REPORT_TITLE,
+                    title=report_title_text,
                     output_dir=report_dir,
                     periods_per_year=252,
+                    lang=report_lang,
+                    title_kind=REPORT_TITLE_KIND,
                 )
             except BaseException as e:  # 渲染线程内的任何异常只反映到 report_status
                 box["error"] = e
@@ -474,6 +487,8 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 "holding_period": req.holding_period,
                 "benchmark": req.benchmark,
                 "stock_count": len(stock_codes),
+                # 迭代任务从父任务继承报告语言
+                "lang": normalize_lang(req.lang),
             },
             "llm": {
                 "prompt": req.prompt,
