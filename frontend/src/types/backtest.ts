@@ -149,8 +149,14 @@ export interface ScoringResult {
   cap_reason?: string;
 }
 
+export type ReportStatus = "generating" | "ready" | "failed";
+
 export interface BacktestResult {
-  report_url: string;
+  /** Q3: 报告异步生成 —— 任务完成时可能还没有 HTML，故可为 null */
+  report_url: string | null;
+  /** 报告渲染状态；旧任务无此字段时按 report_url 是否存在推断 */
+  report_status?: ReportStatus;
+  report_error?: string | null;
   metrics: BacktestMetrics;
   wq_brain?: WQBrain;
   anti_overfit?: RobustnessResult | null;

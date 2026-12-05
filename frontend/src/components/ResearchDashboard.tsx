@@ -492,7 +492,7 @@ export default function ResearchDashboard() {
                 </div>
               )}
 
-              {selectedTask.result?.report_url && (
+              {selectedTask.result?.report_url ? (
                 <a
                   href={getReportUrl(selectedTask.result.report_url)}
                   target="_blank"
@@ -502,7 +502,17 @@ export default function ResearchDashboard() {
                   <ExternalLink className="h-4 w-4" />
                   {t("view_report")}
                 </a>
-              )}
+              ) : selectedTask.result?.report_status === "generating" ? (
+                <span
+                  className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium ${isDark ? "bg-gray-800 text-gray-400" : "bg-gray-100 text-gray-500"}`}
+                >
+                  {t("report_generating")}
+                </span>
+              ) : selectedTask.result?.report_status === "failed" ? (
+                <span className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-red-50 text-sm font-medium text-red-600">
+                  {t("report_failed")}
+                </span>
+              ) : null}
 
               {selectedTask.result?.params && (
                 <div>

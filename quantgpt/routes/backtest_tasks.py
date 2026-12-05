@@ -41,7 +41,7 @@ from ..llm_service import (
 from ..market_data import MarketDataFetcher, fetch_benchmark_returns, get_universe
 from ..models import Task as TaskModel
 from ..models import User
-from ..report import generate_report
+from ..report import compute_report_metrics, render_report_html
 from ..schemas import validate_benchmark_value as _validate_bench_fn
 from ..schemas import validate_date_format as _validate_date_fn
 from ..schemas import validate_universe_value as _validate_univ_fn
@@ -106,12 +106,102 @@ class AutoBacktestRequest(BaseModel):
     _validate_dates = field_validator("start_date", "end_date", "universe_date", "rebalance_anchor")(_validate_date_fn)
 
 
+REPORT_TITLE = "Factor Top-Group Backtest"
+DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0
+
+
+def _report_timeout_seconds() -> float:
+    """报告渲染超时（秒），可用 QUANTGPT_REPORT_TIMEOUT 覆盖；非法值回退默认。"""
+    raw = os.environ.get("QUANTGPT_REPORT_TIMEOUT", "")
+    try:
+        value = float(raw) if raw else DEFAULT_REPORT_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_REPORT_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_REPORT_TIMEOUT_SECONDS
+
+
+def _user_report_dir(user_id: str) -> Path:
+    return Path(__file__).resolve().parent.parent.parent / "reports" / str(user_id)
+
+
+def _start_report_thread(
+    task_id: str,
+    user_id: str,
+    task: dict,
+    ls_returns,
+    benchmark_returns,
+    report_dir: str,
+    report_state: dict | None = None,
+) -> threading.Thread:
+    """后台线程渲染 HTML 报告，不阻塞任务 completed（与 P3 的 AI 解读同一套路）。
+
+    渲染成功 → result.report_url + report_status="ready"，并再次持久化（带 report_filename）；
+    渲染抛错或超过 QUANTGPT_REPORT_TIMEOUT → report_status="failed" + report_error。
+    任何异常只影响 report_status：任务仍是 completed，指标不丢，也不会吞掉主流程异常。
+    """
+
+    def _bg_report():
+        box: dict = {}
+
+        def _render():
+            try:
+                box["path"] = render_report_html(
+                    ls_returns,
+                    benchmark_returns=benchmark_returns,
+                    title=REPORT_TITLE,
+                    output_dir=report_dir,
+                    periods_per_year=252,
+                )
+            except BaseException as e:  # 渲染线程内的任何异常只反映到 report_status
+                box["error"] = e
+
+        worker = threading.Thread(target=_render, daemon=True)
+        worker.start()
+        timeout = _report_timeout_seconds()
+        worker.join(timeout)
+
+        report_filename = None
+        try:
+            cur = task.get("result") or {}
+            if worker.is_alive():
+                cur["report_status"] = "failed"
+                cur["report_error"] = f"报告生成超时（>{timeout:.0f}s）"
+                logger.warning(f"[{task_id}] 报告渲染超时 {timeout:.0f}s，指标结果不受影响")
+            elif "error" in box:
+                cur["report_status"] = "failed"
+                cur["report_error"] = str(box["error"]) or type(box["error"]).__name__
+                logger.warning(f"[{task_id}] 报告渲染失败: {box['error']}")
+            else:
+                report_filename = Path(box["path"]).name
+                cur["report_url"] = f"/api/v1/reports/{report_filename}"
+                cur["report_status"] = "ready"
+                cur["report_error"] = None
+                if report_state is not None:
+                    report_state["filename"] = report_filename
+                logger.info(f"[{task_id}] 报告后台渲染完成: {report_filename}")
+            task["result"] = cur
+            if not task.get("is_guest"):
+                try:
+                    persist_task_to_db(task_id, user_id, task, report_filename)
+                except Exception as e:
+                    logger.error(f"[{task_id}] 报告持久化失败: {e}")
+        except Exception as e:
+            logger.error(f"[{task_id}] 报告后台线程异常: {e}")
+
+    thread = threading.Thread(target=_bg_report, daemon=True)
+    thread.start()
+    return thread
+
+
 def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
     task = tasks.get(task_id)
     if not task:
         return
 
     report_filename = None
+    report_state: dict = {"filename": None}
+    # (strategy_returns, benchmark_returns, report_dir)：回测核心成功后才填充
+    report_inputs: tuple | None = None
     try:
         start = datetime.strptime(req.start_date, "%Y-%m-%d")
         end = datetime.strptime(req.end_date, "%Y-%m-%d")
@@ -282,17 +372,16 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         except Exception:
             logger.warning(f"[{task_id}] benchmark fetch failed")
 
-        user_report_dir = Path(__file__).resolve().parent.parent.parent / "reports" / user_id
-        user_report_dir.mkdir(parents=True, exist_ok=True)
+        user_report_dir = _user_report_dir(user_id)
 
-        report_result = generate_report(
+        # Q3: 指标提取是纯计算（约几毫秒），留在同步路径，保证 completed 时
+        # 指标/评分齐备；HTML 渲染（约 2-4s）改由后台线程做（见 _start_report_thread）。
+        report_metrics = compute_report_metrics(
             result["strategy_returns"],
             benchmark_returns=bm_returns,
-            title="Factor Top-Group Backtest",
-            output_dir=str(user_report_dir),
             periods_per_year=252,
         )
-        report_filename = Path(report_result["report_path"]).name
+        report_inputs = (result["strategy_returns"], bm_returns, str(user_report_dir))
 
         interpretation = {}
         # P3: AI 解读不再同步阻塞（远程 LLM 约 6s），改为任务完成后的后台线程补写
@@ -309,7 +398,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 "ic_win_rate": result.get("ic_win_rate", 0),
                 "turnover": result.get("turnover", 0),
             },
-            report_metrics=report_result["metrics"],
+            report_metrics=report_metrics,
             anti_overfit_score=ao_score_val,
         )
         interpretation["rating"] = scoring["grade"]
@@ -334,8 +423,11 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             pass
 
         task["result"] = {
-            "report_url": f"/api/v1/reports/{report_filename}",
-            "metrics": report_result["metrics"],
+            # Q3: 报告 HTML 由后台线程补渲染，先给出指标/评分
+            "report_url": None,
+            "report_status": "generating",
+            "report_error": None,
+            "metrics": report_metrics,
             "backtest_summary": {
                 "long_short_sharpe": result["long_short_sharpe"],
                 "long_short_annual": result.get("long_short_annual", 0),
@@ -395,8 +487,16 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 persist_task_to_db(task_id, user_id, task, report_filename)
             except Exception as e:
                 logger.error(f"[{task_id}] DB persist error: {e}")
+        # Q3: HTML 报告渲染移到后台线程 —— completed 不再等待报告，
+        # 渲染完成后再更新 result.report_url/report_status 并二次持久化。
+        if task.get("status") == "completed" and report_inputs is not None:
+            _start_report_thread(
+                task_id, user_id, task,
+                report_inputs[0], report_inputs[1], report_inputs[2],
+                report_state=report_state,
+            )
         # P3: AI 解读后台补写（不阻塞 completed；QUANTGPT_LLM_INTERPRET=off 可关闭）
-        if (task.get("status") == "completed" and report_filename
+        if (task.get("status") == "completed" and task.get("result") is not None
                 and os.environ.get("QUANTGPT_LLM_INTERPRET", "background").lower() != "off"):
             _res_snapshot = task.get("result") or {}
             _rating = (_res_snapshot.get("interpretation") or {})
@@ -421,7 +521,9 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                     cur = task.get("result") or {}
                     cur["interpretation"] = interp
                     task["result"] = cur
-                    persist_task_to_db(task_id, user_id, task, report_filename)
+                    # 报告可能仍在后台渲染：拿当前已生成的文件名，没有就留空，
+                    # 由报告线程自己补第二次持久化。
+                    persist_task_to_db(task_id, user_id, task, report_state.get("filename"))
                     logger.info(f"[{task_id}] interpretation 后台补写完成")
                 except Exception as e:
                     logger.warning(f"[{task_id}] interpretation failed: {e}")
@@ -726,6 +828,7 @@ async def stream_task(task_id: str, request: Request):
         try:
             last_status = None
             last_candidates_done = -1
+            last_report_status = None
             deadline = time.monotonic() + SSE_TIMEOUT_SECONDS
             while time.monotonic() < deadline:
                 task = tasks.get(task_id)
@@ -735,17 +838,27 @@ async def stream_task(task_id: str, request: Request):
 
                 current_status = task.get("status")
                 current_candidates_done = task.get("candidates_done", -1)
-                if current_status != last_status or current_candidates_done != last_candidates_done:
+                # Q3: 报告在后台线程渲染，report_status 变化也要推送给前端
+                current_report_status = (task.get("result") or {}).get("report_status")
+                if (current_status != last_status
+                        or current_candidates_done != last_candidates_done
+                        or current_report_status != last_report_status):
                     last_status = current_status
                     last_candidates_done = current_candidates_done
+                    last_report_status = current_report_status
                     safe = {k: v for k, v in task.items() if k not in ("created_at", "user_id")}
                     safe = sanitize_task_response(safe)
                     payload = json.dumps(safe, ensure_ascii=False, default=str)
                     yield f"event: update\ndata: {payload}\n\n"
 
                     if current_status in ("completed", "failed", "iteration_completed"):
-                        yield f"event: done\ndata: {json.dumps({'status': current_status})}\n\n"
-                        return
+                        # Q3: 任务已 completed 但报告还在生成 → 继续推送，等 report_status
+                        # 落定（ready/failed）或流超时才结束，前端才能拿到 report_url。
+                        if current_status == "completed" and current_report_status == "generating":
+                            pass
+                        else:
+                            yield f"event: done\ndata: {json.dumps({'status': current_status})}\n\n"
+                            return
 
                 await asyncio.sleep(0.5)
 

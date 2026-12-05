@@ -41,7 +41,7 @@ export interface SaveFactorPayload {
   metrics?: Record<string, unknown>;
   backtest_summary?: Record<string, unknown>;
   params?: Record<string, unknown>;
-  report_url?: string;
+  report_url?: string | null;
 }
 
 export async function saveFactor(payload: SaveFactorPayload): Promise<SavedFactor> {

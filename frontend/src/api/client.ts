@@ -66,12 +66,20 @@ export function streamTask(
 
   function startPolling() {
     if (closed || pollTimer) return;
+    let polls = 0;
+    const MAX_POLLS = 60; // 兜底轮询上限 ~3 分钟，够覆盖报告渲染（默认 120s 超时）
     pollTimer = setInterval(async () => {
       if (closed) { cleanup(); return; }
       try {
+        polls++;
         const task = await getTask(taskId);
         onUpdate(task);
-        if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "iteration_completed") {
+        const terminal =
+          task.status === "completed" || task.status === "failed" ||
+          task.status === "cancelled" || task.status === "iteration_completed";
+        // Q3: 任务已 completed 但报告还在后台生成 → 继续轮询直到拿到 report_url
+        const reportPending = task.status === "completed" && task.result?.report_status === "generating";
+        if ((terminal && !reportPending) || polls >= MAX_POLLS) {
           cleanup();
           onDone();
         }

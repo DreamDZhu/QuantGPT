@@ -44,6 +44,13 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   parameters: { zh: "回测参数", en: "Parameters" },
   // 指标标签（业界惯用语保留英文缩写）
   view_report: { zh: "查看完整报告", en: "View Full Report" },
+  // 报告异步生成状态（report_status: generating / ready / failed）
+  report_detail_title: { zh: "QuantStats 详细报告", en: "QuantStats Detailed Report" },
+  download_report: { zh: "下载报告", en: "Download Report" },
+  report_generating: { zh: "报告生成中…", en: "Report generating…" },
+  report_generating_hint: { zh: "指标与评分已生成，报告渲染完成后自动出现", en: "Metrics and scoring are ready; the report appears once rendering finishes" },
+  report_failed: { zh: "报告生成失败", en: "Report generation failed" },
+  report_failed_hint: { zh: "指标与评分不受影响，可稍后重新运行报告", en: "Metrics and scoring are unaffected; the report can be regenerated later" },
   page: { zh: "第", en: "Page" },
   page_suffix: { zh: "页", en: "" },
   m_ls_sharpe: { zh: "多空夏普", en: "L/S Sharpe" },

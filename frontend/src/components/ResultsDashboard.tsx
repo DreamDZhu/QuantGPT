@@ -120,7 +120,11 @@ export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, 
       )}
 
       <GroupReturnsTable groupReturns={backtest_summary.group_returns} />
-      <ReportViewer reportUrl={report_url} />
+      <ReportViewer
+        reportUrl={report_url}
+        reportStatus={result.report_status}
+        reportError={result.report_error}
+      />
     </div>
   );
 }
