@@ -611,6 +611,88 @@ def _baostock_section() -> dict:
     }
 
 
+# ─── qfq 前复权审计小节（读 tools/market_data/audit_qfq.py 的产物）─────────
+
+REPORTS_DIR = Path(os.environ.get("QUANTGPT_REPORTS_DIR", r"G:/ptrade/reports"))
+QFQ_AUDIT_DIR = REPORTS_DIR / "data_quality"
+QFQ_AUDIT_PATH = QFQ_AUDIT_DIR / "qfq_audit.json"
+QFQ_AUDIT_MD_PATH = QFQ_AUDIT_DIR / "qfq_audit.md"
+
+_QFQ_EMPTY = {
+    "daily": {"files": 0, "files_scanned": 0, "files_ok": 0, "files_missing_q_columns": 0,
+              "files_unreadable": 0, "rows_checked": 0, "ratio_violations": 0},
+    "panel": {"files": 0, "years": [], "qfq_mismatches": 0, "raw_close_mismatches": 0},
+    "m60": {"files": 0, "files_with_q_columns": 0, "files_missing_q_columns": 0,
+            "files_unreadable": 0, "rows_checked": 0, "ratio_violations": 0},
+    "etf": {"codes_total": 0, "codes_with_events": 0, "codes_without_events": 0,
+            "codes_without_events_but_adj_ne_1": 0},
+    "index_benchmark": {"files": [], "adjusted": False, "note": "无审计结果"},
+    "summary": {"ok": False, "problem_count": 0, "problems": []},
+}
+
+
+def _qfq_section(problems: list[str]) -> dict:
+    """qfq 审计小节：读 reports/data_quality/qfq_audit.json。
+
+    缺文件 / 坏 JSON 一律 available=false + reason（不 500），并把问题写进 problems。
+    """
+    section: dict[str, Any] = {
+        "available": False,
+        "reason": None,
+        "path": str(QFQ_AUDIT_PATH),
+        "md_path": str(QFQ_AUDIT_MD_PATH),
+        "generated_at": None,
+        "age_hours": None,
+        "tolerance": {},
+        "daily": dict(_QFQ_EMPTY["daily"]),
+        "panel": dict(_QFQ_EMPTY["panel"]),
+        "m60": dict(_QFQ_EMPTY["m60"]),
+        "etf": dict(_QFQ_EMPTY["etf"]),
+        "index_benchmark": dict(_QFQ_EMPTY["index_benchmark"]),
+        "summary": dict(_QFQ_EMPTY["summary"]),
+        "problems": [],
+    }
+    if not QFQ_AUDIT_PATH.exists():
+        section["reason"] = (f"未生成前复权审计（缺 {QFQ_AUDIT_PATH}）；"
+                            "运行 python tools/market_data/audit_qfq.py 生成")
+        problems.append("qfq.audit: 缺 qfq_audit.json（未运行 tools/market_data/audit_qfq.py）")
+        return section
+    payload = _read_json(QFQ_AUDIT_PATH)
+    if not isinstance(payload, dict) or not payload:
+        section["reason"] = f"{QFQ_AUDIT_PATH.name} 不可解析（JSON 损坏），请重跑 audit_qfq.py"
+        problems.append("qfq.audit: qfq_audit.json 不可解析")
+        return section
+
+    generated_at = payload.get("generated_at")
+    daily = payload.get("mirror_daily") or {}
+    panel = payload.get("panel") or {}
+    m60 = payload.get("m60") or {}
+    etf = payload.get("etf") or {}
+    index_b = payload.get("index_benchmark") or {}
+    summary = payload.get("summary") or {}
+    section.update({
+        "available": True,
+        "generated_at": generated_at,
+        "age_hours": _iso_age_hours(generated_at),
+        "tolerance": payload.get("tolerance") or {},
+        "daily": {**_QFQ_EMPTY["daily"], **{k: daily.get(k) for k in _QFQ_EMPTY["daily"]}},
+        "panel": {**_QFQ_EMPTY["panel"], **{k: panel.get(k) for k in _QFQ_EMPTY["panel"]}},
+        "m60": {**_QFQ_EMPTY["m60"], **{k: m60.get(k) for k in _QFQ_EMPTY["m60"]}},
+        "etf": {**_QFQ_EMPTY["etf"], **{k: etf.get(k) for k in _QFQ_EMPTY["etf"]}},
+        "index_benchmark": {**_QFQ_EMPTY["index_benchmark"],
+                            **{k: index_b.get(k) for k in _QFQ_EMPTY["index_benchmark"]}},
+        "summary": {**_QFQ_EMPTY["summary"], **{k: summary.get(k) for k in _QFQ_EMPTY["summary"]}},
+        "problems": list(summary.get("problems") or []),
+        "sections_available": {k: bool(payload.get(k, {}).get("available"))
+                               for k in ("mirror_daily", "panel", "m60", "etf", "index_benchmark")},
+    })
+    if not section["summary"]["ok"]:
+        problems.append(
+            f"qfq.audit: 前复权审计有 {section['summary']['problem_count']} 个问题"
+            "（详见 reports/data_quality/qfq_audit.md）")
+    return section
+
+
 # ─── GET /sources ──────────────────────────────────────────────────
 
 @router.get("/sources", summary="三源清单与数据集明细")
@@ -636,6 +718,8 @@ def sources(as_of: str | None = Query(None, description="成分在册判定基�
             "xingyao": _xingyao_section(as_of_int, problems),
             "baostock": _baostock_section(),
         },
+        # T9：前复权口径覆盖情况（缺审计时 available=false，不影响其它端点）
+        "qfq": _qfq_section(problems),
         "problems": problems,
     }
     _sources_cache.update(ts=now, data=data, key=None)

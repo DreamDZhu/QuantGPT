@@ -189,12 +189,38 @@ class SlowXingYao(FakeXingYao):
         return {"status": "ok"}
 
 
+_QFQ_CLEAN_AUDIT = {
+    "tool": "audit_qfq",
+    "generated_at": "2026-12-05T09:30:00",
+    "mirror_daily": {"available": True, "files": 5, "files_scanned": 5, "files_ok": 5,
+                     "files_missing_q_columns": 0, "files_unreadable": 0,
+                     "rows_checked": 10, "ratio_violations": 0},
+    "panel": {"available": True, "files": 1, "years": [2024, 2024],
+              "qfq_mismatches": 0, "raw_close_mismatches": 0},
+    "m60": {"available": True, "files": 3, "files_with_q_columns": 3,
+            "files_missing_q_columns": 0, "files_unreadable": 0,
+            "rows_checked": 10, "ratio_violations": 0},
+    "etf": {"available": True, "codes_total": 0, "codes_with_events": 0,
+            "codes_without_events": 0, "codes_without_events_but_adj_ne_1": 0},
+    "index_benchmark": {"available": True, "files": ["hs300", "zz500", "csi1000"], "adjusted": False},
+    "summary": {"ok": True, "problem_count": 0, "problems": []},
+}
+
+
 def _patch(monkeypatch, dirs, client=None):
     monkeypatch.setattr(dh, "MIRROR", dirs["mirror"])
     monkeypatch.setattr(dh, "XINGYAO_DIR", dirs["xingyao"])
     monkeypatch.setattr(dh, "BENCHMARK_DIR", dirs["benchmark"])
     monkeypatch.setattr(dh, "STATE_DIR", dirs["state"])
     monkeypatch.setattr(dh, "LOG_DIR", dirs["logs"])
+    # qfq 小节只读 reports/data_quality/qfq_audit.json：这里给一份干净审计，
+    # 让「三源齐备 → problems==[]」的断言不被 T9 新增小节影响（qfq 行为在
+    # tests/test_data_health_qfq.py 单独断言）。
+    qfq_dir = dirs["logs"] / "reports" / "data_quality"
+    monkeypatch.setattr(dh, "QFQ_AUDIT_DIR", qfq_dir)
+    monkeypatch.setattr(dh, "QFQ_AUDIT_PATH", qfq_dir / "qfq_audit.json")
+    monkeypatch.setattr(dh, "QFQ_AUDIT_MD_PATH", qfq_dir / "qfq_audit.md")
+    _write_json(qfq_dir / "qfq_audit.json", _QFQ_CLEAN_AUDIT)
     monkeypatch.setenv("QUANTGPT_BAOSTOCK_STATE", str(dirs["state"] / "baostock_usage.json"))
     monkeypatch.setenv("QUANTGPT_BAOSTOCK_DAILY_LIMIT", "5000")
     if client is not None:

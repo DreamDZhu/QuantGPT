@@ -8,6 +8,7 @@
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -21,6 +22,8 @@ import data_loader as dl  # noqa: E402
 
 REQUIRED_DAILY = ["trade_date", "code", "open", "high", "low", "close", "volume", "amount"]
 REQUIRED_60M = ["code", "datetime", "open", "high", "low", "close", "volume", "amount", "is_final"]
+REQUIRED_PERIOD = ["trade_date", "code", "open", "high", "low", "close", "volume", "amount"]
+M60_FACTOR = 0.5  # mock 里 q_* = round(raw * 0.5, 4)
 
 
 def _mk_panel(pdir: Path, year: int, n=15, codes=("600000", "000001"),
@@ -49,7 +52,7 @@ def _mk_panel(pdir: Path, year: int, n=15, codes=("600000", "000001"),
     return df
 
 
-def _mk_60m(xdir: Path, ex: str, code: str, bars=None):
+def _mk_60m(xdir: Path, ex: str, code: str, bars=None, with_q=True):
     xdir.mkdir(parents=True, exist_ok=True)
     if bars is None:
         bars = [pd.Timestamp(f"2024-01-02 {t}") for t in ("09:30", "10:30", "11:30")] + \
@@ -60,7 +63,35 @@ def _mk_60m(xdir: Path, ex: str, code: str, bars=None):
                        "close": 10.5 + dt.day,
                        "volume": [100 * k for k in range(len(dt))],
                        "amount": [1e3 * k for k in range(len(dt))], "is_final": True})
+    if with_q:
+        import numpy as np
+        df["adj_factor"] = M60_FACTOR
+        for src, dst in (("open", "q_open"), ("high", "q_high"), ("low", "q_low"), ("close", "q_close")):
+            df[dst] = np.round(df[src].astype(float) * M60_FACTOR, 4)
     df.to_parquet(xdir / f"{ex}_{code}.parquet", index=False)
+    return df
+
+
+def _mk_period_panel(pdir: Path, year: int, kind: str, n=8, codes=("600000", "000001"), drop=None):
+    """kind='weekly'|'monthly' → panel_{kind}_{YYYY}.parquet（qfq 口径，与 build_weekly_monthly 契约一致）。"""
+    pdir.mkdir(parents=True, exist_ok=True)
+    if kind == "weekly":
+        dates = pd.date_range(f"{year}-01-01", periods=n, freq="W-FRI")
+    else:
+        dates = pd.date_range(f"{year}-01-01", periods=n, freq="MS") + pd.offsets.MonthEnd(0)
+    dates = pd.DatetimeIndex(sorted(pd.to_datetime(dates)))
+    rows = []
+    for i, d in enumerate(dates):
+        for j, c in enumerate(codes):
+            close = 20.0 + i * 2.0 + j
+            ex = "sh" if c.startswith("6") else "sz"
+            rows.append({"trade_date": d, "code": c, "stock_code": f"{ex}.{c}",
+                         "open": close - 2.0, "high": close + 3.0, "low": close - 4.0, "close": close,
+                         "volume": 10000 * (i + 1), "amount": 1e6 * (i + 1)})
+    df = pd.DataFrame(rows)
+    if drop:
+        df = df.drop(columns=drop)
+    df.to_parquet(pdir / f"panel_{kind}_{year}.parquet", index=False)
     return df
 
 
@@ -172,7 +203,40 @@ def test_bad_date_raises(panels):
         dl.load_daily_panel(start="20241231", end="20240101")
 
 
-# ---------------------------------------------------------------- 60m
+# ---------------------------------------------------------------- 60m（默认 qfq）
+
+def test_60m_defaults_to_qfq_columns(panels, data_root):
+    """默认口径必须是 q_*（前复权），列名仍为 open/high/low/close。"""
+    xdir = data_root / "xingyao" / "60m"
+    raw = _mk_60m(xdir, "sh", "600000")
+    d = dl.load_60m(codes=["600000"], start="20240101")
+    assert all(c in d.columns for c in REQUIRED_60M)
+    assert "q_close" not in d.columns
+    assert np.isclose(d["close"].to_numpy(), np.round(raw["close"].to_numpy() * M60_FACTOR, 4)).all()
+    assert np.isclose(d["open"].to_numpy(), np.round(raw["open"].to_numpy() * M60_FACTOR, 4)).all()
+    # raw 口径显式可选，且与 qfq 可区分
+    r = dl.load_60m(codes=["600000"], start="20240101", adjust="raw")
+    assert np.allclose(r["close"].to_numpy(), raw["close"].to_numpy())
+    assert (r["close"].to_numpy() != d["close"].to_numpy()).all()
+    assert np.allclose(r["volume"].to_numpy(), d["volume"].to_numpy())  # 复权不动量
+
+
+def test_60m_invalid_adjust_raises(panels, data_root):
+    xdir = data_root / "xingyao" / "60m"
+    _mk_60m(xdir, "sh", "600000")
+    with pytest.raises(ValueError, match="adjust"):
+        dl.load_60m(codes=["600000"], adjust="hfq")
+
+
+def test_60m_qfq_missing_q_columns_raises(panels, data_root):
+    xdir = data_root / "xingyao" / "60m"
+    _mk_60m(xdir, "sh", "600000", with_q=False)
+    with pytest.raises(ValueError, match="q_close"):
+        dl.load_60m(codes=["600000"])
+    # 同一文件用 raw 口径仍可用
+    r = dl.load_60m(codes=["600000"], adjust="raw")
+    assert len(r) == 4
+
 
 def test_60m_columns_range_and_codes(panels, data_root):
     xdir = data_root / "xingyao" / "60m"
@@ -204,6 +268,84 @@ def test_60m_missing_columns_raises(panels, data_root):
     df.to_parquet(xdir / "sh_600000.parquet", index=False)
     with pytest.raises(ValueError, match="is_final"):
         dl.load_60m(codes=["600000"])
+
+
+# ---------------------------------------------------------------- 周线 / 月线
+
+@pytest.fixture()
+def periods(data_root):
+    pdir = data_root / "mirror"          # 与 build_weekly_monthly 默认落盘位置一致
+    _mk_period_panel(pdir, 2023, "weekly")
+    _mk_period_panel(pdir, 2024, "weekly")
+    _mk_period_panel(pdir, 2023, "monthly")
+    _mk_period_panel(pdir, 2024, "monthly")
+    return pdir
+
+
+@pytest.mark.parametrize("kind,loader", [("weekly", "load_weekly"), ("monthly", "load_monthly")])
+def test_period_columns_codes_and_range(periods, kind, loader):
+    load = getattr(dl, loader)
+    d = load(start="20230101")
+    for c in REQUIRED_PERIOD:
+        assert c in d.columns, c
+    assert "stock_code" in d.columns
+    assert d["trade_date"].dtype == "datetime64[ns]"
+    assert set(d["code"]) == {"600000", "000001"}
+    assert d["code"].str.fullmatch(r"\d{6}").all()
+    assert len(d) == 2 * 8 * 2
+    cut = load(start="20240101", end="20241231")
+    assert cut["trade_date"].min() >= pd.Timestamp("2024-01-01")
+    assert cut["trade_date"].max() <= pd.Timestamp("2024-12-31")
+    assert len(cut) == 2 * 8
+
+
+@pytest.mark.parametrize("kind,loader", [("weekly", "load_weekly"), ("monthly", "load_monthly")])
+def test_period_universe_and_date_formats(periods, kind, loader):
+    load = getattr(dl, loader)
+    a = load(start="20240101", end="20241231", universe=["sh.600000"])
+    b = load(start="2024-01-01", end="2024-12-31", universe="600000")
+    assert set(a["code"]) == {"600000"}
+    pd.testing.assert_frame_equal(a, b)
+
+
+@pytest.mark.parametrize("kind,loader,name", [("weekly", "load_weekly", "panel_weekly_2025"),
+                                             ("monthly", "load_monthly", "panel_monthly_2025")])
+def test_period_missing_year_raises(periods, kind, loader, name):
+    load = getattr(dl, loader)
+    with pytest.raises(FileNotFoundError, match=name):
+        load(start="20241201", end="20251231")
+
+
+@pytest.mark.parametrize("kind,loader", [("weekly", "load_weekly"), ("monthly", "load_monthly")])
+def test_period_missing_columns_raises(periods, data_root, kind, loader):
+    bad = data_root / "bad"
+    _mk_period_panel(bad, 2024, kind, drop=["amount"])
+    with pytest.raises(ValueError, match="amount"):
+        getattr(dl, loader)(start="20240101", end="20241231", panel_dir=bad)
+
+
+@pytest.mark.parametrize("kind,loader", [("weekly", "load_weekly"), ("monthly", "load_monthly")])
+def test_period_only_qfq(periods, kind, loader):
+    with pytest.raises(ValueError, match="qfq"):
+        getattr(dl, loader)(start="20240101", adjust="raw")
+
+
+@pytest.mark.parametrize("kind,loader", [("weekly", "load_weekly"), ("monthly", "load_monthly")])
+def test_period_no_files_raises(data_root, kind, loader):
+    with pytest.raises(FileNotFoundError):
+        getattr(dl, loader)(start="20240101")
+
+
+def test_period_panel_dir_can_point_at_subdir(data_root):
+    """兼容放在 panel/ 子目录下的写法。"""
+    sub = data_root / "mirror" / "panel_sub"
+    _mk_period_panel(data_root / "mirror", 2024, "weekly")
+    d = dl.load_weekly(start="20240101", end="20241231", panel_dir=data_root / "mirror")
+    assert len(d) > 0
+    sub.mkdir(parents=True, exist_ok=True)
+    _mk_period_panel(sub, 2024, "monthly")
+    d2 = dl.load_monthly(start="20240101", end="20241231", panel_dir=data_root / "mirror")
+    assert len(d2) > 0
 
 
 # ---------------------------------------------------------------- 辅助函数
