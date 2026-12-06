@@ -216,6 +216,7 @@ run_batch(
 | `key_metrics` | IC / ICIR / 单调性 / Top 组夏普 / 换手 / Sharpe / 最大回撤的摘要视图 |
 | `backtest_summary` ★ | 完整回测摘要（字段名与 `run_backtest` 同源：`ic_mean`、`rank_ic_mean`、`ic_ir`、`long_short_sharpe`、`monotonicity_score`、`group_returns`、`turnover` …） |
 | `metrics` ★ | QuantStats 指标（`compute_report_metrics` 的原始输出，与 `run_backtest` 同一份） |
+| `scoring` ★ | 完整评分对象（`score` / `grade` / `component_scores`），任务列表的「评分」列与 `min_score` 过滤读它 |
 | `interpretation.rating` | 评级（界面与列表过滤读的就是这个字段） |
 | `report_rendered` | 恒 `false` |
 | `report_status` ★ | 恒 `"skipped"` —— 这条路径不生成报告 |
@@ -225,7 +226,7 @@ run_batch(
 
 - **没有** `report_url` / `report_path`（不生成报告），私有 `_report_inputs` 也不会进结果；
 - 研究总览对 `result.score_only=true` 的任务打「仅评分 / score-only」徽标（列表评级列与详情卡片都有），
-  这样初筛任务不会被误读成「跑完了但报告坏了」；
+  这样初筛任务不会被误读成「跑完了但报告坏了」；评分列与 `min_score` 过滤读 `result.scoring.score`，不再显示「—」；
 - 评分口径不变：`score_factor` 仍不注入实测反过拟合分（该分量取中性 50），与 HTTP 面的差异见 README / 评价口径文档。
 
 ### 报告三态（`run_backtest` / `run_batch` / `score_factor`）
@@ -271,7 +272,7 @@ run_batch(
 
 - **研究下限 `2014-01-01`**（`FACTOR_RESEARCH_MIN_DATE`）：早于它的 `start_date` 一定被拒 —— HTTP 是 422，MCP 是 `error_code="validation"`。区间**没有年数上限**，超过 10 年只给性能提示、不阻止提交。
 - **HTTP `POST /api/v1/auto_backtest` 的默认区间 = `2014-01-01` → 本地最新数据日**：结束日从 stockdb 镜像 `meta.json` 的 `codes[*].last` 读出，读不到才回退到今天 —— 没有任何写死的历史日期。
-- **MCP 工具签名里的字面默认窗口仍是 `2023-01-01` → `2025-12-31`**（`run_rolling_validation` 的起点是 `2020-01-01`）。这是遗留的函数默认值，不是研究口径；跨工具比较前请显式传 `start_date` / `end_date`。
+- **MCP 工具日期缺省已与 HTTP 面统一**：`run_backtest` / `score_factor` / `run_anti_overfit` / `run_rolling_validation` / `run_batch` 不传日期时一律 **`2014-01-01` → 本地最新数据日**；签名里不再写死历史日期。跨工具比较时仍建议显式传 `start_date` / `end_date`，避免数据更新后窗口漂移。
 - 取当前的默认区间：`GET /api/v1/data-health/summary` 返回 `min_start_date` / `default_start_date` / `default_end_date`。
 
 ### 基准配对口径（`benchmark="auto"`）

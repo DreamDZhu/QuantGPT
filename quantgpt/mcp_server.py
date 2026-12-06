@@ -55,7 +55,7 @@ from .mcp_errors import (
 from .mcp_task_helper import complete_mcp_task, start_mcp_task
 from .report import compute_report_metrics, generate_report, render_report_html
 from .report_i18n import normalize_lang, report_title
-from .schemas import VALID_UNIVERSES, date_range_error
+from .schemas import FACTOR_RESEARCH_MIN_DATE, VALID_UNIVERSES, date_range_error, default_end_date
 from .task_executor import _run_backtest_in_process, get_executor
 from .task_store import persist_task_to_db, persist_task_to_db_async, tasks
 from .wq_brain_service import (
@@ -68,6 +68,20 @@ from .wq_brain_service import (
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s", stream=sys.stderr)
 logger = logging.getLogger(__name__)
+
+
+def _resolve_mcp_date_range(
+    start_date: str | None,
+    end_date: str | None,
+    *,
+    default_start: str = FACTOR_RESEARCH_MIN_DATE,
+) -> tuple[str, str]:
+    """MCP 工具的统一日期缺省：起点=因子研究下限（2014-01-01），终点=本地最新数据日。
+
+    工具签名保留 ``None``，避免把某一天写死进 schema；每次调用时解析，
+    这样跨年/数据更新后自动跟随，且与 HTTP ``AutoBacktestRequest`` 的口径一致。
+    """
+    return start_date or default_start, end_date or default_end_date()
 
 mcp = FastMCP(
     "quantgpt",
@@ -541,8 +555,8 @@ def validate_expression(expression: str, mode: str = "local") -> str:
 async def run_backtest(
     expression: str,
     universe: str = "hs300",
-    start_date: str = "2023-01-01",
-    end_date: str = "2025-12-31",
+    start_date: str | None = None,
+    end_date: str | None = None,
     n_groups: int = 5,
     holding_period: int = 5,
     benchmark: str = AUTO,
@@ -554,8 +568,8 @@ async def run_backtest(
     Args:
         expression: 因子表达式,如 "rank(close/ts_mean(close, 20))"
         universe: 股票池名称 (small_scale/hs300/csi500/csi1000/csi2000)
-        start_date: 回测起始日期 YYYY-MM-DD
-        end_date: 回测结束日期 YYYY-MM-DD
+        start_date: 回测起始日期 YYYY-MM-DD（默认 2014-01-01）
+        end_date: 回测结束日期 YYYY-MM-DD（默认=本地最新数据日）
         n_groups: 分组数量
         holding_period: 持仓周期(交易日)
         benchmark: 基准，默认 auto = 随股票池配对（hs300→hs300、csi500→zz500、csi1000→csi1000、
@@ -569,6 +583,7 @@ async def run_backtest(
         报告在这里是**同步**渲染的（run_backtest 的语义），所以 completed 时 report_status=ready、
         report_url 可直接取；要异步/批量请用 run_batch（async_report 默认 true）。
     """
+    start_date, end_date = _resolve_mcp_date_range(start_date, end_date)
     benchmark_name, benchmark_source = resolve_benchmark(universe, benchmark)
     task_id = await start_mcp_task("backtest", expression, {
         "universe": universe, "start_date": start_date, "end_date": end_date,
@@ -625,8 +640,8 @@ async def run_backtest(
 async def score_factor(
     expression: str,
     universe: str = "hs300",
-    start_date: str = "2023-01-01",
-    end_date: str = "2025-12-31",
+    start_date: str | None = None,
+    end_date: str | None = None,
     n_groups: int = 5,
     holding_period: int = 5,
     benchmark: str = AUTO,
@@ -657,6 +672,7 @@ async def score_factor(
         interpretation.rating, report_status="skipped", score_only=true, report_note, params.
         没有 report_url / report_path（这条路径不生成报告），私有 `_report_inputs` 也不进结果。
     """
+    start_date, end_date = _resolve_mcp_date_range(start_date, end_date)
     benchmark_name, benchmark_source = resolve_benchmark(universe, benchmark)
     task_id = await start_mcp_task("score", expression, {
         "universe": universe, "start_date": start_date, "end_date": end_date,
@@ -695,6 +711,8 @@ async def score_factor(
             # 初筛阶段因此不必为了 IC / 分组收益 / 回撤再跑一次 run_backtest。
             "backtest_summary": core["backtest_summary"],
             "metrics": metrics,
+            # 任务列表/过滤读 result.scoring.score（T38）：评分任务也要出现在“评分”列并参与 min_score 过滤
+            "scoring": scoring,
             "interpretation": {"rating": scoring["grade"]},
             "report_rendered": False,
             # 报告三态里 score_factor 恒为 skipped（不做异步渲染），所以没有 report_url/report_path；
@@ -775,8 +793,8 @@ def diagnose_factor(
 async def run_anti_overfit(
     expression: str,
     universe: str = "hs300",
-    start_date: str = "2023-01-01",
-    end_date: str = "2025-12-31",
+    start_date: str | None = None,
+    end_date: str | None = None,
     holding_period: int = 5,
     neutralize_industry: bool = True,
     neutralize_cap: bool = True,
@@ -789,8 +807,8 @@ async def run_anti_overfit(
     Args:
         expression: 因子表达式
         universe: 股票池 (small_scale/hs300/csi500/csi1000/csi2000)
-        start_date: 起始日期 YYYY-MM-DD
-        end_date: 结束日期 YYYY-MM-DD
+        start_date: 起始日期 YYYY-MM-DD（默认 2014-01-01）
+        end_date: 结束日期 YYYY-MM-DD（默认=本地最新数据日）
         holding_period: 持仓周期(交易日)
         neutralize_industry: 行业中性化(默认开启)
         neutralize_cap: 市值中性化(默认开启)
@@ -798,6 +816,7 @@ async def run_anti_overfit(
     Returns:
         JSON with score, recommendation, and per-test details.
     """
+    start_date, end_date = _resolve_mcp_date_range(start_date, end_date)
     from .anti_overfit import run_anti_overfit as _run_ao
 
     task_id = await start_mcp_task("anti_overfit", expression, {
@@ -848,8 +867,8 @@ async def run_anti_overfit(
 async def run_rolling_validation(
     expression: str,
     universe: str = "hs300",
-    start_date: str = "2020-01-01",
-    end_date: str = "2025-12-31",
+    start_date: str | None = None,
+    end_date: str | None = None,
     holding_period: int = 5,
     neutralize_industry: bool = True,
     neutralize_cap: bool = True,
@@ -862,8 +881,8 @@ async def run_rolling_validation(
     Args:
         expression: 因子表达式
         universe: 股票池 (small_scale/hs300/csi500/csi1000/csi2000)
-        start_date: 起始日期(建议≥5年数据)
-        end_date: 结束日期
+        start_date: 起始日期(默认 2014-01-01；建议≥5年数据)
+        end_date: 结束日期（默认=本地最新数据日）
         holding_period: 持仓周期(交易日)
         neutralize_industry: 行业中性化(默认开启)
         neutralize_cap: 市值中性化(默认开启)
@@ -871,6 +890,7 @@ async def run_rolling_validation(
     Returns:
         JSON with composite score, per-window results, decay analysis.
     """
+    start_date, end_date = _resolve_mcp_date_range(start_date, end_date)
     from .rolling_validator import run_rolling_validation as _run_rv
 
     task_id = await start_mcp_task("rolling_validation", expression, {
@@ -1437,8 +1457,8 @@ async def compute_factor_values(
 BATCH_DEFAULTS: dict = {
     "universe": "hs300",
     "benchmark": AUTO,
-    "start_date": "2023-01-01",
-    "end_date": "2025-12-31",
+    "start_date": FACTOR_RESEARCH_MIN_DATE,
+    "end_date": None,
     "n_groups": 5,
     "holding_period": 5,
 }
@@ -1506,6 +1526,9 @@ def normalize_batch_plan(plan_json, defaults: dict | None = None) -> list[dict]:
     抛 ValueError ⇒ 整批不跑（调用方返回 validation 错误）。
     """
     merged = {**BATCH_DEFAULTS, **{k: v for k, v in (defaults or {}).items() if v is not None}}
+    merged["start_date"], merged["end_date"] = _resolve_mcp_date_range(
+        merged.get("start_date"), merged.get("end_date")
+    )
     raw = json.loads(plan_json) if isinstance(plan_json, str) else plan_json
     entries = _coerce_plan_entries(raw)
 

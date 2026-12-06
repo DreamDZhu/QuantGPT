@@ -254,13 +254,12 @@ def test_source_date_floor_is_documented():
 
 
 def test_no_undocumented_legacy_default_date_claims():
-    """2023-01-01 / 2025-12-31 只能作为「已标注的遗留默认」出现，不能当默认口径宣传。"""
+    """旧默认窗口 2023-01-01 / 2025-12-31 已统一为 2014-01-01→最新，文档不得再出现。"""
     offenders: list[str] = []
     for name, text in _docs().items():
         for ln in _lines_with(text, "2023-01-01") + _lines_with(text, "2025-12-31"):
-            if not any(marker in ln for marker in LEGACY_MARKERS):
-                offenders.append(f"{name}: {ln.strip()[:120]}")
-    assert not offenders, f"这些行把旧默认日期当成当前口径：{offenders}"
+            offenders.append(f"{name}: {ln.strip()[:120]}")
+    assert not offenders, f"文档仍残留旧默认日期：{offenders}"
 
 
 def test_auto_benchmark_policy_documented():

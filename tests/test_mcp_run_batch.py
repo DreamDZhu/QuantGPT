@@ -322,7 +322,8 @@ def test_normalize_batch_plan_accepts_wrapped_arrays_and_fills_defaults():
     assert entries[0]["universe"] == mcp_server.BATCH_DEFAULTS["universe"]
     assert entries[0]["start_date"] == mcp_server.BATCH_DEFAULTS["start_date"]
     assert entries[1]["start_date"] == "2024-01-01"
-    assert entries[1]["end_date"] == mcp_server.BATCH_DEFAULTS["end_date"]
+    # T38：全局缺省终点是“本地最新数据日”，不是写死的 BATCH_DEFAULTS 字面值
+    assert entries[1]["end_date"] == mcp_server.default_end_date()
     assert all("key" in e for e in entries)
 
 
