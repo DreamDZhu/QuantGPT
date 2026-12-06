@@ -44,6 +44,18 @@
     data/xingyao/fundamentals_pit/panel.parquet      # 长表 code,trade_date,indicator,value,ann_date,report_period
     data/xingyao/fundamentals_pit/meta.json          # 每指标每报告期覆盖率（<60% usable=false）
 
+T28 阶段 B 新增的绝对额与派生指标（见 :data:`INDICATORS`，公式在 derive_indicators）::
+
+    revenue_ttm      = 近 4 季 OPERA_REV 之和（_ttm 的累计式，等价于四季差之和）
+    net_profit_ttm   = 近 4 季 NET_PRO_EXCL_MIN_INT_INC 之和
+    equity/assets/total_share = 本期资产负债表的期末值（不平均、不插值）
+    nav              = equity（每股净资产另有 bps）
+    equity_multiplier= assets / equity            零权益 → NaN
+    dupont_roe       = net_profit_ttm / equity    零权益 → NaN；亏损保留负值
+    dupont_asset_turn= revenue_ttm / assets       零资产 → NaN
+    yoy_asset/yoy_equity = 本期 / 同季度上年同期 - 1（_prev_year_period）缺上期 → NaN
+
+
 PIT 缺失值策略（T16，三个开关都只改**读取口径**，不改数据值、不需要重建面板）::
 
     QUANTGPT_PIT_COVERAGE_POLICY = lenient | strict   # 默认 lenient
@@ -240,6 +252,10 @@ def min_valid_samples() -> int:
     return max(0, int(PIT_MIN_VALID_SAMPLES))
 
 #: 指标注册表：name → (分类, 来源表集合)。派生公式见 derive_indicators 内实现。
+#: ``absolute`` 是 T28 阶段 B 新增的绝对额口径（元）：表达式里的 ``revenue``/``net_profit``/
+#: ``equity``/``assets``/``total_share`` 以前在 PIT 别名表里是空元组，只能整批回退 baostock；
+#: 现在它们有本地口径。``dupont_*``/``equity_multiplier``/``nav``/``yoy_asset``/``yoy_equity``
+#: 由这些绝对额派生（与本层既有的 roe_ttm/asset_turnover_ttm 同源，但引擎字段名要能本地取到）。
 INDICATORS: dict[str, tuple[str, frozenset[str]]] = {
     "gross_margin": ("profitability", frozenset({"income"})),
     "net_margin": ("profitability", frozenset({"income"})),
@@ -262,7 +278,20 @@ INDICATORS: dict[str, tuple[str, frozenset[str]]] = {
     "rd_ratio": ("growth", frozenset({"income"})),
     "non_recurring_ratio": ("earnings_quality", frozenset({"income"})),
     "dps_ttm": ("governance", frozenset({"dividend"})),
+    # ── T28 阶段 B：绝对额（元）与由它派生的比率 ──────────────────────
+    "revenue_ttm": ("absolute", frozenset({"income"})),          # 近 4 季 OPERA_REV 之和
+    "net_profit_ttm": ("absolute", frozenset({"income"})),       # 近 4 季 NET_PRO_EXCL_MIN_INT_INC 之和
+    "equity": ("absolute", frozenset({"balance_sheet"})),        # TOTAL_SHARE_EQUITY_EXCL_MIN_INT（期末）
+    "assets": ("absolute", frozenset({"balance_sheet"})),        # TOTAL_ASSETS（期末）
+    "total_share": ("absolute", frozenset({"balance_sheet"})),   # CAP_STOCK（期末）
+    "nav": ("value", frozenset({"balance_sheet"})),              # = equity（净资产）
+    "equity_multiplier": ("safety", frozenset({"balance_sheet"})),        # assets / equity
+    "dupont_roe": ("profitability", frozenset({"income", "balance_sheet"})),        # net_profit_ttm / equity
+    "dupont_asset_turn": ("efficiency", frozenset({"income", "balance_sheet"})),   # revenue_ttm / assets
+    "yoy_asset": ("growth", frozenset({"balance_sheet"})),       # assets / 上年同期 assets - 1
+    "yoy_equity": ("growth", frozenset({"balance_sheet"})),      # equity / 上年同期 equity - 1
 }
+
 
 DERIVED_COLUMNS: tuple[str, ...] = ("code", "report_period", "ann_date", "indicator", "value", "financial", "industry")
 
@@ -783,11 +812,22 @@ def _ratio(numer: float | None, denom: float | None) -> float:
     return n / d
 
 
-def _prev_period(period: str) -> str | None:
+def _prev_year_period(period: str) -> str | None:
+    """**同季度上年同期**的期次（20230331 → 20220331、20231231 → 20221231）。
+
+    所有同比（``revenue_yoy``/``net_profit_yoy``/``yoy_asset``/``yoy_equity``）都用这一个口径：
+    与上一**期**比是环比，不是同比。拿不到上年同期就是 NaN（调用方不许填 0）。
+    """
     year, md = int(period[:4]), period[4:]
     if year <= 1990:
         return None
     return f"{year - 1}{md}"
+
+
+def _prev_period(period: str) -> str | None:
+    """历史名字，口径与 :func:`_prev_year_period` 完全相同（只有一处实现，别各算一套）。"""
+    return _prev_year_period(period)
+
 
 
 def _ttm(series: dict[str, float], period: str) -> float:
@@ -993,6 +1033,31 @@ def derive_indicators(stmt_dfs: Mapping[str, pd.DataFrame], industry_df: Any = N
         add("dividend_payout", payout, div_src)
         add("dps_ttm", dps_ttm, {"dividend": div_ann[div_key]} if div_key in div_ann else {})
 
+        # ── T28 阶段 B：绝对额（元）与由它派生的比率 ─────────────────────
+        # 绝对额是本层其它指标已经在用的同一份数（ttm_rev/ttm_np_excl/期末权益/期末资产/期末股本），
+        # 只是把它们显式交付出去：表达式里的 revenue/net_profit/equity/assets/total_share 因此
+        # 有本地口径，不再整批回退 baostock。
+        eq_series = {p: num(bsk.get(code, {}).get(p), "equity") for p in (bsk.get(code) or {})}
+        as_series = {p: num(bsk.get(code, {}).get(p), "assets") for p in (bsk.get(code) or {})}
+        add("revenue_ttm", ttm_rev, src_i)
+        add("net_profit_ttm", ttm_np_excl, src_i)
+        # 期末值：取本期报表原值，不平均、不插值、不把上一期延下来
+        add("equity", equity, src_b)
+        add("assets", assets, src_b)
+        add("total_share", shares, src_b)
+        add("nav", equity, src_b)  # 净资产 = 归母权益（每股净资产另有 bps）
+        add("equity_multiplier", _ratio(assets, equity), src_b)  # 零权益 → NaN
+        # 杜邦两分量：分子一律 TTM（本层的 dupont 分解，与 baostock 的 dupontROE 不是同一个源）
+        add("dupont_roe", _ratio(ttm_np_excl, equity), {**src_i, **src_b})
+        add("dupont_asset_turn", _ratio(ttm_rev, assets), {**src_i, **src_b})
+        # 同比一律对**同季度上年同期**（_prev_year_period）；缺上期 → NaN，不填 0、不退成环比
+        prev_year_eq = eq_series.get(_prev_year_period(period) or "")
+        prev_year_as = as_series.get(_prev_year_period(period) or "")
+        eq_yoy = _ratio(equity, prev_year_eq)
+        as_yoy = _ratio(assets, prev_year_as)
+        add("yoy_equity", eq_yoy - 1.0 if np.isfinite(eq_yoy) else np.nan, src_b)
+        add("yoy_asset", as_yoy - 1.0 if np.isfinite(as_yoy) else np.nan, src_b)
+
         for name, (value, src_anns) in values.items():
             # 来源表完全没数据（没有任何公告日）→ 跳过；否则公告日取来源表最早公告的最大值（无前视）
             effective_sources = {t: a for t, a in src_anns.items() if a}
@@ -1098,6 +1163,9 @@ def build_pit_panel(
     derived_df = derive_indicators(windowed, industry_df)
     if len(derived_df) == 0:
         raise FundamentalHistoryError("派生指标为空：本地报表缓存无可用数据")
+    # 报表原表（含全部原始列）到此不再需要：先释放再建面板，压住内存峰值
+    # （阶段 B 之后派生长表 ~600 万行，机器可用内存常 <3GB，别让它和行情服务抢）
+    del stmts, windowed
 
     days = ([int(_compact_date(d)) for d in trading_days] if trading_days is not None
             else _load_trading_days(client, start_i, min(end_i, int(_date.today().strftime("%Y%m%d"))), sleep))
@@ -1149,6 +1217,7 @@ def build_pit_panel(
         meta["indicators"].setdefault(str(indicator), {"periods": {}})["periods"][str(period)] = entry
     for indicator in INDICATORS:
         meta["indicators"].setdefault(indicator, {"periods": {}})
+    del grouped
 
     # 只保留生效行后直接以 ndarray 构造 DataFrame（避免 500 万级 dict 的内存放大）
     sub = derived_df.loc[keep_mask]
@@ -1160,7 +1229,7 @@ def build_pit_panel(
         "ann_date": sub["ann_date"].to_numpy(dtype="int64"),
         "report_period": sub["report_period"].astype(str).to_numpy(dtype=object),
     })
-    del sub
+    del sub, derived_df
     panel = panel.sort_values(["code", "indicator", "report_period", "ann_date"])
     panel = panel.drop_duplicates(subset=["code", "indicator", "trade_date"], keep="last")
     panel = panel[list(PANEL_COLUMNS)].sort_values(["code", "indicator", "trade_date"]).reset_index(drop=True)

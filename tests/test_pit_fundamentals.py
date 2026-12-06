@@ -173,10 +173,36 @@ def test_field_mapping_prefers_panel_indicator_names() -> None:
     assert resolve_indicator("cfo_to_np")["indicator"] == "ocf_to_netprofit"
     # 同名指标直接匹配
     assert resolve_indicator("debt_ratio")["indicator"] == "debt_ratio"
-    # 面板没有的口径不得被近似换算出来
-    for name in ("pb", "nav", "total_share", "yoy_equity", "dividend_yield"):
+    # 面板没有的口径不得被近似换算出来（合并层派生的字段也不向面板要口径）
+    for name in ("pb", "ps", "pe", "float_share", "dividend_yield"):
         assert resolve_indicator(name)["indicator"] is None
     assert resolve_indicator("made_up_field")["indicator"] is None
+
+
+def test_stage_b_absolutes_and_dupont_fields_now_map() -> None:
+    """T28 阶段 B/C：这些口径已经落进面板指标，别名表里不再有「面板不供」。"""
+    expected = {
+        "net_profit": "net_profit_ttm",
+        "revenue": "revenue_ttm",
+        "equity": "equity",
+        "assets": "assets",
+        "total_share": "total_share",
+        "nav": "nav",
+        "equity_multiplier": "equity_multiplier",
+        "dupont_roe": "dupont_roe",
+        "dupont_asset_turn": "dupont_asset_turn",
+        "yoy_asset": "yoy_asset",
+        "yoy_equity": "yoy_equity",
+    }
+    for name, indicator in expected.items():
+        resolved = resolve_indicator(name)
+        assert resolved["indicator"] == indicator, resolved
+        assert resolved["reason_code"] in ("direct", "mapped"), resolved
+        assert resolved["indicator"] in fh.INDICATORS, f"{name} 映射到了不存在的面板指标"
+    # 空元组（「面板明确不供」）全部消失：别名表要么给真映射，要么这个字段根本不在表里
+    assert all(v for v in pit_fundamentals.PIT_INDICATOR_ALIASES.values()), pit_fundamentals.PIT_INDICATOR_ALIASES
+    for name in ("ps", "pe", "pb", "float_share", "dividend_yield"):
+        assert name not in pit_fundamentals.PIT_INDICATOR_ALIASES, f"{name} 是合并层派生，不该留在 PIT 别名表里"
 
 
 def test_every_engine_field_has_an_explicit_pit_decision() -> None:

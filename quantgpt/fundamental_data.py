@@ -965,19 +965,21 @@ def enrich_with_fundamentals_rq(
     return merged
 
 
-# ─── T28 阶段 A：本地派生的估值/规模字段（不取数）──────────────────
+# ─── T28 阶段 A/C：本地派生的估值/规模字段（不取数）─────────────────
 #
-# 计划：``G:/ptrade/reports/计划_PIT字段补齐_v1.md`` §1 阶段 A。这些字段以前在
+# 计划：``G:/ptrade/reports/计划_PIT字段补齐_v1.md`` §1 阶段 A + §3 阶段 C。这些字段以前在
 # ``PIT_INDICATOR_ALIASES`` 里是空元组 ⇒ 整批静默回退 baostock（实测 1000 码约 50 分钟，
 # 日志 ``Fetching fundamentals: 100/1000``）。它们其实不需要任何取数：stockdb 镜像已经带
-# ``pe_ttm`` / ``pb`` / ``total_mv`` / ``float_mv`` / ``raw_close``，PIT 已经带 ``dps_ttm``。
+# ``pe_ttm`` / ``pb`` / ``total_mv`` / ``float_mv`` / ``raw_close``，PIT 已经带 ``dps_ttm``，
+# 阶段 B 之后还带 ``revenue_ttm`` / ``net_profit_ttm`` / ``equity``（ps 与 pe/pb 的回退公式）。
 #
 # 口径纪律（写死，别改）：
 # - 估值一律用 **raw_close**（不复权）：用复权价会系统性低估 PE/PB；帧里没有 raw_close 就不派生。
-# - ``pe``/``pb`` 优先面板列，面板列没有才用绝对额公式（``net_profit_ttm``/``equity`` 是阶段 B 的列，
-#   只有帧里真的有这些列时才用）。
-# - 负净利 / 零权益 → NaN，不填 0、不猜均值。
+# - ``pe``/``pb`` 优先面板列，面板列没有才用绝对额公式（阶段 B 落库后这条回退第一次能触发）。
+# - ``ps = total_mv / revenue_ttm``（面板市值 / PIT 的 TTM 营收），负营收 → NaN。
+# - 负净利 / 零权益 / 零资产 → NaN，不填 0、不猜均值。
 # - 派生结果在窗口内一个有效值都没有 ⇒ 不算「已供」，照旧交给备用源（不交付一条全 NaN 的因子）。
+
 
 #: 由合并层派生、不向任何数据源要数的字段（唯一定义在 :mod:`quantgpt.pit_fundamentals`）。
 LOCAL_DERIVED_FIELDS: frozenset[str] = LOCALLY_DERIVED_FIELDS
@@ -991,22 +993,42 @@ _PANEL_VALUE_COLUMNS: dict[str, tuple[str, ...]] = {
     "pb": ("pb",),
 }
 
-#: 派生还要向 PIT 借的输入。阶段 A 只有 ``dps_ttm`` 真的存在；``net_profit_ttm``/``equity``
-#: 是阶段 B 的指标，落库后这里自动生效（不在面板指标清单里就不会去请求）。
+#: 派生还要向 PIT 借的输入。阶段 B 之后 ``net_profit_ttm``/``equity``/``revenue_ttm`` 真的落库了，
+#: 所以这些回退公式第一次可以触发（不在面板指标清单里的仍然不会被请求）。
 _PIT_DERIVATION_INPUTS: dict[str, tuple[str, ...]] = {
     "pe": ("net_profit_ttm",),
     "pb": ("equity",),
+    "total_share": ("total_share",),
     "dividend_yield": ("dps_ttm",),
+    "ps": ("revenue_ttm",),
 }
 
-#: 派生需要的行情侧列（raw_close 一律必须存在且 > 0）。
+#: 派生需要的行情侧列（估值分母一律 raw_close 且 > 0；ps 用的是面板市值 total_mv）。
 _MARKET_DERIVATION_INPUTS: dict[str, tuple[str, ...]] = {
     "pe": ("raw_close", "total_mv", "net_profit_ttm"),
     "pb": ("raw_close", "total_mv", "equity"),
     "total_share": ("raw_close", "total_mv"),
     "float_share": ("raw_close", "float_mv"),
     "dividend_yield": ("raw_close", "dps_ttm"),
+    "ps": ("total_mv", "revenue_ttm"),
 }
+
+#: 不向 PIT 借任何输入也能算出这一列的「本地输入组合」（``_derivable_locally`` 允许借 PIT，
+#: 但请求时要分清到底要不要借）：现成的 pe_ttm/pb 列就是完整替代（不必再借绝对额）；
+#: total_share 的替代是 raw_close+total_mv（市值列本来就是当日真实股数的来源）。
+#: ``ps`` 没有替代组合（营收只能来自 PIT 的 revenue_ttm）。
+_DERIVATION_SUBSTITUTES: dict[str, tuple[tuple[str, ...], ...]] = {
+    # pe 的「完整替代」只有现成的 pe_ttm 列：raw_close+total_mv 只给得出总股数，给不出净利
+    "pe": (("pe_ttm",),),
+    "pb": (("pb",),),
+    "total_share": (("raw_close", "total_mv"),),
+}
+
+#: ``QUANTGPT_DATA_SOURCE=mirror`` 的行情帧一定带的列（提交前还没有帧，只能按配置判断）。
+_MIRROR_GUARANTEED_COLUMNS: frozenset[str] = frozenset(
+    {"raw_close", "pe_ttm", "pb", "total_mv", "float_mv"}
+)
+
 
 
 def baostock_eta_seconds(n_codes: int | None) -> int | None:
@@ -1072,10 +1094,12 @@ def derive_valuation_fields(
     market_df: pd.DataFrame,
     fields: Iterable[str],
 ) -> tuple[pd.DataFrame, list[str], dict[str, dict[str, str]]]:
-    """阶段 A 的合并层派生（**只算不取数**）。返回 ``(增列后的帧, 已派生字段, 未派生字段→原因)``。
+    """阶段 A/C 的合并层派生（**只算不取数**）。返回 ``(增列后的帧, 已派生字段, 未派生字段→原因)``。
 
-    取值优先级见模块顶部的口径纪律；``raw_close`` 必须存在且 > 0。负净利/零权益 → NaN。
-    已派生出的列与 PIT 已供列一样受口径保护（回退源不许顶掉它们）。
+    取值优先级见模块顶部的口径纪律：``pe``/``pb`` 面板列优先、缺了才用 ``raw_close`` × 股数 /
+    绝对额；``ps`` = 面板市值 / PIT 的 ``revenue_ttm``；``dividend_yield`` = PIT ``dps_ttm`` /
+    ``raw_close``。负净利 / 零权益 / 零营收 → NaN。已派生出的列与 PIT 已供列一样受口径保护
+    （回退源不许顶掉它们）。
     """
     wanted = sorted({str(f).strip().lower() for f in fields if str(f).strip()} & LOCAL_DERIVED_FIELDS)
     out = market_df.copy()
@@ -1093,14 +1117,15 @@ def derive_valuation_fields(
             if _numeric_series(out, c) is None
         ])
 
-    # 总股数先算：它既是一个可请求字段，也是 pe/pb 回退公式的输入（没请求也要有）
+    # 1) 总股数先算：它既是一个可请求字段，也是 pe/pb 回退公式的输入（没请求也要有）。
+    #    优先面板 total_mv/raw_close（当日真实股数），面板没有才用 PIT 的期末 CAP_STOCK 列。
     total_mv = _numeric_series(out, "total_mv")
     if total_mv is not None and raw_close is not None:
         total_share = _ratio(total_mv, raw_close)
+    if total_share is None:
+        total_share = _numeric_series(out, "total_share")
 
     if "total_share" in wanted:
-        if total_share is None:  # 上游直接给了这一列时才用它（不猜别的口径）
-            total_share = _numeric_series(out, "total_share")
         if total_share is None:
             unresolved["total_share"] = _missing("total_share")
         else:
@@ -1119,7 +1144,7 @@ def derive_valuation_fields(
             out["float_share"] = float_share
             derived.append("float_share")
 
-    # 2) 估值：面板列优先，缺了才用绝对额公式
+    # 3) 估值：面板列优先，缺了才用绝对额公式（raw_close × 股数 / 净利或权益；负净利/零权益 → NaN）
     for field, pit_input in (("pe", "net_profit_ttm"), ("pb", "equity")):
         if field not in wanted:
             continue
@@ -1138,7 +1163,7 @@ def derive_valuation_fields(
             out[field] = values
             derived.append(field)
 
-    # 3) 股息率：PIT 的 dps_ttm / raw_close
+    # 4) 股息率：PIT 的 dps_ttm / raw_close
     if "dividend_yield" in wanted:
         dps = _numeric_series(out, "dps_ttm")
         values = _ratio(dps, raw_close) if (dps is not None and raw_close is not None) else None
@@ -1147,6 +1172,18 @@ def derive_valuation_fields(
         else:
             out["dividend_yield"] = values
             derived.append("dividend_yield")
+
+    # 5) 市销率：面板市值 total_mv / PIT 的 revenue_ttm（阶段 C 新增，不取数）
+    #    分母是 TTM 营收：负营收 → NaN；这条口径与 baostock 的 close*total_share/revenue 不同源。
+    if "ps" in wanted:
+        revenue_ttm = _numeric_series(out, "revenue_ttm")
+        values = (_ratio(total_mv, _positive(revenue_ttm))
+                  if (total_mv is not None and revenue_ttm is not None) else None)
+        if values is None:
+            unresolved["ps"] = _missing("ps")
+        else:
+            out["ps"] = values
+            derived.append("ps")
 
     if derived:
         logger.info(
@@ -1172,7 +1209,7 @@ def _mirror_valuation_columns_available() -> bool:
 
 
 def _derivable_locally(field: str, market_df: pd.DataFrame | None) -> bool:
-    """能不能只靠「已有列」派生这个字段（不取数）。没有帧时按镜像配置判定。"""
+    """能不能只靠「已有列 + 本地 PIT 能供的输入」派生这个字段（不向备用源取数）。"""
     if market_df is None:
         return _mirror_valuation_columns_available()
     if any(c in market_df.columns for c in _PANEL_VALUE_COLUMNS.get(field, ())):
@@ -1183,6 +1220,28 @@ def _derivable_locally(field: str, market_df: pd.DataFrame | None) -> bool:
         (c in market_df.columns) or _pit_can_supply(c)
         for c in _MARKET_DERIVATION_INPUTS.get(field, ())
     )
+
+
+def _pit_inputs_for_local_field(field: str, market_df: pd.DataFrame | None) -> set[str]:
+    """派生这个字段**到底要不要**向 PIT 借指标。
+
+    ``_derivable_locally`` 允许「行情帧有列 或 PIT 能供」两种来源；请求时必须分清：
+    面板列或 raw_close+市值列已经能给这一列时，就不必为用不上的绝对额多读一遍面板。
+    没有替代组合的（``ps`` 的营收、``dividend_yield`` 的 dps_ttm）照旧借。
+    """
+    inputs = _PIT_DERIVATION_INPUTS.get(field, ())
+    if not inputs:
+        return set()
+    for substitute in _DERIVATION_SUBSTITUTES.get(field, ()):
+        if market_df is None:
+            if _mirror_valuation_columns_available() and all(
+                c in _MIRROR_GUARANTEED_COLUMNS for c in substitute
+            ):
+                return set()
+        elif all(c in market_df.columns for c in substitute):
+            return set()
+    return {i for i in inputs if _pit_can_supply(i)}
+
 
 
 def plan_fundamental_fields(
@@ -1227,7 +1286,7 @@ def plan_fundamental_fields(
     for field in requested:
         if field in LOCAL_DERIVED_FIELDS and _derivable_locally(field, market_df):
             local.append(field)
-            pit_inputs |= {i for i in _PIT_DERIVATION_INPUTS.get(field, ()) if _pit_can_supply(i)}
+            pit_inputs |= _pit_inputs_for_local_field(field, market_df)
             continue
         if _pit_can_supply(field):
             pit.append(field)

@@ -460,7 +460,14 @@ def test_derive_keeps_nan_never_zero_fill() -> None:
     # 无现金流数据 → NaN（600004 缺 20221231 现金流）
     assert pd.isna(indicator(out, "600004", "20221231", "ocf_to_netprofit"))
     z = out[(out["code"] == "600005") & (out["report_period"] == "20231231")]
-    assert (z["value"].fillna(-999) != 0).all() or z["value"].isna().all()
+    # 绝对额直通列（T28 阶段 B）例外：600005 的 CAP_STOCK 本来就是 0，期末股本照实给 0.0，
+    # 那是原值不是「缺就填 0」。所有比率（任何除法的结果）仍然一个 0 都不许有。
+    passthrough = {"revenue_ttm", "net_profit_ttm", "equity", "assets", "total_share", "nav", "dps_ttm"}
+    ratios = z[~z["indicator"].isin(passthrough)]
+    assert (ratios["value"].fillna(-999) != 0).all() or ratios["value"].isna().all()
+    assert float(z.loc[z["indicator"] == "total_share", "value"].iloc[0]) == 0.0
+    # 零股本只让「股本作分母」的比率变 NaN（bps/eps_ttm 上面已断言）；分母是权益的照旧给数
+    assert indicator(out, "600005", "20231231", "equity_multiplier") == pytest.approx(700.0 / 400.0)
 
 
 def test_derive_marks_financial_industry() -> None:

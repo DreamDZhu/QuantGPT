@@ -35,7 +35,7 @@
 代码**（不是请求的股票池）；meta.json 有 coverage/usable 时以它为准（它是剔除金融行业的口径）。
 
 口径变化提醒（对照 ``reports/计划_T15_基本面接入引擎.md`` §6）：走 PIT 之后 ``roe`` 是
-**TTM 归母净利 / 平均归母权益**（面板 ``roe_ttm``），``roa``/``gross_margin``/``net_margin``
+**TTM 归母净利 / 期末归母权益**（面板 ``roe_ttm``，与 ``dupont_roe`` 同一个公式），``roa``/``gross_margin``/``net_margin``
 同理是 TTM 或时点口径，与原来 baostock 的 ``roeAvg``（单报告期口径）**不同源**：切源前后的
 历史回测结果不可直接比较。要旧口径请显式 ``QUANTGPT_FUNDAMENTALS_SOURCE=baostock``。
 
@@ -81,18 +81,22 @@ PANEL_COLUMNS: tuple[str, ...] = ("code", "trade_date", "indicator", "value", "a
 
 _CODE6_RE = re.compile(r"\d{6}")
 
-#: 每日估值/规模类字段（T28 阶段 A，计划_PIT字段补齐_v1 §1）：**不是 PIT 口径**，
+#: 每日估值/规模类字段（T28 阶段 A/C，计划_PIT字段补齐_v1 §1/§3）：**不是 PIT 口径**，
 #: 由 ``fundamental_data.derive_valuation_fields`` 在合并层用 stockdb 镜像列
-#: （``pe_ttm``/``pb``/``total_mv``/``float_mv``/``raw_close``）+ PIT 的 ``dps_ttm`` 派生。
-#: 它们因此不进 PIT 请求、不进 PIT missing，也不触发 baostock 慢链路。
+#: （``pe_ttm``/``pb``/``total_mv``/``float_mv``/``raw_close``）+ PIT 的 ``dps_ttm``/``revenue_ttm``
+#: 派生。它们因此不进 PIT 请求、不进 PIT missing，也不触发 baostock 慢链路。
+#: ``total_share`` 是个例外：它同时有 PIT 口径（期末 CAP_STOCK），但**优先**用面板
+#: ``total_mv/raw_close``（当日真实股数，比最近一次公告的期末值新），PIT 只在面板列缺失时兜底。
 LOCALLY_DERIVED_FIELDS: frozenset[str] = frozenset(
-    {"pe", "pb", "total_share", "float_share", "dividend_yield"}
+    {"pe", "pb", "total_share", "float_share", "dividend_yield", "ps"}
 )
 
 #: 引擎字段名 → 面板指标名候选（按优先级）。空元组 = 明确「面板不提供这个口径」，
 #: 不做近似换算（roeAvg≠roe_ttm、权益乘数≠1/(1-负债率) 这类猜测一律不做）。
-#: 阶段 A 的 5 个估值/规模字段已从这里移除（改为 :data:`LOCALLY_DERIVED_FIELDS` 标记），
-#: 阶段 B/C 的字段（``revenue``/``net_profit``/``ps``/``nav``/杜邦/同比类）仍保持显式空元组。
+#: 阶段 A 的估值/规模字段（``pe``/``pb``/``total_share``/``float_share``/``dividend_yield``）走
+#: :data:`LOCALLY_DERIVED_FIELDS`；阶段 B/C 的绝对额与杜邦/同比口径已经落到面板指标里
+#: （见 ``fundamental_history.INDICATORS``），这里的空元组全部换成真实映射——
+#: 表达式白名单不再有「PIT 不供」的空洞，也就不会再整批回退 baostock。
 PIT_INDICATOR_ALIASES: dict[str, tuple[str, ...]] = {
     "roe": ("roe_ttm",),
     "roa": ("roa_ttm",),
@@ -107,25 +111,29 @@ PIT_INDICATOR_ALIASES: dict[str, tuple[str, ...]] = {
     "cfo_to_np": ("ocf_to_netprofit",),
     "yoy_ni": ("net_profit_yoy",),
     "yoy_pni": ("net_profit_yoy",),
-    # 以下口径面板里没有（要股本/净利润绝对额或杜邦分解），显式标空而不是硬凑一个：
-    "net_profit": (),
-    "revenue": (),
-    "yoy_equity": (),
-    "yoy_asset": (),
-    "equity_multiplier": (),
-    "dupont_roe": (),
-    "dupont_asset_turn": (),
-    "ps": (),
-    "nav": (),
+    # ── T28 阶段 B/C：绝对额与由它派生的口径（面板已落库，不再是空元组）──
+    "net_profit": ("net_profit_ttm",),          # 近 4 季归母净利（TTM），不是 baostock 的季度 netProfit
+    "revenue": ("revenue_ttm",),                # 近 4 季营业收入（TTM）
+    "equity": ("equity",),                      # 期末归母权益
+    "assets": ("assets",),                      # 期末总资产
+    "total_share": ("total_share",),            # 期末股本（面板市值列缺失时的兜底口径）
+    "nav": ("nav",),                            # 净资产（= equity）
+    "equity_multiplier": ("equity_multiplier",),    # assets / equity
+    "dupont_roe": ("dupont_roe",),                  # net_profit_ttm / equity
+    "dupont_asset_turn": ("dupont_asset_turn",),    # revenue_ttm / assets
+    "yoy_asset": ("yoy_asset",),                    # 对同季度上年同期
+    "yoy_equity": ("yoy_equity",),
+    # ps 不在这里：它是「市值 / 营收」的行情侧口径（total_mv 来自面板），由合并层派生。
 }
+
 
 _REASON_TEXT: dict[str, tuple[str, str]] = {
     "no_mapping": ("引擎字段不在 PIT 字段映射表里", "engine field has no PIT mapping entry"),
     "local_derived": (
-        "这个字段由合并层本地派生（stockdb 面板的 pe_ttm/pb/total_mv/float_mv/raw_close 与 PIT 的 dps_ttm），"
-        "PIT 面板不供这个口径",
+        "这个字段由合并层本地派生（stockdb 面板的 pe_ttm/pb/total_mv/float_mv/raw_close 与 PIT 的 "
+        "dps_ttm/revenue_ttm），PIT 面板不单独供这个口径",
         "field is derived locally in the merge layer (from the stockdb panel pe_ttm/pb/total_mv/float_mv/raw_close "
-        "and the PIT dps_ttm); the PIT panel does not serve it",
+        "and the PIT dps_ttm/revenue_ttm); the PIT panel does not serve it as an indicator",
     ),
     "no_pit_indicator": ("PIT 指标清单里没有这个口径", "no matching indicator in the PIT indicator registry"),
     "indicator_absent": ("面板里没有这个指标的任何记录（该口径没有落库）", "panel has no rows for this indicator"),

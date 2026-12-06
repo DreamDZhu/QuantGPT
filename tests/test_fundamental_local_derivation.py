@@ -41,6 +41,8 @@ DPS_P1 = {"600000": 0.5, "600001": 0.8}
 DPS_P2 = {"600000": 0.7, "600001": 1.2}
 NET_PROFIT_TTM = {"600000": 4.95e9, "600001": 1.6e8}  # raw*total_share/pe_ttm
 EQUITY = {"600000": 7.33e10, "600001": 1.33e9}  # raw*total_share/pb
+# 阶段 B 的 PIT 绝对额（ps 的分母）：与上面的估值常量互洽（pe*revenue ≈ net_profit*市值）
+REVENUE_TTM = {"600000": 8.0e9, "600001": 2.0e8}
 
 
 # ─── 夹具 ──────────────────────────────────────────────────────────
@@ -298,8 +300,13 @@ def test_dividend_yield_without_pit_dps_falls_back_to_baostock(xy_root, monkeypa
 
 
 def test_local_fields_are_split_out_of_pit_and_baostock(xy_root, monkeypatch) -> None:
-    """混合请求：roe 走 PIT，pe/pb/total_share/float_share 本地派生，revenue 才进备用源。"""
-    write_panel(xy_root, dps_rows("roe_ttm", P1, {"600000": 0.11, "600001": 0.12}))
+    """混合请求：roe/revenue 走 PIT，pe/pb/total_share/float_share 本地派生，一个字段都不进备用源。
+
+    T28 阶段 B 之后 ``revenue`` 有本地口径（面板 ``revenue_ttm``），不再进 fields_baostock；
+    pe/pb 的面板列在，就不必为用不上的绝对额多借一次 PIT（pit_inputs 只给真用得上的）。
+    """
+    write_panel(xy_root, dps_rows("roe_ttm", P1, {"600000": 0.11, "600001": 0.12})
+                + dps_rows("revenue_ttm", P1, REVENUE_TTM))
     stubs = _SourceStubs(monkeypatch, quarterly=pd.DataFrame({
         "stock_code": [CODES[0]] * 2,
         "pub_date": pd.to_datetime(["2023-01-18"] * 2),
@@ -309,14 +316,17 @@ def test_local_fields_are_split_out_of_pit_and_baostock(xy_root, monkeypatch) ->
     plan = fd.plan_fundamental_fields({"roe", "pe", "pb", "total_share", "float_share", "revenue"},
                                       market_df=src)
     assert plan["fields_local_derived"] == ["float_share", "pb", "pe", "total_share"]
-    assert plan["fields_pit"] == ["roe"]
-    assert plan["fields_baostock"] == ["revenue"]
+    assert plan["fields_pit"] == ["revenue", "roe"]
+    assert plan["fields_baostock"] == [], "阶段 B 之后 revenue 有本地口径，不该再进备用源"
     assert plan["pit_inputs"] == []
 
     out = enrich_market_data(src, {"roe", "pe", "pb", "total_share", "float_share", "revenue"},
-                            UNIVERSE, START, END)
-    assert [c["vars"] for c in stubs.baostock()] == [["revenue"]], "只有 revenue 进 baostock"
+                             UNIVERSE, START, END)
+    assert stubs.calls == [], f"没有任何字段该触发慢链路: {stubs.calls}"
     assert row_for(out, CODES[0], "2023-01-19")["roe"] == pytest.approx(0.11)
+    # revenue 是面板指标按公告生效的（公告前没有值）
+    assert pd.isna(row_for(out, CODES[0], "2023-01-18")["revenue"])
+    assert row_for(out, CODES[0], "2023-01-19")["revenue"] == pytest.approx(REVENUE_TTM["600000"])
     np.testing.assert_array_equal(out["pe"].to_numpy(),
                                   np.array([PE_TTM[c] for c in out["stock_code"]]))
     assert out["total_share"].notna().all()
@@ -355,21 +365,42 @@ def test_expression_parser_still_accepts_these_fields() -> None:
     assert (parse_expression("pb")(frame) == frame["pb"]).all()
 
 
-def test_locally_derived_fields_are_not_pit_aliases() -> None:
-    """阶段 A 的 5 个字段不再是 PIT_INDICATOR_ALIASES 里的空元组，而是「本地派生」标记。"""
-    for name in ("pe", "pb", "total_share", "float_share", "dividend_yield"):
+def test_local_derived_fields_and_stage_b_aliases(xy_root) -> None:
+    """T28 阶段 A/C 之后的字段归属：本地派生的仍是「本地派生」，阶段 B 的口径都有真映射。
+
+    - ``pe``/``pb``/``float_share``/``dividend_yield``/``ps``：合并层派生，不向面板要口径；
+    - ``total_share``：两条路都有 —— **优先**面板 total_mv/raw_close（当日真实股数），
+      面板列缺失才落 PIT 的期末 CAP_STOCK（所以它既有派生标记，也有真别名）；
+    - ``revenue``/``net_profit``/``equity``/``assets``/杜邦/同比/``nav``：映射到面板指标。
+    """
+    for name in ("pe", "pb", "float_share", "dividend_yield", "ps"):
         assert name in LOCALLY_DERIVED_FIELDS
-        assert name not in pf.PIT_INDICATOR_ALIASES
+        assert name not in pf.PIT_INDICATOR_ALIASES, f"{name} 是合并层派生，不该留在 PIT 别名表里"
         resolved = resolve_indicator(name)
         assert resolved["indicator"] is None
         assert resolved["reason_code"] == "local_derived"
         assert "本地派生" in resolved["reason"] or "派生" in resolved["reason"]
         assert resolved["reason_en"]
-    # 阶段 B/C 的字段仍保持「面板没有这个口径」的显式空元组（本任务不动它们）
-    for name in ("revenue", "net_profit", "ps", "nav", "equity_multiplier",
-                 "dupont_roe", "dupont_asset_turn", "yoy_asset", "yoy_equity"):
-        assert pf.PIT_INDICATOR_ALIASES[name] == ()
-        assert resolve_indicator(name)["reason_code"] != "local_derived"
+
+    # total_share 有 PIT 兜底口径（期末 CAP_STOCK），但取源计划仍优先本地派生
+    assert "total_share" in LOCALLY_DERIVED_FIELDS
+    assert resolve_indicator("total_share")["indicator"] == "total_share"
+    plan = fd.plan_fundamental_fields({"total_share"}, market_df=mirror_frame())
+    assert plan["fields_local_derived"] == ["total_share"]
+    assert plan["fields_pit"] == []
+
+    # 阶段 B/C：曾经的空元组全部换成真映射
+    for field, indicator in (("revenue", "revenue_ttm"), ("net_profit", "net_profit_ttm"),
+                            ("equity", "equity"), ("assets", "assets"), ("nav", "nav"),
+                            ("equity_multiplier", "equity_multiplier"), ("dupont_roe", "dupont_roe"),
+                            ("dupont_asset_turn", "dupont_asset_turn"), ("yoy_asset", "yoy_asset"),
+                            ("yoy_equity", "yoy_equity")):
+        assert field not in LOCALLY_DERIVED_FIELDS
+        resolved = resolve_indicator(field)
+        assert resolved["indicator"] == indicator, resolved
+        plan = fd.plan_fundamental_fields({field}, market_df=mirror_frame())
+        assert plan["fields_pit"] == [field], plan
+        assert plan["fields_baostock"] == [], plan
     # 其余 PIT 映射不受影响
     assert resolve_indicator("roe")["indicator"] == "roe_ttm"
     assert resolve_indicator("eps_ttm")["indicator"] == "eps_ttm"
@@ -388,15 +419,18 @@ def test_enrich_market_data_pit_never_derives_these_fields(xy_root) -> None:
 
 
 def test_preflight_reports_the_three_groups_and_eta(monkeypatch, caplog) -> None:
+    """三分组 + 预计耗时 + 日志留痕。阶段 B 之后 revenue 已经不进 baostock 了。"""
     caplog.set_level("INFO")
+    # 行情源不是镜像：帧里没有 raw_close/pe_ttm，pe/pb 仍然是真缺口（这条路径必须照实报）
+    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")
     plan = fd.preflight_fundamental_fields("rank(pe) / rank(pb) + rank(revenue)", task_id="t28")
-    assert plan["fields_local_derived"] == ["pb", "pe"]
-    assert plan["fields_pit"] == []
-    assert plan["fields_baostock"] == ["revenue"]
+    assert plan["fields_local_derived"] == []
+    assert plan["fields_pit"] == ["revenue"]
+    assert plan["fields_baostock"] == ["pb", "pe"]
     assert plan["estimated_baostock_seconds_per_code"] == fd.BAOSTOCK_SECONDS_PER_CODE
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     joined = "\n".join(warnings)
-    assert "revenue" in joined
+    assert "字段 ['pb', 'pe']" in joined, joined  # 被点名的只有 pe/pb，revenue 已不在缺口里
     assert "baostock" in joined.lower()
     assert "预计" in joined or "分钟" in joined
     infos = "\n".join(r.getMessage() for r in caplog.records)
@@ -404,20 +438,32 @@ def test_preflight_reports_the_three_groups_and_eta(monkeypatch, caplog) -> None
 
 
 def test_preflight_stays_quiet_when_nothing_needs_baostock(monkeypatch, caplog) -> None:
-    plan = fd.preflight_fundamental_fields("rank(pe) / rank(pb) - rank(dividend_yield)", task_id="t28")
+    """镜像行情 + 本地可派生/可取的字段：一条 warning 都不许有（这就是 T28 要打通的路径）。
+
+    pit_inputs 只借真用得上的：dividend_yield 要 dps_ttm、ps 要 revenue_ttm；
+    pe/pb 的面板列在，就不会为用不上的绝对额多读一遍面板。
+    """
+    plan = fd.preflight_fundamental_fields(
+        "rank(pe) / rank(pb) - rank(dividend_yield) + rank(ps) + rank(revenue)", task_id="t28")
     assert plan["fields_baostock"] == []
-    assert plan["fields_local_derived"] == ["dividend_yield", "pb", "pe"]
-    assert plan["pit_inputs"] == ["dps_ttm"]
+    assert plan["fields_local_derived"] == ["dividend_yield", "pb", "pe", "ps"]
+    assert plan["fields_pit"] == ["revenue"]
+    assert plan["pit_inputs"] == ["dps_ttm", "revenue_ttm"]
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert not any("baostock" in w.lower() for w in warnings)
 
 
 def test_preflight_makes_no_promise_for_legacy_market_source(monkeypatch) -> None:
-    """行情源不是镜像时，帧里没有 raw_close/pe_ttm 这些列：预检必须照实说「要备用源」。"""
+    """行情源不是镜像（帧里没有 raw_close）：不承诺本地派生，pe/pb 仍是缺口。
+
+    total_share 例外——阶段 B 后面板有期末 CAP_STOCK，它可以走 PIT 而不是 baostock。
+    """
     monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")
-    plan = fd.preflight_fundamental_fields("rank(pe) / rank(pb) / rank(total_share)", task_id="t28")
+    plan = fd.preflight_fundamental_fields("rank(pe) / rank(pb) + rank(total_share)", task_id="t28")
     assert plan["fields_local_derived"] == []
-    assert plan["fields_baostock"] == ["pb", "pe", "total_share"]
+    assert plan["fields_baostock"] == ["pb", "pe"]
+    assert plan["fields_pit"] == ["total_share"]
+    assert plan["pit_inputs"] == []
 
 
 def test_explicit_baostock_source_keeps_the_baostock_calibre(monkeypatch) -> None:
@@ -444,19 +490,31 @@ def test_explicit_baostock_source_keeps_the_baostock_calibre(monkeypatch) -> Non
 
 
 def test_strict_pit_mode_preflight_names_the_gap_fields(monkeypatch) -> None:
-    """QUANTGPT_FUNDAMENTALS_SOURCE=pit 且有缺口 → 直接抛错（路由面就是 422），不进慢跑。"""
-    monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "pit")
-    with pytest.raises(pf.FundamentalDataUnavailable) as exc:
-        fd.preflight_fundamental_fields("rank(pe) / rank(revenue)", task_id="t28")
-    assert exc.value.fields == ("revenue",)
-    text = str(exc.value)
-    assert "revenue" in text and "基本面字段不可用" in text
-    assert "[EN]" in text and "Fundamental data unavailable" in text
-    assert "revenue_ttm" not in text  # 阶段 A 不给它编一个 PIT 口径
+    """严格 PIT 模式（不许慢跑）：只有真没有本地口径的字段才是缺口。
 
-    # 只有本地可派生字段时不报错
-    plan = fd.preflight_fundamental_fields("rank(pe) / rank(pb)", task_id="t28")
-    assert plan["fields_local_derived"] == ["pb", "pe"]
+    阶段 B/C 之后 net_profit/revenue/equity/assets/杜邦/同比/ps 都有本地来源，
+    不再是缺口 —— 这正是本次改造要拿掉的 422。剩下的真缺口只在「行情帧没有 raw_close/pe_ttm」
+    的非镜像源上（pe/pb），那种情况必须照实点名并双语报错。
+    """
+    monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "pit")
+    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")
+    with pytest.raises(pf.FundamentalDataUnavailable) as exc:
+        fd.preflight_fundamental_fields("rank(pe) / rank(pb) + rank(net_profit)", task_id="t28")
+    assert exc.value.fields == ("pb", "pe")
+    text = str(exc.value)
+    assert "pb" in text and "pe" in text and "基本面字段不可用" in text
+    assert "[EN]" in text and "Fundamental data unavailable" in text
+    assert "net_profit" not in str(exc.value.fields)  # 阶段 B 给了它 PIT 口径
+
+    # 镜像行情列 + 阶段 B/C：这些字段在严格模式下全部可受理，且照实登记借用的 PIT 输入
+    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "mirror")
+    plan = fd.preflight_fundamental_fields(
+        "rank(net_profit) / rank(revenue) + rank(equity_multiplier) + rank(ps) - rank(dividend_yield)",
+        task_id="t28")
+    assert plan["fields_pit"] == ["equity_multiplier", "net_profit", "revenue"]
+    assert plan["fields_local_derived"] == ["dividend_yield", "ps"]
+    assert plan["pit_inputs"] == ["dps_ttm", "revenue_ttm"]
+    assert plan["fields_baostock"] == []
     assert plan["strict_gap_fields"] == []
 
 
@@ -474,39 +532,44 @@ async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch
     from quantgpt.task_store import tasks
 
     monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "pit")
+    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")  # 帧里没有 raw_close/pe_ttm：pe 是真缺口
     resp = await client.post("/api/v1/auto_backtest", json={
-        "prompt": "rank(revenue)", "universe": "hs300",
+        "prompt": "rank(pe)", "universe": "hs300",
         "start_date": "2023-01-01", "end_date": "2023-06-30",
     })
     assert resp.status_code == 422
     body = resp.json()
     assert body["error_code"] == "fundamental_data_unavailable"
-    assert body["fields"] == ["revenue"]
+    assert body["fields"] == ["pe"]
     assert "基本面字段不可用" in body["message"] and "[EN]" in body["message"]
     assert tasks == {}, "严格模式缺口不创建任务，也不进慢跑"
 
-    # 本地可派生的字段在严格模式下照常受理（这就是 T28 要打通的路径）
+    # 镜像列 + 阶段 B/C 的口径：严格模式照常受理，且计划里一个备用源字段都没有
+    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "mirror")
     resp2 = await client.post("/api/v1/auto_backtest", json={
-        "prompt": "rank(pe) / rank(pb)", "universe": "hs300",
+        "prompt": "rank(net_profit) / rank(revenue) + rank(pe)", "universe": "hs300",
         "start_date": "2023-01-01", "end_date": "2023-06-30",
     })
     assert resp2.status_code == 202
     assert resp2.json()["task_id"] in tasks
     plan = tasks[resp2.json()["task_id"]]["params"]["fundamentals_plan"]
-    assert plan["fields_local_derived"] == ["pb", "pe"]
+    assert plan["fields_pit"] == ["net_profit", "revenue"]
+    assert plan["fields_local_derived"] == ["pe"]
     assert plan["fields_baostock"] == []
     tasks.clear()
 
-    # auto 模式有缺口仍然受理（只是 warning），不改旧行为
+    # auto 模式有真缺口仍然受理（只是 warning），不改旧行为
+    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")
     monkeypatch.delenv("QUANTGPT_FUNDAMENTALS_SOURCE", raising=False)
     resp3 = await client.post("/api/v1/auto_backtest", json={
-        "prompt": "rank(revenue)", "universe": "hs300",
+        "prompt": "rank(pe)", "universe": "hs300",
         "start_date": "2023-01-01", "end_date": "2023-06-30",
     })
     assert resp3.status_code == 202
     plan3 = tasks[resp3.json()["task_id"]]["params"]["fundamentals_plan"]
-    assert plan3["fields_baostock"] == ["revenue"]
+    assert plan3["fields_baostock"] == ["pe"]
     tasks.clear()
+
 
 
 def test_field_plan_is_logged_on_the_runtime_path(xy_root, monkeypatch, caplog) -> None:
@@ -518,3 +581,91 @@ def test_field_plan_is_logged_on_the_runtime_path(xy_root, monkeypatch, caplog) 
     assert "fields_local_derived=['dividend_yield', 'pb', 'pe']" in joined
     assert "fields_baostock=[]" in joined
     assert "Fetching fundamentals" not in joined
+
+
+# ─── 7. 阶段 C：ps 与「PIT 供估值输入」的真实路径 ──────────────────
+
+
+def test_ps_is_panel_market_cap_over_pit_revenue_ttm(xy_root, monkeypatch) -> None:
+    """ps = 面板市值 total_mv / PIT 的 revenue_ttm：不取数，且只在公告之后有值。"""
+    write_panel(xy_root, dps_rows("revenue_ttm", P1, REVENUE_TTM))
+    stubs = _SourceStubs(monkeypatch)
+    out = enrich_market_data(mirror_frame(), {"ps"}, UNIVERSE, START, END)
+    assert stubs.calls == [], f"ps 有本地口径，不该回退备用源: {stubs.calls}"
+    assert pd.isna(row_for(out, CODES[0], "2023-01-18")["ps"]), "公告日前不许用未公告的营收"
+    for code in CODES:
+        expect = TOTAL_MV[code] / REVENUE_TTM[code]
+        assert row_for(out, code, "2023-01-19")["ps"] == pytest.approx(expect)
+        assert row_for(out, code, "2023-06-30")["ps"] == pytest.approx(expect)
+
+
+def test_ps_negative_or_zero_revenue_gives_nan_not_zero(xy_root, monkeypatch) -> None:
+    """亏损（负营收）与零营收的公司 ps 是 NaN，不是 0，也不是「接近 0 的大数」。"""
+    write_panel(xy_root, dps_rows("revenue_ttm", P1, {"600000": -8.0e9, "600001": 0.0}))
+    stubs = _SourceStubs(monkeypatch, quarterly=pd.DataFrame({
+        "stock_code": [CODES[0]] * 2 + [CODES[1]] * 2,
+        "pub_date": pd.to_datetime(["2023-01-18"] * 4),
+        "revenue": [1e9] * 4,
+    }))
+    out = enrich_market_data(mirror_frame(), {"ps"}, UNIVERSE, START, END)
+    assert out["ps"].isna().all(), "整列都没有有效值时不交付一个假列"
+    assert [c["vars"] for c in stubs.baostock()] == [["ps"]], "全 NaN 的派生结果仍交给备用源"
+
+
+def test_ps_keeps_other_codes_when_only_one_revenue_is_negative(xy_root, monkeypatch) -> None:
+    write_panel(xy_root, dps_rows("revenue_ttm", P1, {"600000": -8.0e9, "600001": 2.0e8}))
+    stubs = _SourceStubs(monkeypatch)
+    out = enrich_market_data(mirror_frame(), {"ps"}, UNIVERSE, START, END)
+    assert stubs.calls == []
+    assert out.loc[out["stock_code"] == CODES[0], "ps"].isna().all()
+    assert row_for(out, CODES[1], "2023-01-19")["ps"] == pytest.approx(TOTAL_MV["600001"] / 2.0e8)
+
+
+def test_pe_pb_absolutes_can_be_supplied_by_the_pit_panel(xy_root, monkeypatch) -> None:
+    """阶段 C 的真实路径：面板没有 pe_ttm/pb 列，但 PIT 供 net_profit_ttm/equity → 估值可派生。
+
+    估值口径必须是 raw_close（这里 close = raw_close * 0.8，用 qfq 会系统性低估 PE）。
+    """
+    write_panel(xy_root, dps_rows("net_profit_ttm", P1, NET_PROFIT_TTM)
+                + dps_rows("equity", P1, EQUITY))
+    stubs = _SourceStubs(monkeypatch)
+    out = enrich_market_data(mirror_frame(with_pe_pb_columns=False), {"pe", "pb"}, UNIVERSE, START, END)
+    assert stubs.calls == [], f"net_profit_ttm/equity 已由 PIT 供，不该回退备用源: {stubs.calls}"
+    for code in CODES:
+        shares = TOTAL_MV[code] / RAW_CLOSE[code]
+        assert pd.isna(row_for(out, code, "2023-01-18")["pe"]), "公告日前没有净利可用"
+        assert row_for(out, code, "2023-01-19")["pe"] == pytest.approx(
+            RAW_CLOSE[code] * shares / NET_PROFIT_TTM[code], rel=1e-9)
+        assert row_for(out, code, "2023-01-19")["pb"] == pytest.approx(
+            RAW_CLOSE[code] * shares / EQUITY[code], rel=1e-9)
+        # 用的是 raw_close 而不是 qfq close（600001 的复权因子是 1，只有 600000 能区分）
+        if ADJ[code] != 1.0:
+            assert row_for(out, code, "2023-01-19")["pe"] != pytest.approx(
+                RAW_CLOSE[code] * ADJ[code] * shares / NET_PROFIT_TTM[code], rel=1e-3)
+
+
+def test_total_share_column_from_pit_is_the_fallback_input(xy_root) -> None:
+    """面板市值列缺失时用 PIT 的期末股本列（CAP_STOCK）继续算 pb，不硬凑也不填 0。"""
+    frame = mirror_frame(with_pe_pb_columns=False).drop(columns=["total_mv", "float_mv"])
+    frame["total_share"] = [1.0e8 if c == CODES[0] else 2.0e7 for c in frame["stock_code"]]
+    frame["equity"] = [EQUITY[c] for c in frame["stock_code"]]
+    out, derived, unresolved = fd.derive_valuation_fields(frame, {"total_share", "pb"})
+    assert derived == ["pb", "total_share"], (derived, unresolved)
+    assert not unresolved
+    sub = out[out["stock_code"] == CODES[0]]
+    assert sub["total_share"].iloc[0] == pytest.approx(1.0e8)
+    np.testing.assert_allclose(sub["pb"].to_numpy(),
+                               RAW_CLOSE[CODES[0]] * 1.0e8 / EQUITY[CODES[0]], rtol=1e-12)
+
+
+def test_no_requestable_fundamental_field_is_a_baostock_gap_anymore(xy_root) -> None:
+    """计划 §6 的验收：表达式能请求的基本面字段全部有本地来源（派生或 PIT），没有整批回退。"""
+    fields = sorted(fd.ALL_REQUESTABLE_FUNDAMENTAL_NAMES)
+    plan = fd.plan_fundamental_fields(fields, market_df=None)
+    assert plan["fields_baostock"] == [], plan["field_reasons"]
+    assert plan["strict_gap_fields"] == []
+    served = set(plan["fields_local_derived"]) | set(plan["fields_pit"])
+    required = {"pe", "pb", "ps", "net_profit", "revenue", "total_share", "float_share",
+                "dividend_yield", "equity_multiplier", "dupont_roe", "dupont_asset_turn",
+                "yoy_asset", "yoy_equity", "nav"}
+    assert required <= served, sorted(required - served)
