@@ -57,7 +57,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import date as _date
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -676,6 +676,7 @@ class Ctx:
 def _run_step(name: str, ctx: Ctx) -> dict:
     """单步隔离：任何异常都只影响这一步的 record。"""
     started = time.monotonic()
+    checked_at = datetime.now().isoformat(timespec="seconds")  # T20：每步记「何时校验的」
     try:
         if not step_enabled(name):
             record = _record(STATUS_SKIPPED, reason=f"已按 {step_switch(name)} 关闭该步")
@@ -697,6 +698,7 @@ def _run_step(name: str, ctx: Ctx) -> dict:
                          reason=f"编排内部异常: {STEP_TITLES[name]}")
         logger.exception("同步步骤 %s 内部异常", name)
     record["duration_seconds"] = round(time.monotonic() - started, 3)
+    record["checked_at"] = checked_at
     record.setdefault("title", STEP_TITLES[name])
     return record
 
@@ -728,6 +730,54 @@ def write_state(payload: dict) -> tuple[bool, str | None]:
     except Exception as exc:
         logger.error("写 %s 失败（旧状态保留）: %s", path, exc)
         return False, f"写 {path} 失败: {exc}"
+
+
+def _recent_weekday(date_int: int) -> int:
+    """date_int 当天或之前最近的「工作日」（周一~周五）。"""
+    d = datetime.strptime(str(date_int), "%Y%m%d")
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return int(d.strftime("%Y%m%d"))
+
+
+def _count_weekdays_after(after_int: int, upto_int: int) -> int:
+    """(after, upto] 内的工作日个数。"""
+    if after_int >= upto_int:
+        return 0
+    d = datetime.strptime(str(after_int), "%Y%m%d") + timedelta(days=1)
+    end = datetime.strptime(str(upto_int), "%Y%m%d")
+    n = 0
+    while d <= end:
+        if d.weekday() < 5:
+            n += 1
+        d += timedelta(days=1)
+    return n
+
+
+def data_covered_days(date_int: int) -> dict:
+    """观测项（T20）：镜像日线库的 max(last) vs 最近交易日 → 缺口天数。
+
+    交易日历本地不存在（`data/state` 无日历源），用**工作日近似**（weekday_approx）：
+    只作观测与健康页展示，不参与任何步骤的成败判定；法定节假日可能被多计 1 天缺口。
+    """
+    meta = _meta_payload(_read_json(_mirror_meta_path()))
+    codes_meta = meta.get("codes")
+    lasts = []
+    if isinstance(codes_meta, Mapping):
+        for entry in codes_meta.values():
+            if isinstance(entry, Mapping):
+                day = _as_int(entry.get("last"))
+                if day is not None:
+                    lasts.append(day)
+    if not lasts:
+        return {"available": False, "calendar": "weekday_approx", "mirror_latest": None,
+                "latest_trading_day": None, "missing_trading_days": None,
+                "reason": "镜像 meta.json 不可读或没有可用的 codes[*].last"}
+    latest = max(lasts)
+    trading_day = _recent_weekday(date_int)
+    return {"available": True, "calendar": "weekday_approx",
+            "mirror_latest": latest, "latest_trading_day": trading_day,
+            "missing_trading_days": _count_weekdays_after(latest, trading_day)}
 
 
 def run_sync(date: Any = None, dry_run: Any = None, *, runner: Callable[..., Any] | None = None,
@@ -763,6 +813,7 @@ def run_sync(date: Any = None, dry_run: Any = None, *, runner: Callable[..., Any
         "steps": steps,
         "failed_steps": failed,
         "ok": not failed,
+        "data_covered_days": data_covered_days(ctx.date_int),  # T20 观测：日线库覆盖缺口
     }
     written, write_error = write_state(payload)
     logger.info("18:00 同步编排结束 date=%s dry_run=%s ok=%s failed=%s",

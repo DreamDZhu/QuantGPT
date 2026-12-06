@@ -474,3 +474,119 @@ def test_60m_rows_ok_keeps_exit_0(tmp_path, monkeypatch):
     xy.main()  # 不得 SystemExit（退出码 0）
 
 
+def test_catchup_fills_missing_days(tmp_path, monkeypatch):
+    """meta last=12-04、目标 12-08 → 只补 (12-04,12-08) 之间的缺失交易日 12-07 + 当天 12-08；
+    12-05/12-06（周末、不在日历）与 12-04（已有）不得再拉。当天 0 行 → 退出码 3。"""
+    xy, seen = _xy_env(tmp_path, monkeypatch, meta_last="2026-12-04 15:00:00",
+                       calendar=[20261204, 20261207, 20261208])
+
+    def fake_fetch(codes, start, end, period="min60", retries=5):
+        seen.append((start, end))
+        return []
+
+    monkeypatch.setattr(xy, "fetch_kline", fake_fetch)
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261208"])
+    with pytest.raises(SystemExit) as exc:   # 12-08 是交易日且 0 行 → 3
+        xy.main()
+    assert exc.value.code == 3
+    assert sorted(set(seen)) == [("20261207", "20261207"), ("20261208", "20261208")]
+
+
+def test_catchup_capped_at_N(tmp_path, monkeypatch):
+    """缺失多于 N 时只补最早的 N 个 + 当天（默认 N=1）；--catchup 2 时补 2 个。"""
+    xy, seen = _xy_env(tmp_path, monkeypatch, meta_last="2026-12-03 15:00:00",
+                       calendar=[20261203, 20261204, 20261207, 20261208])
+    monkeypatch.setattr(xy, "fetch_kline",
+                        lambda codes, start, end, **k: seen.append((start, end)) or [])
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261208"])
+    with pytest.raises(SystemExit):
+        xy.main()
+    assert sorted(set(seen)) == [("20261204", "20261204"), ("20261208", "20261208")]
+
+    # 上一轮的 build_meta 已重写 meta.json：恢复 last 再跑第二轮
+    _write_json(xy.META, {"built_at": "x", "files": 0, "rows": 0,
+                          "last": "2026-12-03 15:00:00"})
+    seen2: list[tuple[str, str]] = []
+    monkeypatch.setattr(xy, "fetch_kline",
+                        lambda codes, start, end, **k: seen2.append((start, end)) or [])
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261208",
+                                       "--catchup", "2"])
+    with pytest.raises(SystemExit):
+        xy.main()
+    assert sorted(set(seen2)) == [("20261204", "20261204"), ("20261207", "20261207"),
+                                  ("20261208", "20261208")]
+
+
+def test_60m_rows_ok_keeps_exit_0(tmp_path, monkeypatch):
+    """交易日且当天有行 → 正常退出（不 SystemExit）。"""
+    xy, _ = _xy_env(tmp_path, monkeypatch, meta_last="2026-12-04 15:00:00",
+                    calendar=[20261207])
+    monkeypatch.setattr(xy, "fetch_kline",
+                        lambda codes, start, end, **k: _rows_for(start))
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261207"])
+    xy.main()  # 不得 SystemExit（退出码 0）
+
+
+def test_catchup_disabled_fetches_only_target_day(tmp_path, monkeypatch):
+    """--catchup 0 → 与旧行为一致：只拉当天。"""
+    xy, seen = _xy_env(tmp_path, monkeypatch, meta_last="2026-12-03 15:00:00",
+                       calendar=[20261203, 20261204, 20261208])
+    monkeypatch.setattr(xy, "fetch_kline",
+                        lambda codes, start, end, **k: seen.append((start, end)) or [])
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261208",
+                                       "--catchup", "0"])
+    with pytest.raises(SystemExit):
+        xy.main()
+    assert sorted(set(seen)) == [("20261208", "20261208")]
+
+
+# ─── 观测：每步 checked_at、顶层 data_covered_days ─────────────────
+
+def test_all_step_records_have_checked_at(sandbox):
+    out = run(sandbox)
+    today_iso = date.today().isoformat()
+    for name, record in out["steps"].items():
+        assert "checked_at" in record, name
+        assert record["checked_at"].startswith(today_iso)
+    written = json.loads(sandbox["state_file"].read_text(encoding="utf-8"))
+    for record in written["steps"].values():
+        assert record["checked_at"].startswith(today_iso)
+
+
+def test_data_covered_days_reported_at_top_level(sandbox, monkeypatch):
+    """顶层 data_covered_days：镜像日线库 max 日期 vs 最近交易日（工作日近似）。"""
+    monkeypatch.setenv("QUANTGPT_SYNC_STEP_MIRROR", "0")  # 观测用例：meta 不被假脚本重写
+    _write_json(sandbox["mirror_meta"], {"built_at": "x", "total_rows": 1000,
+                                         "codes": {"sh_600000": {"rows": 10, "last": 20261202},
+                                                   "sz_000001": {"rows": 10, "last": 20261203}},
+                                         "stats": {"mode": "incremental", "rows_new": 5}})
+    out = run(sandbox, date="20261204")
+    cov = out["data_covered_days"]
+    assert cov["available"] is True
+    assert cov["mirror_latest"] == 20261203
+    assert cov["latest_trading_day"] == 20261204
+    assert cov["missing_trading_days"] == 1            # 12-04（12-03 之后的工作日）
+    assert cov["calendar"] in {"weekday_approx", "trading_calendar"}
+    written = json.loads(sandbox["state_file"].read_text(encoding="utf-8"))
+    assert written["data_covered_days"]["missing_trading_days"] == 1
+
+
+def test_data_covered_days_zero_when_current(sandbox, monkeypatch):
+    monkeypatch.setenv("QUANTGPT_SYNC_STEP_MIRROR", "0")
+    _write_json(sandbox["mirror_meta"], {"built_at": "x", "total_rows": 1000,
+                                         "codes": {"sh_600000": {"rows": 10, "last": 20261204}},
+                                         "stats": {"mode": "incremental", "rows_new": 0}})
+    out = run(sandbox, date="20261204")
+    cov = out["data_covered_days"]
+    assert cov["available"] is True
+    assert cov["missing_trading_days"] == 0
+    assert cov["mirror_latest"] == 20261204
+
+
+def test_data_covered_days_unavailable_without_meta(sandbox, monkeypatch):
+    monkeypatch.setenv("QUANTGPT_SYNC_STEP_MIRROR", "0")
+    sandbox["mirror_meta"].unlink()
+    out = run(sandbox, date="20261204")
+    cov = out["data_covered_days"]
+    assert cov["available"] is False
+    assert cov["reason"]
