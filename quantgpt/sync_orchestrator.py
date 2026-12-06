@@ -4,8 +4,13 @@
 
     1. stockdb_updater     [可选] 上游数据更新（env `QUANTGPT_STOCKDB_UPDATER` 指定的命令；未配置即 skipped）
     2. mirror              `build_mirror.py --incremental`（stockdb → 本地 parquet 镜像）
-    3. xingyao_daily       星耀 daily 状态校验：`GET /v1/sync/status` 的 `closed_through` 必须是今日或更新；
-                           落后则 `POST /v1/sync/run?job=daily` **一次** 并复查，仍落后即 failed
+    3. xingyao_daily       星耀 daily 覆盖校验（T20 口径）：以 `GET /v1/sync/status` 的**实时**
+                           `data.settle.closed_through`（时钟口径：18:00 及以后=当天）为准，
+                           `data.state.daily.detail.closed_through` 仅兜底（record 标 source="stored"）；
+                           落后则 `POST /v1/sync/run?job=daily` **恰好一次**（不重试；busy=true 视为
+                           外部日更在跑）→ 之后按 `QUANTGPT_SYNC_POLL_INTERVAL` 轮询等待追平，
+                           总预算 `QUANTGPT_SYNC_TRIGGER_BUDGET`；仍不覆盖即 failed。
+                           record 带 `verdict`：clock_covered / data_covered / failed
     4. xingyao_60m         `xingyao_sync.py daily-60m --date <yyyymmdd>`（星耀 60 分钟线当日增量）
     5. reconcile_snapshot  调本机 `GET /api/v1/data-health/compare?sample=N`，把对账 summary 落进状态
 
@@ -29,6 +34,8 @@
     QUANTGPT_SYNC_CMD_<STEP>         用指定命令替代内置命令（第 3/5 步不适用）
     QUANTGPT_SYNC_TIMEOUT            子进程超时秒（默认 1800）
     QUANTGPT_SYNC_HTTP_TIMEOUT       HTTP 超时秒（默认 60）
+    QUANTGPT_SYNC_POLL_INTERVAL      第 3 步触发后的轮询间隔秒（默认 30）
+    QUANTGPT_SYNC_TRIGGER_BUDGET     第 3 步轮询总预算秒（默认 1800；用户确认值）
     QUANTGPT_SYNC_RETRIES            每步尝试次数（默认 3）
     QUANTGPT_SYNC_BACKOFF            退避基数秒（默认 2，指数 2/4）
     QUANTGPT_SYNC_SAMPLE             对账样本数（默认 120）
@@ -85,6 +92,13 @@ DEFAULT_HTTP_TIMEOUT = 60.0
 DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF = 2.0
 DEFAULT_SAMPLE = 120
+DEFAULT_POLL_INTERVAL = 30.0        # T20-D2：触发补跑后的复查间隔
+DEFAULT_TRIGGER_BUDGET = 1800.0    # T20-D2：轮询总预算（用户确认 ③）
+
+#: xingyao_daily 的判定结论（写入 record["verdict"]，供健康页区分口径）。
+VERDICT_CLOCK_COVERED = "clock_covered"    # 实时 settle 时钟口径已覆盖
+VERDICT_DATA_COVERED = "data_covered"      # 存储态数据已覆盖（兜底口径）
+VERDICT_FAILED = "failed"
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _DEFAULT_DATA_ROOT = r"G:/ptrade/data"
@@ -281,7 +295,11 @@ def _xy_rows_new(before: dict, after: dict) -> int | None:
 
 
 def _closed_through(payload: Any) -> int | None:
-    """星耀 /v1/sync/status → data.state.daily.detail.closed_through（yyyymmdd）。"""
+    """存储态口径：星耀 /v1/sync/status → data.state.daily.detail.closed_through（yyyymmdd）。
+
+    注意：这是**上一轮日更跑完时写下的值**（星耀 18:00 日更要 ~19 分钟才更新它），
+    不能用来判定「此刻是否已收盘可落库」。仅作 live_closed_through 的兜底。
+    """
     if not isinstance(payload, Mapping):
         return None
     data = payload.get("data") if isinstance(payload.get("data"), Mapping) else payload
@@ -290,6 +308,28 @@ def _closed_through(payload: Any) -> int | None:
         return None
     detail = daily.get("detail") if isinstance(daily.get("detail"), Mapping) else {}
     return _as_int(detail.get("closed_through") if detail else None)
+
+
+def live_closed_through(payload: Any) -> tuple[int | None, str | None]:
+    """覆盖判定的取值口径（T20-D1）：实时优先，存储态仅兜底。
+
+    优先：``data.settle.closed_through`` —— 星耀 settle_info() 的**实时时钟口径**
+    （periods.closed_through(now, settle_hour)：18:00 前=昨天，18:00 及以后=当天；
+    与星耀内部「只写已收盘」口径一致，周末同样成立）。
+    兜底：``data.state.daily.detail.closed_through`` —— 存储态；仅当 settle 缺失/非法时使用，
+    调用方必须在 record 里标注 source="stored"，让健康页能区分两种口径。
+    """
+    if not isinstance(payload, Mapping):
+        return None, None
+    data = payload.get("data") if isinstance(payload.get("data"), Mapping) else payload
+    if isinstance(data, Mapping):
+        settle = data.get("settle")
+        if isinstance(settle, Mapping):
+            value = _as_int(settle.get("closed_through"))
+            if value is not None:
+                return value, "settle"
+    value = _closed_through(payload)
+    return (value, "stored") if value is not None else (None, None)
 
 
 # ─── 默认执行器（测试用注入的假实现顶替） ─────────────────────────
@@ -358,6 +398,57 @@ def _http_with_retry(ctx: "Ctx", method: str, url: str, record: dict) -> Any:
         if attempt < ctx.attempts:
             _backoff_sleep(ctx, attempt)
     raise StepError(record, f"HTTP {method} 失败: {last}")
+
+
+def _http_once(ctx: "Ctx", method: str, url: str, record: dict) -> Any:
+    """只发一次、绝不重试的 HTTP（T20-D2）。
+
+    POST /v1/sync/run 会真的启动一次日更（单次实测 ~1118s），重试一次就是多触发一次；
+    网络异常同样不重试 —— 触发语义必须幂等。校验响应体的职责在调用方。
+    """
+    record["attempts"] += 1
+    try:
+        return ctx.http(method, url, ctx.http_timeout)
+    except Exception as exc:
+        logger.warning("HTTP %s 失败（触发类请求不重试）: %s", method, url)
+        raise StepError(record, f"HTTP {method} 失败: {exc}") from exc
+
+
+def _wait_until_covered(ctx: "Ctx", record: dict, status_url: str) -> tuple[int, str]:
+    """触发补跑后轮询等待追平（T20-D2）。
+
+    - 每 `ctx.poll_interval` 秒 GET 一次 /v1/sync/status（GET 允许网络层重试）；
+    - 总等待预算 `ctx.trigger_budget` 秒，耗尽即 StepError（错误含预算与最后 closed_through）；
+    - 轮询期间响应 busy / running=true 只说明「外部日更正在跑」→ 继续等，不判失败
+      （星耀自己的 18:00 任务持锁时，我们的 POST 会被 busy 挡下，数据照常写库）。
+    """
+    interval = max(1.0, ctx.poll_interval)
+    budget = max(0.0, ctx.trigger_budget)
+    spent = 0.0
+    polls = 0
+    last_closed: int | None = None
+    last_source: str | None = None
+    while True:
+        polls += 1
+        payload = _http_with_retry(ctx, "GET", status_url, record)
+        closed, source = live_closed_through(payload)
+        record["polls"] = polls
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        if isinstance(data, Mapping) and (data.get("running") or data.get("busy")):
+            record["external_busy"] = True
+        if closed is not None:
+            last_closed, last_source = closed, source
+            record["closed_through"] = closed
+            record["closed_through_source"] = source
+            if closed >= ctx.date_int:
+                return closed, source or "settle"
+        if spent >= budget:
+            raise StepError(record,
+                            f"轮询预算 {budget:.0f}s 用尽（间隔 {interval:.0f}s，共轮询 {polls} 次）："
+                            f"星耀 daily 未覆盖 {ctx.date_compact}，最后 closed_through={last_closed}"
+                            + ("（外部任务持续 busy）" if record.get("external_busy") else ""))
+        ctx.sleep(interval)
+        spent += interval
 
 
 # ─── 各步命令与前提 ────────────────────────────────────────────────
@@ -455,6 +546,7 @@ def _step_mirror(ctx: "Ctx") -> dict:
 
 
 def _step_xingyao_daily(ctx: "Ctx") -> dict:
+    """星耀 daily 覆盖校验（T20）：实时 settle 口径 → 不覆盖才触发一次 → 轮询等待 → verdict。"""
     record = _record(STATUS_SKIPPED)
     base_url = xingyao_base_url()
     if not base_url:
@@ -462,25 +554,43 @@ def _step_xingyao_daily(ctx: "Ctx") -> dict:
         return record
     status_url = f"{base_url}/v1/sync/status"
     payload = _http_with_retry(ctx, "GET", status_url, record)
-    closed = _closed_through(payload)
+    closed, source = live_closed_through(payload)
     if closed is None:
-        raise StepError(record, "星耀 /v1/sync/status 响应缺少 closed_through 字段")
-    triggered = False
-    if closed < ctx.date_int:
-        _http_with_retry(ctx, "POST", f"{base_url}/v1/sync/run?job=daily", record)
-        triggered = True
-        payload = _http_with_retry(ctx, "GET", status_url, record)
-        closed = _closed_through(payload)
-        if closed is None:
-            raise StepError(record, "触发补跑后复查：星耀响应缺少 closed_through 字段")
+        record["verdict"] = VERDICT_FAILED
+        raise StepError(record, "星耀 /v1/sync/status 响应缺少 closed_through 字段"
+                                "（实时 data.settle 与存储态 state.daily.detail 均无可用值）")
     record["closed_through"] = closed
-    record["triggered"] = triggered
-    if closed < ctx.date_int:
-        raise StepError(record, f"星耀 daily 未覆盖 {ctx.date_compact}（closed_through={closed}），"
-                                f"已触发一次 /v1/sync/run?job=daily 仍未追平")
+    record["closed_through_source"] = source
+
+    if closed >= ctx.date_int:
+        record["verdict"] = VERDICT_CLOCK_COVERED if source == "settle" else VERDICT_DATA_COVERED
+        record["status"] = STATUS_OK
+        record["reason"] = (f"星耀 daily 已覆盖 {ctx.date_compact}（closed_through={closed}，"
+                            f"来源：{'实时 settle 时钟口径' if source == 'settle' else '存储态兜底 source=stored'}）")
+        return record
+
+    # 未覆盖 → 恰好一次 POST（_http_once，不重试），再轮询等待追平
+    resp = _http_once(ctx, "POST", f"{base_url}/v1/sync/run?job=daily", record)
+    record["triggered"] = True
+    if isinstance(resp, Mapping) and resp.get("ok") is False:
+        if resp.get("busy"):
+            # 外部（星耀自己的 18:00 日更）持锁在跑：不视为失败，轮询等待它把数据写齐
+            record["triggered_busy"] = True
+            record["external_busy"] = True
+            logger.info("星耀 daily 触发被 busy 挡下（外部日更在跑），转入轮询等待")
+        else:
+            err_obj = resp.get("error") if isinstance(resp, Mapping) else None
+            code = err_obj.get("code") if isinstance(err_obj, Mapping) else ""
+            message = str(err_obj if err_obj is not None else resp)[:200]
+            record["verdict"] = VERDICT_FAILED
+            raise StepError(record, f"触发星耀 daily 补跑被拒（ok=false 且非 busy）: {code or ''} {message}".strip())
+    closed, source = _wait_until_covered(ctx, record, status_url)
+    record["verdict"] = VERDICT_CLOCK_COVERED if source == "settle" else VERDICT_DATA_COVERED
     record["status"] = STATUS_OK
-    record["reason"] = f"星耀 daily 已覆盖 {ctx.date_compact}（closed_through={closed}）" + \
-                       ("（触发一次补跑后追平）" if triggered else "")
+    record["reason"] = (f"星耀 daily 已覆盖 {ctx.date_compact}（closed_through={closed}，"
+                        f"来源：{'实时 settle 时钟口径' if source == 'settle' else '存储态兜底 source=stored'}，"
+                        f"轮询 {record.get('polls', 0)} 次后追平"
+                        + ("，触发时被 busy 挡下（外部日更在跑）" if record.get("triggered_busy") else "") + "）")
     return record
 
 
@@ -556,6 +666,8 @@ class Ctx:
         self.http_timeout = _env_number("QUANTGPT_SYNC_HTTP_TIMEOUT", DEFAULT_HTTP_TIMEOUT)
         self.backoff = _env_number("QUANTGPT_SYNC_BACKOFF", DEFAULT_BACKOFF)
         self.sample = max(1, int(_env_number("QUANTGPT_SYNC_SAMPLE", DEFAULT_SAMPLE)))
+        self.poll_interval = _env_number("QUANTGPT_SYNC_POLL_INTERVAL", DEFAULT_POLL_INTERVAL)
+        self.trigger_budget = _env_number("QUANTGPT_SYNC_TRIGGER_BUDGET", DEFAULT_TRIGGER_BUDGET)
 
 
 def _run_step(name: str, ctx: Ctx) -> dict:
@@ -571,6 +683,8 @@ def _run_step(name: str, ctx: Ctx) -> dict:
     except StepError as exc:
         record = exc.record or _record(STATUS_SKIPPED)
         record["status"] = STATUS_FAILED
+        if name == STEP_XINGYAO_DAILY:
+            record.setdefault("verdict", VERDICT_FAILED)   # 失败必须显式落 verdict（D1/D2）
         record["error"] = exc.message
         if not record.get("reason"):
             record["reason"] = exc.message
