@@ -150,12 +150,48 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 | `list_universes` | 返回可用股票池和基准指数 |
 | `validate_expression` | 验证因子表达式语法 |
 | `run_backtest` | 执行因子回测，生成 HTML 报告 |
-| `score_factor` | 因子综合评分 (0-100, A/B/C/D) |
+| `score_factor` | 因子综合评分 (0-100, A/B/C/D)，**不渲染报告**（要报告用 `run_backtest`） |
+| `run_batch` | 串行跑一批表达式：逐条预检、逐条错误、瞬态重试、可选 ledger/summary |
 | `diagnose_factor` | 诊断因子问题，推荐改进策略 |
 | `run_anti_overfit` | 反过拟合检测 (4 项测试) |
 | `run_rolling_validation` | 滚动验证 (Walk-Forward) |
 | `wq_brain_submit` | 提交因子到 WorldQuant BRAIN |
 | `ask_deepseek` | 调用 DeepSeek LLM 进行研究评审（独立 MCP） |
+
+### 批量研究：`run_batch`
+
+批量研究**只有 MCP 这一条集成面**（没有另外的 CLI 批跑器）。一次调用串行跑完整批：
+
+```jsonc
+// plan_json 是 JSON 数组：元素可以是表达式字符串，也可以是带参数对象（对象参数优先于全局参数）
+run_batch(
+  plan_json = '["rank(pe)", {"expression": "rank(revenue)", "holding_period": 10}]',
+  universe = "hs300", start_date = "2023-01-01", end_date = "2023-06-30",
+  max_items = 50,            // 默认 50，硬上限 500；超限整批不跑
+  include_report = false,    // true 时每条额外渲染 HTML（慢）
+  ledger_path = ".../ledger.jsonl",   // 断点：已 completed 的条目下次直接跳过
+  summary_path = ".../summary.csv",   // 每条一行的汇总
+  retry_transient = 1        // 瞬态错误重试次数；0 = 不重试
+)
+```
+
+返回 `{ok, total, completed, failed, invalid, resumed, items[], ledger_path?, summary_path?, error?, error_code?, retryable?, stage?, details?}`：
+
+- **先预检再提交**：`parse_expression`（local 模式）+ 池/日期/参数不合法的条目标 `status="invalid"`，**不会**提交；
+- 逐条串行执行，一条失败不影响其余；`ok=true` 只在全计划完成时成立；
+- 每条记录：`index / expression / status / task_id / ic / ls_sharpe / score / grade / error / error_code / retryable / attempts`。
+
+### 统一错误语义
+
+所有工具（除 `validate_expression` 的 `OK/ERROR` 文本协议外）失败时返回同一组字段：
+
+```json
+{"error": "<原文案>", "error_code": "validation|data_unavailable|memory|worker_crash|timeout|internal",
+ "retryable": true, "stage": "run_backtest", "details": {"exception_type": "WorkerCrashError"}}
+```
+
+`error` 与旧版逐字相同（老客户端只读这个字段也不受影响）。只有 `memory / worker_crash / timeout` 是瞬态（`retryable=true`）；
+`validation` 与 `data_unavailable` 是确定性失败，重试只是白烧一次进程池——改输入或换数据窗口才有用。
 
 ### 通用参数
 
@@ -188,6 +224,12 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 6. diagnose_factor        → 诊断改进方向
 7. run_anti_overfit       → 检查过拟合风险
 8. run_rolling_validation → 样本外验证
+
+批量研究（推荐）：
+1. list_operators / validate_expression → 生成并预检候选
+2. run_batch(plan_json=..., ledger_path=..., summary_path=...) → 一次跑完整批
+3. 读 items[] 的 error_code 决定下一步（validation 改表达式，data_unavailable 换窗口/池，
+   retryable=true 才重投）
 ```
 
 ### 常用因子表达式
