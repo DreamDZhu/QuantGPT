@@ -733,7 +733,7 @@ curl http://localhost:8003/api/v1/reports/backtest_report_20260321_a1b2c3d4e5f6.
 
 ## MCP Tools
 
-QuantGPT 提供 MCP (Model Context Protocol) 服务，`quantgpt/mcp_server.py` 注册 **16 个工具**。完整参数、返回字段、错误语义与批次用法见 [MCP_GUIDE.md](MCP_GUIDE.md)。
+QuantGPT 提供 MCP (Model Context Protocol) 服务，`quantgpt/mcp_server.py` 注册 **17 个工具**。完整参数、返回字段、错误语义与批次用法见 [MCP_GUIDE.md](MCP_GUIDE.md)。
 
 | 工具 | 说明 |
 |------|------|
@@ -744,6 +744,7 @@ QuantGPT 提供 MCP (Model Context Protocol) 服务，`quantgpt/mcp_server.py` �
 | `score_factor` | 初筛评分 (0-100, A/B/C/D) + `backtest_summary` / `metrics`，**不渲染报告**（`report_status="skipped"`、`score_only=true`） |
 | `run_batch` | 批量研究入口：逐条预检、逐条错误、瞬态重试、默认 `async_report=true` |
 | `diagnose_factor` | 诊断因子失败模式，返回突变策略与定向提示词 |
+| `iterate_factor` | 对已完成任务跑一次自适应迭代（1–10 个候选，返回 `strategy_used`/评分/报告与 `trajectory_summary`） |
 | `run_anti_overfit` | 独立反过拟合检测（4 项测试） |
 | `run_rolling_validation` | Walk-Forward 滚动验证 |
 | `compute_factor_values` | 计算因子截面值（窗口 ≤ 750 天） |

@@ -132,7 +132,7 @@ Windows 写法：`"command": "C:\\项目路径\\QuantGPT\\venv\\Scripts\\python.
 - Claude Desktop (Win)：`%APPDATA%\Claude\claude_desktop_config.json`
 
 HTTP 服务已在跑时，也可以挂到已运行的进程上：`/mcp`（streamable-HTTP）与 `/mcp-sse`（SSE），
-`python -m quantgpt --transport streamable-http --port 8003`。两种形态暴露同一套 **16 个工具**（10 本地 + 6 WQ BRAIN），
+`python -m quantgpt --transport streamable-http --port 8003`。两种形态暴露同一套 **17 个工具**（11 本地 + 6 WQ BRAIN），
 清单与参数见 [MCP_GUIDE.md](MCP_GUIDE.md)。
 
 ---

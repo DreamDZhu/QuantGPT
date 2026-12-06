@@ -1,6 +1,9 @@
-"""Iteration optimization routes and background worker."""
+"""Iteration optimization routes and background worker.
 
-import asyncio
+T39：编排/取数逻辑抽到 :mod:`quantgpt.iteration_service`（与 MCP iterate_factor 共用同一
+服务）；本模块保留 HTTP 契约（202 + 后台线程 + 任务状态机）。
+"""
+
 import logging
 import threading
 import time
@@ -13,12 +16,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .. import iteration_service
 from ..admission import require_admission
 from ..auth import get_current_user
 from ..benchmark_policy import resolve_benchmark
 from ..db import get_db
-from ..iteration import compute_factor_score, generate_iteration_candidates
-from ..market_data import MarketDataFetcher, get_universe
 from ..models import Task as TaskModel
 from ..models import User
 from .eval_profiles import profile_from_task
@@ -52,6 +54,11 @@ class SelectCandidateRequest(BaseModel):
 
 
 def _run_iteration_task(task_id: str, parent_task_id: str, user_id: str, n_candidates: int, direction: str | None = None):
+    """后台线程：调用 :func:`quantgpt.iteration_service.run_iteration` 跑一次迭代。
+
+    T39：取数/父任务加载/引擎编排全部在服务层；这里只剩任务状态机与落库（202 契约不变）。
+    失败文案保持旧口径（父任务/行情不可用），错误经服务层异常映射。
+    """
     task = tasks.get(task_id)
     if not task:
         return
@@ -63,119 +70,56 @@ def _run_iteration_task(task_id: str, parent_task_id: str, user_id: str, n_candi
             pass
 
     try:
-        parent_task = tasks.get(parent_task_id)
-        if parent_task and parent_task.get("status") == "completed":
-            parent_result = parent_task.get("result", {})
-            parent_expression = parent_task.get("expression", "")
-            parent_params = parent_result.get("params", {})
-        else:
-            async def _fetch_parent():
-                from ..db import _get_session_factory
-                factory = _get_session_factory()
-                async with factory() as session:
-                    r = await session.execute(
-                        select(TaskModel).where(TaskModel.id == parent_task_id)
-                    )
-                    return r.scalar_one_or_none()
-
-            db_parent = None
-            _loop = main_loop
-            if _loop and _loop.is_running():
-                future = asyncio.run_coroutine_threadsafe(_fetch_parent(), _loop)
-                try:
-                    db_parent = future.result(timeout=10)
-                except Exception as e:
-                    logger.error(f"[{task_id}] fetch parent from DB failed: {e}")
-
-            if not db_parent or db_parent.status != "completed":
-                task["status"] = "failed"
-                task["error"] = "父任务未完成或不存在"
-                return
-
-            parent_result = db_parent.result or {}
-            parent_expression = db_parent.expression or ""
-            parent_params = parent_result.get("params", {})
-
-        if not parent_expression:
-            task["status"] = "failed"
-            task["error"] = "父任务缺少表达式"
-            return
-
         task["status"] = "iterating"
-        task["expression"] = parent_expression
-
-        stock_codes = get_universe(
-            parent_params.get("universe", "hs300"),
-            date=parent_params.get("start_date", "2023-01-01"),
-        )
-        fetcher = MarketDataFetcher()
-        market_df = fetcher.fetch_stocks(
-            stock_codes,
-            parent_params.get("start_date", "2023-01-01"),
-            parent_params.get("end_date", "2025-12-31"),
-        )
-        if market_df is None or len(market_df) == 0:
-            task["status"] = "failed"
-            task["error"] = "无法获取行情数据"
-            return
-
-        from ..fundamental_data import detect_fundamental_vars, enrich_market_data
-        fund_vars = detect_fundamental_vars(parent_expression)
-        if fund_vars:
-            logger.info(f"[{task_id}] iteration: enriching with fundamentals: {fund_vars}")
-            sd = parent_params.get("start_date", "2023-01-01")
-            ed = parent_params.get("end_date", "2025-12-31")
-            market_df = enrich_market_data(market_df, fund_vars, stock_codes, sd, ed)
-
-        parent_backtest_summary = parent_result.get("backtest_summary", {})
-        parent_report_metrics = parent_result.get("metrics", {})
-        parent_scoring = compute_factor_score(parent_backtest_summary, parent_report_metrics)
-
-        parent_metrics = {
-            "backtest_summary": parent_backtest_summary,
-            "report_metrics": parent_report_metrics,
-        }
 
         def on_progress(done_count, candidate_result):
             task["candidates_done"] = done_count
+            task["candidates"].append(candidate_result)
             if candidate_result.get("status") == "success":
-                task["candidates"].append(candidate_result)
                 report_filename = candidate_result.get("report_filename")
                 if report_filename:
                     try:
                         persist_report_to_db(task_id, user_id, report_filename)
                     except Exception as e:
                         logger.error(f"[{task_id}] report persist error: {e}")
-            else:
-                task["candidates"].append(candidate_result)
 
-        candidates = generate_iteration_candidates(
-            parent_expression=parent_expression,
-            parent_metrics=parent_metrics,
-            parent_score=parent_scoring["score"],
-            parent_grade=parent_scoring["grade"],
-            params=parent_params,
-            market_df=market_df,
+        outcome = iteration_service.run_iteration(
+            parent_task_id=parent_task_id,
             user_id=user_id,
             n_candidates=n_candidates,
-            max_concurrent=50,
-            on_progress=on_progress,
-            task_id=task_id,
             direction=direction,
+            task_id=task_id,
+            on_progress=on_progress,
         )
 
+        parent_meta = outcome["parent_meta"]
+        candidates = outcome["candidates"]
+        task["expression"] = parent_meta["parent_expression"]
         task["candidates"] = candidates
         task["candidates_done"] = len(candidates)
         task["status"] = "iteration_completed"
         task["result"] = {
             "parent_task_id": parent_task_id,
-            "parent_expression": parent_expression,
-            "parent_score": parent_scoring["score"],
-            "parent_grade": parent_scoring["grade"],
+            "parent_expression": parent_meta["parent_expression"],
+            "parent_score": parent_meta["parent_score"],
+            "parent_grade": parent_meta["parent_grade"],
             "candidates": candidates,
+            # T39：跨任务谱系（T40 的输入）——本次迭代的轨迹摘要与有效取数窗口
+            "trajectory_summary": outcome["trajectory_summary"],
+            "iteration_window": {
+                "start_date": parent_meta["start_date"],
+                "end_date": parent_meta["end_date"],
+                "universe": parent_meta["universe"],
+                "benchmark": parent_meta["benchmark"],
+            },
         }
         logger.info(f"[{task_id}] iteration completed: {len(candidates)} candidates")
 
+    except iteration_service.IterationServiceError as e:
+        # 服务层已经把原因归好（not_found/not_completed/missing_expression/data_unavailable）
+        task["status"] = "failed"
+        task["error"] = str(e)
+        logger.error(f"[{task_id}] iteration failed ({e.reason}): {e}")
     except Exception as e:
         logger.error(f"[{task_id}] iteration failed: {traceback.format_exc()}")
         task["status"] = "failed"
@@ -240,6 +184,9 @@ async def iterate_task(
     benchmark_name, benchmark_source = resolve_benchmark(
         parent_params.get("universe"), parent_params.get("benchmark"), parent_profile
     )
+    # T39：取数窗口与迭代服务同一口径（显式日期沿用父任务；缺省 2014-01-01→最新），
+    # params 写全 parent_task_id / n_candidates / direction，谱系可查（T40）。
+    iter_start, iter_end = iteration_service.resolve_iteration_window(parent_params)
     with tasks_lock:
         tasks[iter_task_id] = {
             "task_id": iter_task_id,
@@ -253,6 +200,9 @@ async def iterate_task(
                 "benchmark_source": benchmark_source,
                 "parent_task_id": task_id,
                 "n_candidates": req.n_candidates,
+                "direction": req.direction,
+                "start_date": iter_start,
+                "end_date": iter_end,
             },
             "expression": parent_expression,
             "candidates": [],

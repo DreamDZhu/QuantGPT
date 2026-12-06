@@ -7,12 +7,13 @@ QuantGPT 是 Agent-Driven 的因子研究引擎。核心架构分为六层：Age
 ```
 LLM Agent (Claude Code / Claude Desktop / Codex CLI)
     │
-    ├── MCP Tools (16 个)            ← Agent 的工具箱（真源 quantgpt/mcp_server.py）
+    ├── MCP Tools (17 个)            ← Agent 的工具箱（真源 quantgpt/mcp_server.py）
     │   ├── list_operators / list_universes / validate_expression
     │   ├── run_backtest              ← 全市场分组回测 + 同步报告
     │   ├── score_factor              ← 0-100 初筛评分（score_only=true，报告三态恒 skipped）
     │   ├── run_batch                 ← 批量研究：逐条预检 / 逐条错误 / 瞬态重试 / 断点续跑 / 默认异步报告
     │   ├── diagnose_factor           ← 失败模式诊断
+    │   ├── iterate_factor            ← 已完成任务的三阶段进化迭代（复用 iteration_service）
     │   ├── run_anti_overfit          ← 4 项反过拟合检验
     │   ├── run_rolling_validation    ← Walk-forward 验证
     │   ├── compute_factor_values     ← 因子截面值（≤750 天，预热 260 天）
@@ -143,12 +144,17 @@ MCP 的 `list_universes` 只描述其中 5 个（small_scale/hs300/csi500/csi100
 2. **Meta-Evolution Selector**：自适应策略选择（EXPLOIT / EXPLORE / RECOMBINE / SIMPLIFY）
 3. **Execution**：8 种定向突变 + 高分因子交叉重组
 
+编排层 `iteration_service.py`（T39）把「加载父任务 → 取数（PIT 口径 + 默认 2014-01-01→最新）→
+基准解析 → generate_iteration_candidates → 轨迹摘要」抽成一份服务，HTTP `/tasks/{id}/iterate`
+与 MCP `iterate_factor` 共用；任务 `params` 带 `parent_task_id/n_candidates/direction`、
+`result.trajectory_summary` 可查，为跨任务谱系（T40）留接口。
+
 ### MCP Server (`mcp_server.py`)
 
-**16 个 MCP 工具**（10 本地 + 6 WQ BRAIN），供 Claude Code / Claude Desktop / Codex CLI 直接调用：
+**17 个 MCP 工具**（11 本地 + 6 WQ BRAIN），供 Claude Code / Claude Desktop / Codex CLI 直接调用：
 
 - 元数据与校验：`list_operators` / `list_universes` / `validate_expression`
-- 研究：`run_backtest` / `score_factor` / `run_batch` / `diagnose_factor` / `run_anti_overfit` / `run_rolling_validation` / `compute_factor_values`
+- 研究：`run_backtest` / `score_factor` / `run_batch` / `diagnose_factor` / `iterate_factor` / `run_anti_overfit` / `run_rolling_validation` / `compute_factor_values`
 - WQ BRAIN（可选）：`wq_brain_submit` / `wq_brain_batch_submit` / `wq_brain_submit_by_ids` / `wq_brain_list_alphas` / `wq_brain_check_alphas` / `wq_brain_finalize_submissions`
 
 工具契约的要点（详见 [MCP_GUIDE.md](MCP_GUIDE.md)）：

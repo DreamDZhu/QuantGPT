@@ -22,6 +22,7 @@ Three MCP tools cover the backtest step. They share the same metric pipeline, bu
 | `score_factor` | metrics + backtest_summary + score/grade, **no report** | `score_only=true`, `report_status="skipped"`, no `report_url` | screening only: triage a wide candidate list cheaply |
 | `run_batch` | per-item metrics + score/grade + **async HTML report** (default) | `score_only=false`, `report_status="generating" → "ready"` | candidate batches and the final batch of a round |
 | `run_backtest` | metrics + score/grade + **sync HTML report** | `score_only=false`, `report_status="ready"` | a single factor you are about to keep, review or share |
+| `iterate_factor` | a batch of evolved candidates from a **completed parent task** (three-phase evolution), each candidate with metrics + score/grade + report | `score_only=false`, per-candidate `report_status="ready"` | deepening a direction you already validated: feed completed task ids back into the loop |
 
 Hard rules:
 

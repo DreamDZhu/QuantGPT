@@ -59,8 +59,8 @@ curl http://localhost:8003/api/v1/data-health/summary   # 数据覆盖 + 默认�
 }
 ```
 
-连上后 Agent 看到 16 个工具：`list_operators`、`list_universes`、`validate_expression`、`run_backtest`、
-`score_factor`、`run_batch`、`diagnose_factor`、`run_anti_overfit`、`run_rolling_validation`、
+连上后 Agent 看到 17 个工具：`list_operators`、`list_universes`、`validate_expression`、`run_backtest`、
+`score_factor`、`run_batch`、`diagnose_factor`、`iterate_factor`、`run_anti_overfit`、`run_rolling_validation`、
 `compute_factor_values`、`wq_brain_submit`、`wq_brain_batch_submit`、`wq_brain_submit_by_ids`、
 `wq_brain_list_alphas`、`wq_brain_check_alphas`、`wq_brain_finalize_submissions`。
 参数与返回字段见 [MCP_GUIDE.md](MCP_GUIDE.md)。

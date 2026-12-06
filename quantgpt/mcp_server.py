@@ -8,6 +8,7 @@ Provides tools for Agent-driven backtest workflow:
 - score_factor: Compute composite factor quality score (metrics + backtest_summary,
   no HTML report, result 带 score_only=true，T29/T36)
 - diagnose_factor: Diagnose factor issues and suggest mutations
+- iterate_factor: 对已完成父任务跑一次三阶段进化迭代（T39，复用 iteration_service）
 - run_anti_overfit: Run anti-overfit detection
 - run_rolling_validation: Walk-forward rolling validation
 - run_batch: 串行跑一批表达式（预检 → 逐条回测 → 逐条错误 → 可选 ledger/summary，T29；
@@ -87,7 +88,8 @@ mcp = FastMCP(
     "quantgpt",
     instructions=(
         "QuantGPT — A 股因子回测服务。先用 list_operators 了解可用算子，再用 run_backtest 执行回测。"
-        "可用 score_factor 评分、diagnose_factor 诊断、run_anti_overfit 检测过拟合、run_rolling_validation 滚动验证。"
+        "可用 score_factor 评分、diagnose_factor 诊断、iterate_factor 对已完成任务做自适应迭代、"
+        "run_anti_overfit 检测过拟合、run_rolling_validation 滚动验证。"
         "批量研究用 run_batch（一次调用跑多条表达式，逐条错误、可选 ledger/summary）。"
         "任何工具失败都会返回 {error, error_code, retryable, stage, details}：只有 retryable=true 值得重试。"
     ),
@@ -1675,6 +1677,143 @@ def _batch_item_base(entry: dict) -> dict:
         "error_code": None,
         "retryable": False,
     }
+
+
+@mcp.tool()
+async def iterate_factor(
+    parent_task_id: str,
+    n_candidates: int = 3,
+    direction: str | None = None,
+) -> str:
+    """对已完成父任务跑一次自适应迭代（三阶段进化）。
+
+    TrajectoryAnalyzer → MetaEvolutionSelector → Mutation（8 策略）/ Crossover：生成
+    n_candidates 个新因子表达式，每个候选即时回测、评分并生成 HTML 报告。同步执行：
+    调用返回时直接给出候选结果，不需要轮询任务。
+    取数口径与 HTTP 迭代一致：基本面走本地 PIT，日期缺省 2014-01-01→本地最新数据日
+    （父任务显式日期沿用），股票池按起始日时点取，基准按父任务股票池配对解析。
+
+    Args:
+        parent_task_id: 已完成（status=completed）任务的 id（run_backtest / score_factor / run_batch 产生）
+        n_candidates: 候选数量，1–10（默认 3）
+        direction: 迭代方向提示，如「加入量价信息」「增加低波暴露」（可选）
+
+    Returns:
+        JSON：parent_task_id / parent_expression / parent_score / parent_grade、task_id、
+        candidates[]（expression / strategy_used / status / score / grade / report_url /
+        report_status）、trajectory_summary（best_expression / best_score / strategy_counts）、
+        score_only=false。失败返回统一错误信封；父任务缺失/未完成为 validation +
+        details.reason=not_found/not_completed，行情不可用为 data_unavailable。
+    """
+    from . import iteration_service
+
+    stage = "iterate_factor"
+
+    # 参数校验在最前：越界不建任务、不取数、不投进程池
+    try:
+        n_candidates = iteration_service.validate_n_candidates(n_candidates)
+    except iteration_service.IterationServiceError as e:
+        return error_json(
+            McpToolError(str(e), error_code="validation", stage=stage, details={**e.details, "reason": e.reason}),
+            stage,
+        )
+
+    # 父任务必须是 completed：不存在/未完成都返回 validation，不抛裸异常、不建子任务
+    try:
+        parent = await asyncio.to_thread(iteration_service.load_parent, parent_task_id)
+    except iteration_service.IterationServiceError as e:
+        return error_json(
+            McpToolError(str(e), error_code="validation", stage=stage, details={**e.details, "reason": e.reason}),
+            stage,
+        )
+    parent_expression = parent["expression"]
+    if not parent_expression:
+        return hard_error_json(
+            "父任务缺少表达式", "validation", stage,
+            {"parent_task_id": parent_task_id, "reason": "missing_expression"},
+        )
+
+    # T18c：迭代连续投 N 个候选回测，闸门在建任务之前（不足 → data_unavailable, retryable=true）
+    try:
+        require_admission(channel="mcp")
+    except Exception as e:
+        return error_json(e, stage)
+
+    # T39 谱系：params 写 parent_task_id / n_candidates / direction，result 带 trajectory_summary
+    task_id = await start_mcp_task("iteration", parent_expression, {
+        "parent_task_id": parent_task_id,
+        "n_candidates": n_candidates,
+        "direction": direction,
+    })
+    task = tasks[task_id]  # start_mcp_task 刚写入，必然在内存里
+    task["status"] = "iterating"
+    task["candidates"] = []
+    task["candidates_total"] = n_candidates
+    task["candidates_done"] = 0
+
+    _error_msg = None
+    _result = None
+
+    def on_progress(done_count, candidate_result):
+        task["candidates_done"] = done_count
+
+    try:
+        outcome = await asyncio.to_thread(
+            iteration_service.run_iteration,
+            parent_task_id, _MCP_USER_ID, n_candidates, direction, task_id, on_progress,
+        )
+        parent_meta = outcome["parent_meta"]
+        _result = {
+            "task_id": task_id,
+            "parent_task_id": parent_task_id,
+            "parent_expression": parent_meta["parent_expression"],
+            "parent_score": parent_meta["parent_score"],
+            "parent_grade": parent_meta["parent_grade"],
+            "candidates": outcome["candidates"],
+            "trajectory_summary": outcome["trajectory_summary"],
+            "iteration_window": {
+                "start_date": parent_meta["start_date"],
+                "end_date": parent_meta["end_date"],
+                "universe": parent_meta["universe"],
+                "benchmark": parent_meta["benchmark"],
+                "benchmark_source": parent_meta["benchmark_source"],
+            },
+            # 迭代候选带完整回测与报告：不是「仅评分」（score_only 徽标只认 true）
+            "score_only": False,
+        }
+        return json.dumps(_result, ensure_ascii=False, indent=2, default=str)
+    except iteration_service.NoMarketDataError as e:
+        logger.error(f"Iterate factor data unavailable: {e}")
+        _error_msg = str(e)
+        return error_json(
+            McpToolError(str(e), error_code="data_unavailable", stage=stage, details={**e.details, "reason": e.reason}),
+            stage,
+        )
+    except iteration_service.IterationServiceError as e:
+        logger.error(f"Iterate factor validation failed: {e}")
+        _error_msg = str(e)
+        return error_json(
+            McpToolError(str(e), error_code="validation", stage=stage, details={**e.details, "reason": e.reason}),
+            stage,
+        )
+    except Exception as e:
+        logger.error(f"Iterate factor failed: {traceback.format_exc()}")
+        _error_msg = str(e)
+        return error_json(e, stage)
+    finally:
+        await complete_mcp_task(task_id, _result, _error_msg, parent_expression)
+        if _result is not None:
+            # 与 HTTP 迭代同一终态（task_type=iteration → iteration_completed），
+            # select_candidate / 前端候选面板因此对 MCP 建的任务同样可用。
+            current = tasks.get(task_id)
+            if current is not None:
+                current["status"] = "iteration_completed"
+                current["candidates"] = _result["candidates"]
+                current["candidates_done"] = len(_result["candidates"])
+                try:
+                    await persist_task_to_db_async(task_id, _MCP_USER_ID, current)
+                except Exception as e:
+                    logger.error(f"[{task_id}] persist iteration terminal status error: {e}")
 
 
 async def _run_single_batch_item(

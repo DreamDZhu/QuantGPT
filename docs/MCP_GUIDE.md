@@ -1,6 +1,6 @@
 # QuantGPT MCP 配置指南
 
-QuantGPT 提供标准 MCP (Model Context Protocol) 接口，`quantgpt/mcp_server.py` 注册 **16 个工具**（10 个本地研究工具 + 6 个 WQ BRAIN 工具，后者是可选能力，需要自备 BRAIN 账号）。可通过 Claude Code、Claude Desktop、OpenAI Codex CLI 等 MCP 客户端直接调用。
+QuantGPT 提供标准 MCP (Model Context Protocol) 接口，`quantgpt/mcp_server.py` 注册 **17 个工具**（11 个本地研究工具 + 6 个 WQ BRAIN 工具，后者是可选能力，需要自备 BRAIN 账号）。可通过 Claude Code、Claude Desktop、OpenAI Codex CLI 等 MCP 客户端直接调用。
 
 > 工具名单、参数与默认值以运行中的服务为准：`mcp_server.py` 是唯一真源，本文件按 commit 时的签名逐项对齐。
 
@@ -144,9 +144,9 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 
 ---
 
-## 工具列表（16 个）
+## 工具列表（17 个）
 
-### 本地研究工具（10 个）
+### 本地研究工具（11 个）
 
 | 工具 | 说明 |
 |------|------|
@@ -157,6 +157,7 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 | `score_factor` | 初筛评分 (0-100, A/B/C/D) + 完整 `metrics` / `backtest_summary`，**不渲染报告**（`report_status` 恒 `skipped`、结果带 `score_only=true`） |
 | `run_batch` | 串行跑一批表达式：逐条预检、逐条错误、瞬态重试、**默认异步生成报告**（`async_report=true`）、可选 ledger / summary |
 | `diagnose_factor` | 输入 IC/IR/单调性/评分 → 判定失败模式，返回突变策略与定向 mutation prompt |
+| `iterate_factor` | 对已完成父任务跑一次三阶段进化迭代（Trajectory → Meta 选策略 → 突变/交叉）：`n_candidates`（1–10）个候选即时回测+评分+报告，返回 candidates（含 `strategy_used`/`report_status`）与 `trajectory_summary`（best/strategy_counts）；取数走 PIT，日期缺省 2014-01-01→最新；父任务不存在/未完成返回 `validation` + `details.reason=not_found/not_completed` |
 | `run_anti_overfit` | 反过拟合检测（IC 稳定性 / 子样本压力 / 安慰剂 / 半衰期 4 项） |
 | `run_rolling_validation` | Walk-Forward 滚动验证（默认 3 年训练 / 1 年验证 / 1 年测试，步长 3 个月） |
 | `compute_factor_values` | 计算因子截面值（`{trading_days, data:[{date, values, count}]}`），窗口上限 750 天 |
@@ -173,7 +174,7 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 | `wq_brain_finalize_submissions` | 查询已提交 alpha 的最终 SC 结果（最多 100 个，`ACTIVE` / `SC_FAIL` / `SC_PENDING` / `ERROR`） |
 
 > WQ BRAIN 是一条**可选的外部平台通路**：它不改变本地回测口径，也没有「保证提交通过审核」这类承诺。未配置账号时这些工具返回 `error_code="internal"` + `details.reason="wq_not_configured"`。
-> `ask_deepseek`（`scripts/mcp_deepseek.py`）是**另一个独立 MCP 服务**，用于第二模型交叉评审，不计入上面 16 个工具。
+> `ask_deepseek`（`scripts/mcp_deepseek.py`）是**另一个独立 MCP 服务**，用于第二模型交叉评审，不计入上面 17 个工具。
 
 ### 批量研究：`run_batch`
 

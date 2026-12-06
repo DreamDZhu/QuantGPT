@@ -175,13 +175,14 @@ def valid_universes() -> set[str]:
 
 # ── 1. MCP 工具名单 ──────────────────────────────────────────────────────────
 
-def test_source_registers_16_mcp_tools():
+def test_source_registers_17_mcp_tools():
     tools = mcp_tool_names()
-    assert len(tools) == 16, f"MCP 工具数量变了：{len(tools)} → {tools}"
+    assert len(tools) == 17, f"MCP 工具数量变了：{len(tools)} → {tools}"
     assert "run_batch" in tools and "score_factor" in tools and "compute_factor_values" in tools
+    assert "iterate_factor" in tools  # T39：迭代入口进 MCP
 
 
-def test_docs_declare_sixteen_tools():
+def test_docs_declare_current_tool_count():
     expected = f"{len(mcp_tool_names())} 个"
     for name in ("README.md", "docs/MCP_GUIDE.md", "docs/API_DOC.md", "docs/QUICKSTART.md", "docs/ARCHITECTURE.md"):
         text = _doc(name)

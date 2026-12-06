@@ -39,12 +39,13 @@ The core architecture:
 ```
 LLM Agent (Claude Code / Claude Desktop / Codex CLI)
     │
-    ├── MCP Tools (16 个)          ← Agent 的工具箱（quantgpt/mcp_server.py）
+    ├── MCP Tools (17 个)          ← Agent 的工具箱（quantgpt/mcp_server.py）
     │   ├── list_operators / list_universes / validate_expression
     │   ├── run_backtest           ← 完整回测 + 同步报告
     │   ├── score_factor           ← 初筛评分（0-100，A/B/C/D，不出报告）
     │   ├── run_batch              ← 批量研究：逐条预检 / 断点续跑 / 默认异步报告
     │   ├── diagnose_factor        ← 失败模式诊断
+    │   ├── iterate_factor         ← 已完成任务的自适应迭代（三阶段进化）
     │   ├── run_anti_overfit       ← 4 项反过拟合检验
     │   ├── run_rolling_validation ← Walk-forward 样本外验证
     │   ├── compute_factor_values  ← 因子截面值
@@ -82,7 +83,7 @@ QuantGPT 的模式是：**人类定义目标 → Agent 自治研究 → 人类�
 
 | 能力 | 现状 |
 |:-----|:-----|
-| MCP 工具 | **16 个**（10 本地研究 + 6 WQ BRAIN 可选） |
+| MCP 工具 | **17 个**（11 本地研究 + 6 WQ BRAIN 可选） |
 | 表达式算子 | **76 个算子名**（本地分派 46 个：45 个真正本地可算 + `indneutralize` 仅语法通过；仅 WQ 远程 30 个），14 个 Alpha101 别名，9 列行情，48 个基本面字段 |
 | 批量研究 | MCP `run_batch`：逐条预检、逐条错误、瞬态重试、断点续跑、默认异步报告 |
 | 数据 | 三源（stockdb 镜像为权威源、星耀取基本面/成分、baostock 备用）；每日 18:00 同步编排 + 数据健康端点 |
@@ -344,7 +345,7 @@ TrajectoryAnalyzer → MetaEvolutionSelector → Strategy Execution
 | **Web UI** | Monitoring dashboard | 任务监控、报告查看、因子库管理 |
 
 <details>
-<summary><b>MCP Tools（16 个 = 10 本地 + 6 WQ BRAIN 可选）</b></summary>
+<summary><b>MCP Tools（17 个 = 11 本地 + 6 WQ BRAIN 可选）</b></summary>
 
 | Tool | Description |
 |:-----|:------------|
@@ -355,6 +356,7 @@ TrajectoryAnalyzer → MetaEvolutionSelector → Strategy Execution
 | `score_factor` | 评分（0–100, A/B/C/D）；返回 `backtest_summary`/`metrics`，`score_only=true`、`report_status="skipped"` |
 | `run_batch` | 批量研究：逐条预检、逐条错误、瞬态重试、断点续跑、默认异步报告 |
 | `diagnose_factor` | 失败模式诊断 + 定向突变建议 |
+| `iterate_factor` | 对已完成任务跑一次三阶段进化迭代，返回候选（含 strategy_used/评分/报告）与轨迹摘要 |
 | `run_anti_overfit` | 4 项反过拟合检验 |
 | `run_rolling_validation` | Walk-forward 滚动验证 |
 | `compute_factor_values` | 因子截面值（供下游组合构建 / 外部分析） |
