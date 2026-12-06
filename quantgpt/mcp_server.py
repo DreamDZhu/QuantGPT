@@ -9,6 +9,7 @@ Provides tools for Agent-driven backtest workflow:
   no HTML report, result 带 score_only=true，T29/T36)
 - diagnose_factor: Diagnose factor issues and suggest mutations
 - iterate_factor: 对已完成父任务跑一次三阶段进化迭代（T39，复用 iteration_service）
+- evolve_factors: 一次调用跑完多轮进化（T40，最多 3 轮、预算硬上限、可解释的停止原因、跨轮谱系落盘）
 - run_anti_overfit: Run anti-overfit detection
 - run_rolling_validation: Walk-forward rolling validation
 - run_batch: 串行跑一批表达式（预检 → 逐条回测 → 逐条错误 → 可选 ledger/summary，T29；
@@ -89,6 +90,7 @@ mcp = FastMCP(
     instructions=(
         "QuantGPT — A 股因子回测服务。先用 list_operators 了解可用算子，再用 run_backtest 执行回测。"
         "可用 score_factor 评分、diagnose_factor 诊断、iterate_factor 对已完成任务做自适应迭代、"
+        "evolve_factors 一次调用跑完多轮进化（预算与停止条件由参数控制，返回 stop_reason 与最终最优）、"
         "run_anti_overfit 检测过拟合、run_rolling_validation 滚动验证。"
         "批量研究用 run_batch（一次调用跑多条表达式，逐条错误、可选 ledger/summary）。"
         "任何工具失败都会返回 {error, error_code, retryable, stage, details}：只有 retryable=true 值得重试。"
@@ -1720,7 +1722,7 @@ async def iterate_factor(
 
     # 父任务必须是 completed：不存在/未完成都返回 validation，不抛裸异常、不建子任务
     try:
-        parent = await asyncio.to_thread(iteration_service.load_parent, parent_task_id)
+        parent = await iteration_service.load_parent_async(parent_task_id)
     except iteration_service.IterationServiceError as e:
         return error_json(
             McpToolError(str(e), error_code="validation", stage=stage, details={**e.details, "reason": e.reason}),
@@ -1814,6 +1816,226 @@ async def iterate_factor(
                     await persist_task_to_db_async(task_id, _MCP_USER_ID, current)
                 except Exception as e:
                     logger.error(f"[{task_id}] persist iteration terminal status error: {e}")
+
+
+@mcp.tool()
+async def evolve_factors(
+    parent_task_id: str,
+    rounds: int = 2,
+    candidates_per_round: int = 3,
+    target_score: float = 80.0,
+    direction: str | None = None,
+    max_backtests: int = 12,
+) -> str:
+    """一次调用跑完「多轮进化 → 停止」闭环（T40，第 18 个工具）。
+
+    对同一个因子最多跑 ``rounds`` 轮自适应迭代：第 1 轮从 ``parent_task_id`` 出发，之后每轮从
+    上一轮**最优候选**的表达式/指标/评分继续。行情、日期、股票池、基准与 EvalProfile 只在
+    本次调用里解析一次并复用到每一轮，所以进化前后的分数可比。任一停止条件成立就停：
+    达到 ``target_score``；本轮没有新候选（全部失败或重复）；连续 2 轮提升 < 2 分（停滞）；
+    ``max_backtests`` 用尽；否则跑满请求轮数。每轮建一个 MCP iteration 任务（与
+    ``iterate_factor`` 同一形态），每条候选追加一行到 ``reports/evolution/<evolution_id>/lineage.jsonl``。
+
+    Args:
+        parent_task_id: 起点任务 id。可接两种状态：``completed``（读任务自身结果），或
+            ``iteration_completed``（读它的最优成功候选——用于拿上一次的 ``final_best.task_id`` 续跑）
+        rounds: 进化轮数，1–3（默认 2）
+        candidates_per_round: 每轮候选数，1–5（默认 3）
+        target_score: 达到该分数立即停（默认 80）
+        direction: 迭代方向提示，如「加入量价信息」（可选，逐轮透传）
+        max_backtests: 本次调用的回测次数硬上限，1–20（默认 12；每轮实际候选数 = min(candidates_per_round, 余量)）
+
+    Returns:
+        JSON：evolution_id / rounds_completed / stop_reason / budget{max_backtests,used,remaining} /
+        budget_used / rounds[]（每轮 iteration_task_id、gain、strategy_counts、profile_version）/
+        lineage[]（与 lineage.jsonl 同源）/ final_best{task_id,expression,score,grade,report_url,
+        report_status} / profile_version / score_only=false。失败返回统一错误信封：参数越界与父任务
+        不可用为 validation（details.reason 说明哪一种），行情不可用为 data_unavailable；异常时
+        已完成轮次的 lineage 仍在盘上，details 里给 evolution_id 与 lineage_path。
+    """
+    from . import evolution_service, iteration_service
+
+    stage = "evolve_factors"
+
+    # 1) 参数校验在最前：越界不建任务、不取数、不投进程池
+    try:
+        evolve_params = evolution_service.validate_evolve_params(
+            parent_task_id, rounds, candidates_per_round, target_score, direction, max_backtests,
+        )
+    except evolution_service.EvolutionValidationError as e:
+        return error_json(
+            McpToolError(str(e), error_code="validation", stage=stage, details={**e.details, "reason": e.reason}),
+            stage,
+        )
+
+    # 2) 多轮会连投 candidates × rounds 次回测：闸门在取数之前（与 iterate_factor 同一道）
+    try:
+        require_admission(channel="mcp")
+    except Exception as e:
+        return error_json(e, stage)
+
+    # 3) 起点状态 + 一次性取数 + 一次性口径解析（T40：多轮分数可比的唯一保证）
+    try:
+        initial_state = await iteration_service.load_evolution_parent_async(evolve_params.parent_task_id)
+        market_df, _stock_codes, effective_params = await asyncio.to_thread(
+            iteration_service.prepare_market_data, initial_state["expression"], initial_state["params"],
+        )
+        profile = iteration_service.resolve_profile(effective_params)
+        initial_state = {**initial_state, "profile_version": profile.fingerprint()}
+    except iteration_service.IterationServiceError as e:
+        logger.error(f"Evolve factors parent rejected: {e}")
+        return error_json(
+            McpToolError(str(e), error_code="validation", stage=stage, details={**e.details, "reason": e.reason}),
+            stage,
+        )
+    except Exception as e:
+        logger.error(f"Evolve factors preparation failed: {traceback.format_exc()}")
+        return error_json(e, stage)
+
+    if market_df is None or len(market_df) == 0:
+        return hard_error_json("无法获取行情数据", "data_unavailable", stage, {
+            "parent_task_id": evolve_params.parent_task_id, "reason": "data_unavailable",
+            "universe": effective_params.get("universe"), "start_date": effective_params.get("start_date"),
+            "end_date": effective_params.get("end_date"),
+        })
+
+    frozen_snapshot = effective_params.get("eval_profile")
+    round_payloads: list[dict] = []
+
+    async def run_round(ctx: dict) -> dict:
+        """一轮：建 MCP iteration 任务 → 从当前状态跑引擎 → 完成任务（与 iterate_factor 同形态）。"""
+        state = ctx["state"]
+        n_candidates = ctx["n_candidates"]
+        parent_task_id_of_round = state.get("task_id")
+
+        task_params = {
+            "parent_task_id": parent_task_id_of_round,
+            "evolution_id": ctx["evolution_id"],
+            "evolution_round": ctx["round"],
+            "n_candidates": n_candidates,
+            "direction": evolve_params.direction,
+            "target_score": evolve_params.target_score,
+            "max_backtests": evolve_params.max_backtests,
+            # 本轮实际用的窗口/基准写进 params：跨会话用 final_best.task_id 续跑时照它取数
+            "universe": effective_params.get("universe"),
+            "start_date": effective_params.get("start_date"),
+            "end_date": effective_params.get("end_date"),
+            "benchmark": effective_params.get("benchmark"),
+            "benchmark_source": effective_params.get("benchmark_source"),
+        }
+        if isinstance(frozen_snapshot, dict):
+            task_params["eval_profile"] = frozen_snapshot
+
+        task_id = await start_mcp_task("iteration", state.get("expression"), task_params)
+        task = tasks[task_id]
+        task["status"] = "iterating"
+        task["candidates"] = []
+        task["candidates_total"] = n_candidates
+        task["candidates_done"] = 0
+
+        _result: dict | None = None
+        _error_msg: str | None = None
+
+        def on_progress(done_count, candidate_result):
+            task["candidates_done"] = done_count
+
+        try:
+            outcome = await asyncio.to_thread(
+                iteration_service.run_iteration_from_state,
+                parent_expression=state.get("expression") or "",
+                parent_metrics=state.get("metrics") or {},
+                parent_score=float(state.get("score") or 0),
+                parent_grade=state.get("grade") or "",
+                params=effective_params,
+                market_df=market_df,
+                user_id=_MCP_USER_ID,
+                n_candidates=n_candidates,
+                direction=evolve_params.direction,
+                task_id=task_id,
+                on_progress=on_progress,
+                parent_task_id=parent_task_id_of_round,
+                profile=profile,
+            )
+            parent_meta = outcome["parent_meta"]
+            _result = {
+                "task_id": task_id,
+                "evolution_id": ctx["evolution_id"],
+                "evolution_round": ctx["round"],
+                "parent_task_id": parent_task_id_of_round,
+                "parent_expression": parent_meta["parent_expression"],
+                "parent_score": parent_meta["parent_score"],
+                "parent_grade": parent_meta["parent_grade"],
+                "candidates": outcome["candidates"],
+                "trajectory_summary": outcome["trajectory_summary"],
+                "iteration_window": {
+                    "start_date": parent_meta["start_date"],
+                    "end_date": parent_meta["end_date"],
+                    "universe": parent_meta["universe"],
+                    "benchmark": parent_meta["benchmark"],
+                    "benchmark_source": parent_meta["benchmark_source"],
+                },
+                "profile_version": parent_meta["profile_version"],
+                # 迭代候选带完整回测与报告：不是「仅评分」
+                "score_only": False,
+            }
+            round_payloads.append(_result)
+            return {
+                "iteration_task_id": task_id,
+                "candidates": outcome["candidates"],
+                "candidates_evaluated": len(outcome["candidates"]),
+                "trajectory_summary": outcome["trajectory_summary"],
+                "parent_meta": parent_meta,
+                "payload": _result,
+            }
+        except Exception as e:
+            _error_msg = str(e)
+            raise
+        finally:
+            await complete_mcp_task(task_id, _result, _error_msg, state.get("expression"))
+            if _result is not None:
+                current = tasks.get(task_id)
+                if current is not None:
+                    current["status"] = "iteration_completed"
+                    current["candidates"] = _result["candidates"]
+                    current["candidates_done"] = len(_result["candidates"])
+                    try:
+                        await persist_task_to_db_async(task_id, _MCP_USER_ID, current)
+                    except Exception as e:
+                        logger.error(f"[{task_id}] persist evolution round error: {e}")
+
+    try:
+        result = await evolution_service.run_evolution_loop(
+            params=evolve_params, initial_state=initial_state, run_round=run_round,
+        )
+    except evolution_service.EvolutionInterruptedError as e:
+        cause = e.cause or e
+        reason = getattr(cause, "reason", None)
+        error_code = "data_unavailable" if isinstance(cause, iteration_service.NoMarketDataError) else (
+            "validation" if isinstance(cause, iteration_service.IterationServiceError) else None
+        )
+        details = {
+            "reason": reason or "evolution_interrupted",
+            "evolution_id": e.partial.get("evolution_id"),
+            "rounds_completed": e.partial.get("rounds_completed"),
+            "budget_used": e.partial.get("budget_used"),
+            "budget": e.partial.get("budget"),
+            "lineage_path": e.partial.get("lineage_path"),
+            "final_best": e.partial.get("final_best"),
+        }
+        logger.error(f"Evolve factors interrupted: {traceback.format_exc()}")
+        if error_code is None:
+            return error_json(cause, stage, details)
+        return error_json(McpToolError(str(cause), error_code=error_code, stage=stage, details=details), stage)
+
+    result["profile_version"] = profile.fingerprint()
+    result["iteration_window"] = {
+        "start_date": effective_params.get("start_date"),
+        "end_date": effective_params.get("end_date"),
+        "universe": effective_params.get("universe"),
+        "benchmark": effective_params.get("benchmark"),
+        "benchmark_source": effective_params.get("benchmark_source"),
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2, default=str)
 
 
 async def _run_single_batch_item(

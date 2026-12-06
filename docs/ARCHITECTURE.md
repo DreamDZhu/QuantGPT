@@ -7,7 +7,7 @@ QuantGPT 是 Agent-Driven 的因子研究引擎。核心架构分为六层：Age
 ```
 LLM Agent (Claude Code / Claude Desktop / Codex CLI)
     │
-    ├── MCP Tools (17 个)            ← Agent 的工具箱（真源 quantgpt/mcp_server.py）
+    ├── MCP Tools (18 个)            ← Agent 的工具箱（真源 quantgpt/mcp_server.py）
     │   ├── list_operators / list_universes / validate_expression
     │   ├── run_backtest              ← 全市场分组回测 + 同步报告
     │   ├── score_factor              ← 0-100 初筛评分（score_only=true，报告三态恒 skipped）
@@ -17,6 +17,7 @@ LLM Agent (Claude Code / Claude Desktop / Codex CLI)
     │   ├── run_anti_overfit          ← 4 项反过拟合检验
     │   ├── run_rolling_validation    ← Walk-forward 验证
     │   ├── compute_factor_values     ← 因子截面值（≤750 天，预热 260 天）
+    │   ├── evolve_factors            ← 多轮自动进化（复用 iteration_service + evolution_service）
     │   ├── wq_brain_submit           ← WQ BRAIN 单因子提交
     │   ├── wq_brain_batch_submit     ← 批量参数扫描提交（≤36 组合）
     │   ├── wq_brain_submit_by_ids    ← 按 ID 提交
@@ -147,14 +148,27 @@ MCP 的 `list_universes` 只描述其中 5 个（small_scale/hs300/csi500/csi100
 编排层 `iteration_service.py`（T39）把「加载父任务 → 取数（PIT 口径 + 默认 2014-01-01→最新）→
 基准解析 → generate_iteration_candidates → 轨迹摘要」抽成一份服务，HTTP `/tasks/{id}/iterate`
 与 MCP `iterate_factor` 共用；任务 `params` 带 `parent_task_id/n_candidates/direction`、
-`result.trajectory_summary` 可查，为跨任务谱系（T40）留接口。
+`result.trajectory_summary` 可查。
+
+T40 在同一层补了两件事：
+
+- **口径一致**：`run_iteration` 从父任务 `params.eval_profile` 解析冻结 `EvalProfile`，一路传到
+  `generate_iteration_candidates` → `_evaluate_candidate` → `compute_factor_score`；候选结果带
+  `profile_version`，进化前后的分数落在同一把尺上（没有快照的旧任务仍是 `DEFAULT_PROFILE`）。
+- **多轮状态接口**：`run_iteration_from_state(...)` 从「表达式 + 指标 + 分数 + 参数 + 行情」继续跑一轮
+  （不读父任务、不重复取数）；`load_evolution_parent(...)` 把 `completed` 或 `iteration_completed`
+  任务整形成可续跑的状态（后者读它的最优成功候选）。
+
+`evolution_service.py`（T40）只做「继续还是停」：参数与预算校验、`decide_stop` 停止判定、
+`BudgetLedger` 硬上限，以及 `reports/evolution/<evolution_id>/lineage.jsonl` 的逐行原子追加与读回。
+它不取行情、不投进程池、不碰 LLM——每一轮由 MCP `evolve_factors` 注入。
 
 ### MCP Server (`mcp_server.py`)
 
-**17 个 MCP 工具**（11 本地 + 6 WQ BRAIN），供 Claude Code / Claude Desktop / Codex CLI 直接调用：
+**18 个 MCP 工具**（12 本地 + 6 WQ BRAIN），供 Claude Code / Claude Desktop / Codex CLI 直接调用：
 
 - 元数据与校验：`list_operators` / `list_universes` / `validate_expression`
-- 研究：`run_backtest` / `score_factor` / `run_batch` / `diagnose_factor` / `iterate_factor` / `run_anti_overfit` / `run_rolling_validation` / `compute_factor_values`
+- 研究：`run_backtest` / `score_factor` / `run_batch` / `diagnose_factor` / `iterate_factor` / `evolve_factors` / `run_anti_overfit` / `run_rolling_validation` / `compute_factor_values`
 - WQ BRAIN（可选）：`wq_brain_submit` / `wq_brain_batch_submit` / `wq_brain_submit_by_ids` / `wq_brain_list_alphas` / `wq_brain_check_alphas` / `wq_brain_finalize_submissions`
 
 工具契约的要点（详见 [MCP_GUIDE.md](MCP_GUIDE.md)）：
@@ -162,6 +176,9 @@ MCP 的 `list_universes` 只描述其中 5 个（small_scale/hs300/csi500/csi100
 - 入口：stdio（`python -m quantgpt`）、HTTP `/mcp`、`/mcp-sse`
 - `run_batch` 是批量研究的集成面：逐条预检（非法项 `status="invalid"`，不提交）、逐条 `error_code`、瞬态错误自动重试 1 次、`ledger_path` 断点续跑、`async_report` 默认 `true`
 - `score_factor` 只评分：返回 `score`/`grade`/`backtest_summary`/`metrics` 与 `score_only=true`、`report_status="skipped"`（`report_note` 说明原因）
+- `evolve_factors`（T40）做多轮进化：`rounds` 1–3 × `candidates_per_round` 1–5、`max_backtests` 1–20 硬预算；
+  停止原因只有 `target_reached` / `no_new_candidates` / `plateau` / `budget_exhausted` / `rounds_exhausted` / `error`；
+  每轮一个 `task_type=iteration` 任务，谱系逐行写 `reports/evolution/<evolution_id>/lineage.jsonl`
 - 错误统一走信封 `{error, error_code, retryable, stage, details}`，`error_code ∈ {validation, data_unavailable, memory, worker_crash, timeout, internal}`；只有后三类 `retryable=true`
 
 ### Evaluation Profile（`eval_profile.py`）

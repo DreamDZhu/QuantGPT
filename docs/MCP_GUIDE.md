@@ -1,6 +1,6 @@
 # QuantGPT MCP 配置指南
 
-QuantGPT 提供标准 MCP (Model Context Protocol) 接口，`quantgpt/mcp_server.py` 注册 **17 个工具**（11 个本地研究工具 + 6 个 WQ BRAIN 工具，后者是可选能力，需要自备 BRAIN 账号）。可通过 Claude Code、Claude Desktop、OpenAI Codex CLI 等 MCP 客户端直接调用。
+QuantGPT 提供标准 MCP (Model Context Protocol) 接口，`quantgpt/mcp_server.py` 注册 **18 个工具**（12 个本地研究工具 + 6 个 WQ BRAIN 工具，后者是可选能力，需要自备 BRAIN 账号）。可通过 Claude Code、Claude Desktop、OpenAI Codex CLI 等 MCP 客户端直接调用。
 
 > 工具名单、参数与默认值以运行中的服务为准：`mcp_server.py` 是唯一真源，本文件按 commit 时的签名逐项对齐。
 
@@ -144,9 +144,9 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 
 ---
 
-## 工具列表（17 个）
+## 工具列表（18 个）
 
-### 本地研究工具（11 个）
+### 本地研究工具（12 个）
 
 | 工具 | 说明 |
 |------|------|
@@ -158,6 +158,7 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 | `run_batch` | 串行跑一批表达式：逐条预检、逐条错误、瞬态重试、**默认异步生成报告**（`async_report=true`）、可选 ledger / summary |
 | `diagnose_factor` | 输入 IC/IR/单调性/评分 → 判定失败模式，返回突变策略与定向 mutation prompt |
 | `iterate_factor` | 对已完成父任务跑一次三阶段进化迭代（Trajectory → Meta 选策略 → 突变/交叉）：`n_candidates`（1–10）个候选即时回测+评分+报告，返回 candidates（含 `strategy_used`/`report_status`）与 `trajectory_summary`（best/strategy_counts）；取数走 PIT，日期缺省 2014-01-01→最新；父任务不存在/未完成返回 `validation` + `details.reason=not_found/not_completed` |
+| `evolve_factors` | 一次调用跑完「多轮进化 → 停止」：`rounds`（1–3）× `candidates_per_round`（1–5）、`max_backtests`（1–20，回测次数硬上限）、`target_score`（达到即停）。起点可以是 `completed` 任务，也可以是上一次返回的 `final_best.task_id`（`iteration_completed`）。返回 `evolution_id` / `rounds_completed` / `stop_reason` / `budget` / `final_best` / `lineage`，并把每条候选逐行写进 `reports/evolution/<evolution_id>/lineage.jsonl` |
 | `run_anti_overfit` | 反过拟合检测（IC 稳定性 / 子样本压力 / 安慰剂 / 半衰期 4 项） |
 | `run_rolling_validation` | Walk-Forward 滚动验证（默认 3 年训练 / 1 年验证 / 1 年测试，步长 3 个月） |
 | `compute_factor_values` | 计算因子截面值（`{trading_days, data:[{date, values, count}]}`），窗口上限 750 天 |
@@ -174,7 +175,7 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 | `wq_brain_finalize_submissions` | 查询已提交 alpha 的最终 SC 结果（最多 100 个，`ACTIVE` / `SC_FAIL` / `SC_PENDING` / `ERROR`） |
 
 > WQ BRAIN 是一条**可选的外部平台通路**：它不改变本地回测口径，也没有「保证提交通过审核」这类承诺。未配置账号时这些工具返回 `error_code="internal"` + `details.reason="wq_not_configured"`。
-> `ask_deepseek`（`scripts/mcp_deepseek.py`）是**另一个独立 MCP 服务**，用于第二模型交叉评审，不计入上面 17 个工具。
+> `ask_deepseek`（`scripts/mcp_deepseek.py`）是**另一个独立 MCP 服务**，用于第二模型交叉评审，不计入上面 18 个工具。
 
 ### 批量研究：`run_batch`
 
@@ -203,6 +204,46 @@ run_batch(
 - 每条记录：`index / expression / status / task_id / ic / ls_sharpe / score / grade / report_status / report_url / error / error_code / retryable / attempts`；
 - 每条任务都会落库（与 HTTP 任务面同一张表），`result` 带 `backtest_summary / metrics / scoring / interpretation.rating / report_status / report_url / score_only=false`；
 - `items[].report_status` 只是交付那一刻的状态（默认是 `generating`）：最终状态读任务详情 `GET /api/v1/tasks/{task_id}`。
+
+### 多轮进化：`evolve_factors`（一次调用跑完「进化 → 停止」）
+
+`iterate_factor` 一次只走一轮；`evolve_factors` 把「第 1 轮 → 取最优候选 → 第 2 轮 …」拼成一次调用，
+并在目标 / 预算 / 停滞时自己停下。引擎还是同一套三阶段进化，这里只多了轮次循环、预算账本与跨轮谱系。
+
+```jsonc
+evolve_factors(
+  parent_task_id = "68ac0080954a",   // completed 任务，或上一次返回的 final_best.task_id
+  rounds = 2,                        // 1–3
+  candidates_per_round = 3,          // 1–5
+  target_score = 80.0,               // 最优分达到就停
+  direction = "加入量价信息",         // 可选，逐轮透传
+  max_backtests = 12                 // 1–20：本次调用的回测次数硬上限
+)
+```
+
+返回 `{evolution_id, rounds_completed, stop_reason, budget{max_backtests, used, remaining}, budget_used,
+rounds[], lineage[], lineage_path, final_best{task_id, expression, score, grade, report_url, report_status},
+profile_version, score_only=false}`：
+
+| `stop_reason` | 什么时候报它（优先级从上到下） |
+|---|---|
+| `target_reached` | 最优分 ≥ `target_score`（达标优先于其它条件） |
+| `no_new_candidates` | 本轮候选全部失败，或全部与已出现过的表达式重复 |
+| `plateau` | 连续 2 轮提升 < 2 分（还在涨就不会报） |
+| `budget_exhausted` | `max_backtests` 用尽（每轮实际候选数 = `min(candidates_per_round, 剩余额度)`） |
+| `rounds_exhausted` | 跑满请求的 `rounds` |
+| `error` | 某一轮抛异常：已完成轮次的谱系仍在盘上，工具返回错误信封 + `details.evolution_id / lineage_path` |
+
+- **每轮一个 iteration 任务**：`task_type="iteration"`，`params` 带 `evolution_id / evolution_round / parent_task_id`
+  与本轮窗口与口径，终态 `iteration_completed`；任务详情、`select_candidate`、报告链接对它们同样可用；
+- **跨轮谱系**：`reports/evolution/<evolution_id>/lineage.jsonl` 每条候选一行（`round / parent_task_id /
+  iteration_task_id / candidate_index / expression / strategy_used / score / grade / report_url / stop_reason`），
+  逐行原子追加、坏行读回时跳过；工具返回的 `lineage[]` 与文件同源。拿 `final_best.task_id` 再调一次
+  就能跨会话续跑（`evolve_factors` 显式接受 `iteration_completed` 作为父任务，读的是它的最优成功候选）；
+- **可比性**：一次调用只取一次行情、只解析一次口径（父任务 `params.eval_profile` 里冻结的那把尺），
+  后续每一轮复用同一个行情 / 参数 / EvalProfile，返回里的 `profile_version` 就是它的指纹；
+  换了口径或窗口请重新起一次调用，不要拿旧分数比较；
+- 取数口径与 `iterate_factor` 完全一致（基本面走本地 PIT、缺省 2014-01-01→最新、显式日期不被覆盖）。
 
 ### 快速评分：`score_factor`（仅评分，只用于初筛）
 

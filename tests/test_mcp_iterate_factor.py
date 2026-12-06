@@ -111,7 +111,10 @@ async def test_iterate_factor_rejects_out_of_range_candidates(bad_n, no_db):
 
 @pytest.mark.asyncio
 async def test_iterate_factor_missing_parent_returns_not_found(no_db, monkeypatch):
-    monkeypatch.setattr(iteration_service, "_load_parent_row", lambda tid, uid: None)
+    async def _no_row(tid, uid):
+        return None
+
+    monkeypatch.setattr(iteration_service, "_fetch_parent_row", _no_row)
     payload = json.loads(await mcp_server.iterate_factor("ghost0000000"))
     assert payload["error_code"] == "validation"
     assert payload["details"]["reason"] == "not_found"

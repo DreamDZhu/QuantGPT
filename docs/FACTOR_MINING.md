@@ -23,6 +23,7 @@ Three MCP tools cover the backtest step. They share the same metric pipeline, bu
 | `run_batch` | per-item metrics + score/grade + **async HTML report** (default) | `score_only=false`, `report_status="generating" → "ready"` | candidate batches and the final batch of a round |
 | `run_backtest` | metrics + score/grade + **sync HTML report** | `score_only=false`, `report_status="ready"` | a single factor you are about to keep, review or share |
 | `iterate_factor` | a batch of evolved candidates from a **completed parent task** (three-phase evolution), each candidate with metrics + score/grade + report | `score_only=false`, per-candidate `report_status="ready"` | deepening a direction you already validated: feed completed task ids back into the loop |
+| `evolve_factors` | up to 3 rounds of evolution in **one** call: each round's best candidate becomes the next round's parent; returns `rounds_completed` / `stop_reason` / `final_best` / `lineage` | `score_only=false`, per-candidate `report_status="ready"` | deepening one factor automatically when a screening batch came back weak or a direction stopped improving — see [When To Call `evolve_factors`](#when-to-call-evolve_factors何时调用-evolve_factors) |
 
 Hard rules:
 
@@ -31,8 +32,33 @@ Hard rules:
 3. **Never set `async_report=false` for a batch that needs reports.** That is the only setting that turns a batch's reports off (`report_status="skipped"`) and it is a deliberate speed trade-off for throwaway runs — the metrics and scores are still complete, but there is nothing to read.
 4. Report state is exactly three-valued for `run_batch`: `include_report=true` → synchronous (`ready` at delivery); `async_report=true` (default) → `generating` at delivery, then `ready` in the task record (or `failed`, which never changes the task status); `async_report=false` → `skipped`. Field semantics and the full return schema are in [MCP_GUIDE.md](./MCP_GUIDE.md).
 
----
+### When To Call `evolve_factors`（何时调用 `evolve_factors`）
 
+`evolve_factors` is an **explicit** call. Nothing triggers it implicitly — `run_batch` never deepens a factor by itself,
+because an implicit LLM round would spend model budget the agent did not ask for. Call it when one of these holds:
+
+| Trigger | The observable condition | Call shape |
+|---------|--------------------------|------------|
+| Screening came back weak | the best score of a screening batch is **below 60**, or the batch produced **no B/A** factor | `evolve_factors(parent_task_id="<best task of the batch>", rounds=2, candidates_per_round=3, target_score=80)` |
+| A direction stopped improving | **2 consecutive rounds** where the best score gained **less than 2 points** | call it on the current best task id; when it returns `stop_reason="plateau"`, stop deepening that direction and write the finding to `knowledge/failures/` |
+| One factor deserves deeper work | you already keep a completed task and want variants of it | `evolve_factors(parent_task_id=..., direction="加入量价信息")` |
+| Continuing a chain from an earlier session | you have a `final_best.task_id` from a previous run | `evolve_factors(parent_task_id="<that id>", rounds=1, candidates_per_round=1)` — `iteration_completed` is an accepted parent state (it reads that task's best successful candidate) |
+
+Budget discipline — the tool enforces the ceilings, you choose them:
+
+- Default budget **2 rounds × 3 candidates**, hard ceiling **12 backtests** (`max_backtests`, 1–20). It stops at the
+  budget and says `stop_reason="budget_exhausted"`; it never retries past it.
+- `target_score` (default 80) stops the run the moment the best candidate reaches it — set it to the bar you actually need.
+- A round that produces no new candidate (all failed, or all duplicates of expressions already seen) stops immediately
+  with `no_new_candidates`; running out of requested rounds reports `rounds_exhausted`.
+- **Same ruler, same window**: one call resolves market data, date range, universe, benchmark and the frozen
+  `EvalProfile` **once** and reuses them for every round — scores inside one call are comparable, scores across two
+  calls or two profiles are not. Re-run in a single call instead of comparing across calls.
+- Every candidate lands in `reports/evolution/<evolution_id>/lineage.jsonl` (`round`, `parent_task_id`,
+  `iteration_task_id`, `candidate_index`, `expression`, `strategy_used`, `score`, `grade`, `report_url`, `stop_reason`).
+  Phase 3 analysis and Phase 4 notes read that file and the per-round task records — not your memory of the tool output.
+
+---
 
 ## Research Loop (6 Phases)
 
@@ -146,6 +172,11 @@ Stop conditions (any one triggers stop):
 2. Time limit reached
 3. Convergence: N consecutive rounds with no improvement (default: 5)
 4. All directions exhausted + 2 rounds of auto-generated directions explored
+
+For a single factor you are deepening, `evolve_factors` applies the same discipline inside one call and tells you which
+one fired (`stop_reason`: `target_reached` / `plateau` / `no_new_candidates` / `budget_exhausted` / `rounds_exhausted`).
+Write the returned `lineage_path` into the research note — the next round starts from `final_best.task_id`, not from
+a task id you remember.
 
 ### Phase 6: Summary Report
 

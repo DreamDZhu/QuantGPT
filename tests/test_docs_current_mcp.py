@@ -5,6 +5,7 @@
 
 真源（只读，不改）：
 - `quantgpt/mcp_server.py`            —— MCP 工具名单、参数默认值
+- `quantgpt/evolution_service.py`     —— 多轮进化的参数边界与 stop_reason 词表（T40）
 - `quantgpt/expression_parser.py`     —— 算子集合（本地可计算 / 仅 WQ 远程 / 别名）
 - `quantgpt/schemas.py`               —— 研究日期下限、股票池与基准合法值
 - `quantgpt/fundamental_history.py`   —— PIT 指标清单（32 个）
@@ -175,11 +176,43 @@ def valid_universes() -> set[str]:
 
 # ── 1. MCP 工具名单 ──────────────────────────────────────────────────────────
 
-def test_source_registers_17_mcp_tools():
+def test_source_registers_18_mcp_tools():
     tools = mcp_tool_names()
-    assert len(tools) == 17, f"MCP 工具数量变了：{len(tools)} → {tools}"
+    assert len(tools) == 18, f"MCP 工具数量变了：{len(tools)} → {tools}"
     assert "run_batch" in tools and "score_factor" in tools and "compute_factor_values" in tools
     assert "iterate_factor" in tools  # T39：迭代入口进 MCP
+    assert "evolve_factors" in tools  # T40：多轮进化进 MCP
+
+
+def test_evolve_factors_defaults_and_bounds_are_documented():
+    """工具默认值与边界只有一份真源（evolution_service），文档写的数必须与它一致。"""
+    import quantgpt.evolution_service as ev
+
+    assert _int_default("evolve_factors", "rounds") == ev.ROUNDS_MAX - 1
+    assert _int_default("evolve_factors", "candidates_per_round") == 3
+    assert _int_default("evolve_factors", "max_backtests") == 12
+    target = mcp_tool_defaults("evolve_factors")["target_score"]
+    assert isinstance(target, ast.Constant) and target.value == 80.0
+    assert (ev.ROUNDS_MIN, ev.ROUNDS_MAX) == (1, 3)
+    assert (ev.CANDIDATES_MIN, ev.CANDIDATES_MAX) == (1, 5)
+    assert (ev.MAX_BACKTESTS_MIN, ev.MAX_BACKTESTS_MAX) == (1, 20)
+
+    for name in ("docs/MCP_GUIDE.md", "docs/API_DOC.md", "docs/FACTOR_MINING.md"):
+        text = _doc(name)
+        assert "evolve_factors" in text, f"{name} 缺 evolve_factors"
+        for param in ("rounds", "candidates_per_round", "max_backtests", "target_score"):
+            assert param in text, f"{name} 没写 evolve_factors 的 {param}"
+        assert "lineage" in text, f"{name} 没写 evolve_factors 的跨轮谱系"
+    guide = _doc("docs/MCP_GUIDE.md")
+    for bound in ("1–3", "1–5", "1–20"):
+        assert bound in guide, f"MCP_GUIDE 没写参数边界 {bound}"
+    for reason in ("target_reached", "no_new_candidates", "plateau", "budget_exhausted", "rounds_exhausted"):
+        assert reason in guide, f"MCP_GUIDE 缺停止原因 {reason}"
+    mining = _doc("docs/FACTOR_MINING.md")
+    assert "lineage.jsonl" in mining, "FACTOR_MINING 没写谱系文件"
+    assert set(ev.STOP_REASONS) == {
+        "target_reached", "no_new_candidates", "plateau", "budget_exhausted", "rounds_exhausted", "error",
+    }  # 词表只有这六个；文档与实现必须同时改
 
 
 def test_docs_declare_current_tool_count():

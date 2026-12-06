@@ -17,6 +17,16 @@ crossover）原样调用，本模块只做编排与取数口径。
 谱系（T40 的输入）：任务 ``params`` 带 ``parent_task_id / n_candidates / direction``，
 ``result`` 带 ``parent_*`` 与 ``trajectory_summary``（best_expression / best_score /
 strategy_counts），跨任务的父子与策略统计因此可查。
+
+T40 补的两件事：
+
+- **口径一致**：父评分与候选评分都用父任务 ``params.eval_profile`` 里冻结的
+  :class:`~quantgpt.eval_profile.EvalProfile`（无快照的旧任务仍是 ``DEFAULT_PROFILE``，
+  行为不变），候选结果带 ``profile_version``，进化前后的分数因此可比；
+- **多轮状态接口**：:func:`run_iteration_from_state` 从「表达式 + 指标 + 分数 + 参数 + 行情」
+  继续跑一轮（不读父任务、不重复取数），:func:`load_evolution_parent` 把
+  ``completed`` 或 ``iteration_completed`` 任务整形成可续跑的状态 —— ``evolve_factors``
+  的多轮循环与跨会话续跑都建立在这两个接口上。
 """
 
 from __future__ import annotations
@@ -77,6 +87,17 @@ class NoMarketDataError(IterationServiceError):
     reason = "data_unavailable"
 
 
+class NoUsableCandidateError(IterationServiceError):
+    """T40：把「上一轮迭代任务」当父任务时，它没有任何可进化的成功候选。"""
+
+    reason = "no_usable_candidate"
+
+
+#: T40：evolve_factors 能接的父任务状态。``iteration_completed`` 是**显式列出**的合法父态
+#: （它不是 completed，被这样接住时读的是它的最优候选），不是把两种状态混为一谈。
+ITERATION_PARENT_STATUSES: tuple[str, ...] = ("completed", "iteration_completed")
+
+
 # ---- 参数校验 ---------------------------------------------------------------
 
 def validate_n_candidates(n_candidates: Any) -> int:
@@ -106,69 +127,85 @@ def _parent_from_memory(task: dict) -> dict:
     }
 
 
-def _load_parent_row(parent_task_id: str, user_id: str | None) -> dict | None:
-    """从 DB 读父任务行（测试接缝：单测直接 monkeypatch 本函数）。
-
-    从任意线程安全调用：主事件循环活着就走 ``run_coroutine_threadsafe``（与旧路由一致），
-    否则自己开一个临时 loop。
-    """
+async def _fetch_parent_row(parent_task_id: str, user_id: str | None) -> dict | None:
+    """在当前事件循环里读父任务行（测试接缝：单测直接 monkeypatch 本函数）。"""
     from sqlalchemy import select
 
     from .db import _get_session_factory
     from .models import Task as TaskModel
 
-    async def _fetch() -> dict | None:
-        factory = _get_session_factory()
-        async with factory() as session:
-            stmt = select(TaskModel).where(TaskModel.id == parent_task_id)
-            if user_id:
-                stmt = stmt.where(TaskModel.user_id == user_id)
-            row = (await session.execute(stmt)).scalar_one_or_none()
-            if row is None:
-                return None
-            result = row.result or {}
-            return {
-                "task_id": row.id,
-                "user_id": str(row.user_id),
-                "status": row.status,
-                "expression": row.expression or "",
-                "result": result,
-                "params": dict(result.get("params") or {}),
-            }
+    factory = _get_session_factory()
+    async with factory() as session:
+        stmt = select(TaskModel).where(TaskModel.id == parent_task_id)
+        if user_id:
+            stmt = stmt.where(TaskModel.user_id == user_id)
+        row = (await session.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            return None
+        result = row.result or {}
+        return {
+            "task_id": row.id,
+            "user_id": str(row.user_id),
+            "status": row.status,
+            "expression": row.expression or "",
+            "result": result,
+            "params": dict(result.get("params") or {}),
+            # T40：任务自身的 params（HTTP/MCP 迭代任务把窗口与口径写在这里）
+            "task_params": dict(row.params or {}),
+            "candidates": (result.get("candidates") or []),
+        }
 
+
+def _load_parent_row(parent_task_id: str, user_id: str | None) -> dict | None:
+    """同步入口（HTTP 后台线程 / 脚本）：把 :func:`_fetch_parent_row` 投到主循环或临时 loop。
+
+    MCP 工具请走 :func:`load_parent_async` / :func:`load_evolution_parent_async`：
+    它们本来就在事件循环里，跨 loop 投协程会撞上「Future attached to a different loop」。
+    """
     loop = main_loop
     if loop is not None and loop.is_running():
-        future = asyncio.run_coroutine_threadsafe(_fetch(), loop)
+        future = asyncio.run_coroutine_threadsafe(_fetch_parent_row(parent_task_id, user_id), loop)
         try:
             return future.result(timeout=10)
         except Exception as e:
             logger.error(f"[iteration_service] fetch parent {parent_task_id} from DB failed: {e}")
             return None
-    return asyncio.run(_fetch())
+    return asyncio.run(_fetch_parent_row(parent_task_id, user_id))
 
 
-def load_parent(parent_task_id: str, user_id: str | None = None) -> dict:
-    """读父任务：先内存（服务重启前跑过的任务），后 DB；校验 completed。
 
-    ``user_id`` 只用于 DB 查询的归属过滤；HTTP 面在路由入口已经校验过归属，
-    后台线程与 MCP 都不需要再过滤（与旧 ``_run_iteration_task`` 行为一致）。
-    """
-    task = tasks.get(parent_task_id)
-    if task is not None:
-        parent = _parent_from_memory(task)
-    else:
-        parent = _load_parent_row(parent_task_id, user_id)
-        if parent is None:
-            raise ParentTaskNotFoundError(
-                "父任务未完成或不存在",
-                details={"parent_task_id": parent_task_id, "reason": "not_found"},
-            )
+def _checked_parent(parent: dict | None, parent_task_id: str) -> dict:
+    if parent is None:
+        raise ParentTaskNotFoundError(
+            "父任务未完成或不存在",
+            details={"parent_task_id": parent_task_id, "reason": "not_found"},
+        )
     if parent.get("status") != "completed":
         raise ParentTaskNotCompletedError(
             "父任务未完成或不存在",
             details={"parent_task_id": parent_task_id, "status": parent.get("status"), "reason": "not_completed"},
         )
     return parent
+
+
+def load_parent(parent_task_id: str, user_id: str | None = None) -> dict:
+    """读父任务（同步入口）：先内存（服务重启前跑过的任务），后 DB；校验 completed。
+
+    ``user_id`` 只用于 DB 查询的归属过滤；HTTP 面在路由入口已经校验过归属，
+    后台线程与 MCP 都不需要再过滤（与旧 ``_run_iteration_task`` 行为一致）。
+    """
+    task = tasks.get(parent_task_id)
+    if task is not None:
+        return _checked_parent(_parent_from_memory(task), parent_task_id)
+    return _checked_parent(_load_parent_row(parent_task_id, user_id), parent_task_id)
+
+
+async def load_parent_async(parent_task_id: str, user_id: str | None = None) -> dict:
+    """:func:`load_parent` 的 async 版（MCP 工具用）：在当前事件循环里读，不把协程投到别的 loop。"""
+    task = tasks.get(parent_task_id)
+    if task is not None:
+        return _checked_parent(_parent_from_memory(task), parent_task_id)
+    return _checked_parent(await _fetch_parent_row(parent_task_id, user_id), parent_task_id)
 
 
 # ---- 取数窗口与行情/基本面（PIT 口径） --------------------------------------
@@ -275,7 +312,253 @@ def _ensure_report_status(candidates: list[dict]) -> list[dict]:
     return candidates
 
 
+# ---- 口径与父状态整形（T40：多轮进化的输入） ---------------------------------
+
+def resolve_profile(params: dict | None) -> EvalProfile:
+    """公开入口：任务 params 里冻结的口径；没有快照就是 DEFAULT_PROFILE。"""
+    return _profile_from_params(params or {})
+
+
+def _metrics_from_result(result: dict | None) -> tuple[dict, dict]:
+    result = result or {}
+    return dict(result.get("backtest_summary") or {}), dict(result.get("metrics") or {})
+
+
+def _report_fields(result: dict | None) -> tuple[str | None, str]:
+    result = result or {}
+    url = result.get("report_url") or (f"/api/v1/reports/{result['report_filename']}" if result.get("report_filename") else None)
+    return url, ("ready" if url else "skipped")
+
+
+def parent_state_from_task(parent: dict, profile: EvalProfile | None = None) -> dict:
+    """completed 任务 → 可继续进化的状态（expression / metrics / score / grade / params）。
+
+    评分照任务**冻结**的口径重算（与 ``run_iteration`` 旧行为一致：父评分来自父 params 里的
+    快照，不是当前 active/默认口径）。
+    """
+    params = dict(parent.get("params") or {})
+    prof = profile or _profile_from_params(params)
+    backtest_summary, report_metrics = _metrics_from_result(parent.get("result"))
+    scoring = compute_factor_score(backtest_summary, report_metrics, profile=prof)
+    report_url, report_status = _report_fields(parent.get("result"))
+    return {
+        "task_id": parent.get("task_id"),
+        "status": parent.get("status"),
+        "origin": "task",
+        "expression": parent.get("expression") or "",
+        "metrics": {"backtest_summary": backtest_summary, "report_metrics": report_metrics},
+        "score": scoring["score"],
+        "grade": scoring["grade"],
+        "profile_version": scoring["profile_version"],
+        "params": params,
+        "report_url": report_url,
+        "report_status": report_status,
+        "candidate_index": None,
+    }
+
+
+def _state_from_iteration_task(parent: dict, profile: EvalProfile | None = None) -> dict:
+    """iteration_completed 任务 → 它的**最优成功候选**作为下一轮的父状态（T40 跨会话续跑）。
+
+    候选自带的 score/grade 就是这一轮评分时用的口径，照原样沿用（重算会丢反过拟合分量，
+    反而不可比）；候选缺失时才按冻结口径重算。params 用迭代任务自己的（含窗口与基准）。
+    """
+    candidates = parent.get("candidates") or (parent.get("result") or {}).get("candidates") or []
+    usable = [c for c in candidates if isinstance(c, dict) and c.get("status") == "success" and c.get("expression")]
+    if not usable:
+        raise NoUsableCandidateError(
+            "迭代任务里没有可进化的成功候选",
+            details={"parent_task_id": parent.get("task_id"), "reason": "no_usable_candidate",
+                     "candidates": len(candidates)},
+        )
+    best_index = max(range(len(usable)), key=lambda i: usable[i].get("score") or 0)
+    best = usable[best_index]
+    params = dict(parent.get("params") or {})
+    prof = profile or _profile_from_params(params)
+    metrics = dict(best.get("metrics") or {})
+    backtest_summary = dict(metrics.get("backtest_summary") or best.get("backtest_summary") or {})
+    report_metrics = dict(metrics.get("report_metrics") or best.get("report_metrics") or {})
+    stored_score = best.get("score")
+    if isinstance(stored_score, (int, float)) and not isinstance(stored_score, bool):
+        score, grade = float(stored_score), best.get("grade") or prof.grade_for_score(float(stored_score))
+        profile_version = best.get("profile_version") or prof.fingerprint()
+    else:
+        scoring = compute_factor_score(backtest_summary, report_metrics, profile=prof)
+        score, grade, profile_version = scoring["score"], scoring["grade"], scoring["profile_version"]
+    return {
+        "task_id": parent.get("task_id"),
+        "status": parent.get("status"),
+        "origin": "iteration_candidate",
+        "expression": best.get("expression") or "",
+        "metrics": {"backtest_summary": backtest_summary, "report_metrics": report_metrics},
+        "score": score,
+        "grade": grade,
+        "profile_version": profile_version,
+        "params": params,
+        "report_url": best.get("report_url"),
+        "report_status": best.get("report_status") or ("ready" if best.get("report_url") else "skipped"),
+        "candidate_index": best_index,
+    }
+
+
+def _raw_from_memory(task: dict, parent_task_id: str) -> dict:
+    result = task.get("result") or {}
+    return {
+        "task_id": parent_task_id,
+        "user_id": str(task.get("user_id")) if task.get("user_id") is not None else None,
+        "status": task.get("status"),
+        "expression": task.get("expression") or "",
+        "result": result,
+        "params": {**dict(task.get("params") or {}), **dict(result.get("params") or {})},
+        "candidates": task.get("candidates") or result.get("candidates") or [],
+    }
+
+
+def _raw_from_row(row: dict) -> dict:
+    result = row.get("result") or {}
+    return {
+        **row,
+        "params": {**dict(row.get("task_params") or {}), **dict(result.get("params") or {})},
+        "candidates": row.get("candidates") or result.get("candidates") or [],
+    }
+
+
+def _not_found(parent_task_id: str) -> ParentTaskNotFoundError:
+    return ParentTaskNotFoundError(
+        "父任务未完成或不存在", details={"parent_task_id": parent_task_id, "reason": "not_found"},
+    )
+
+
+def _raw_task_for_evolution(parent_task_id: str, user_id: str | None = None) -> dict:
+    """读原始任务行（内存 → DB），params 取「任务自身 + result.params」的合并视图。"""
+    task = tasks.get(parent_task_id)
+    if task is not None:
+        return _raw_from_memory(task, parent_task_id)
+    row = _load_parent_row(parent_task_id, user_id)
+    if row is None:
+        raise _not_found(parent_task_id)
+    return _raw_from_row(row)
+
+
+async def _raw_task_for_evolution_async(parent_task_id: str, user_id: str | None = None) -> dict:
+    """:func:`_raw_task_for_evolution` 的 async 版：在当前事件循环里读 DB，不把协程投到别的 loop。"""
+    task = tasks.get(parent_task_id)
+    if task is not None:
+        return _raw_from_memory(task, parent_task_id)
+    row = await _fetch_parent_row(parent_task_id, user_id)
+    if row is None:
+        raise _not_found(parent_task_id)
+    return _raw_from_row(row)
+
+
+def _finish_evolution_parent(raw: dict, parent_task_id: str) -> dict:
+    status = raw.get("status")
+    if status not in ITERATION_PARENT_STATUSES:
+        raise ParentTaskNotCompletedError(
+            "父任务未完成或不存在",
+            details={"parent_task_id": parent_task_id, "status": status, "reason": "not_completed",
+                     "allowed_statuses": list(ITERATION_PARENT_STATUSES)},
+        )
+    state = _state_from_iteration_task(raw) if status == "iteration_completed" else parent_state_from_task(raw)
+    if not state["expression"]:
+        raise ParentMissingExpressionError(
+            "父任务缺少表达式", details={"parent_task_id": parent_task_id, "reason": "missing_expression"},
+        )
+    return state
+
+
+def load_evolution_parent(parent_task_id: str, user_id: str | None = None) -> dict:
+    """``evolve_factors`` 的父状态解析（T40，同步入口）。
+
+    可接的状态只有 :data:`ITERATION_PARENT_STATUSES`：
+
+    - ``completed``：读任务自身的表达式 / backtest_summary / metrics；
+    - ``iteration_completed``：读它**最优成功候选**的表达式 / metrics / score（跨会话续跑用
+      ``final_best.task_id`` 就是这个 id）；没有可用候选 → ``no_usable_candidate``。
+
+    其它状态（running / pending / failed）照旧报 ``not_completed`` —— 不把
+    ``iteration_completed`` 当成 ``completed`` 蒙混过关，它走的是另一条读取路径。
+    """
+    return _finish_evolution_parent(_raw_task_for_evolution(parent_task_id, user_id), parent_task_id)
+
+
+async def load_evolution_parent_async(parent_task_id: str, user_id: str | None = None) -> dict:
+    """:func:`load_evolution_parent` 的 async 版（MCP ``evolve_factors`` 用它）。"""
+    return _finish_evolution_parent(
+        await _raw_task_for_evolution_async(parent_task_id, user_id), parent_task_id
+    )
+
+
 # ---- 编排主入口 --------------------------------------------------------------
+
+def run_iteration_from_state(
+    parent_expression: str,
+    parent_metrics: dict,
+    parent_score: float,
+    parent_grade: str,
+    params: dict,
+    market_df: pd.DataFrame | None,
+    user_id: str,
+    n_candidates: int = 3,
+    direction: str | None = None,
+    task_id: str = "",
+    on_progress: Callable[[int, dict], None] | None = None,
+    parent_task_id: str | None = None,
+    profile: EvalProfile | None = None,
+) -> dict:
+    """从**已有状态**跑一轮迭代：不读父任务、不取数，只跑引擎（T40 多轮状态接口）。
+
+    与 :func:`run_iteration` 共用同一套整形（候选报告三态 / parent_meta 谱系 /
+    trajectory_summary），因此第 2 轮起的候选与第 1 轮同口径、同窗口、同行情 —— 分数可比。
+    ``parent_task_id`` 只用于谱系字段（可空），不触发任何 DB / 内存读取。
+    """
+    validate_n_candidates(n_candidates)
+    if not parent_expression:
+        raise ParentMissingExpressionError(
+            "父任务缺少表达式", details={"parent_task_id": parent_task_id, "reason": "missing_expression"},
+        )
+    if market_df is None or len(market_df) == 0:
+        raise NoMarketDataError(
+            "无法获取行情数据",
+            details={"parent_task_id": parent_task_id, "universe": (params or {}).get("universe"),
+                     "start_date": (params or {}).get("start_date"), "end_date": (params or {}).get("end_date")},
+        )
+
+    prof = profile or _profile_from_params(params or {})
+    candidates = generate_iteration_candidates(
+        parent_expression=parent_expression,
+        parent_metrics=parent_metrics or {},
+        parent_score=parent_score,
+        parent_grade=parent_grade,
+        params=params,
+        market_df=market_df,
+        user_id=user_id,
+        n_candidates=n_candidates,
+        max_concurrent=50,
+        on_progress=on_progress,
+        task_id=task_id,
+        direction=direction,
+        profile=prof,
+    )
+    candidates = _ensure_report_status(candidates)
+
+    parent_meta = {
+        "parent_task_id": parent_task_id,
+        "parent_expression": parent_expression,
+        "parent_score": parent_score,
+        "parent_grade": parent_grade,
+        "start_date": (params or {}).get("start_date"),
+        "end_date": (params or {}).get("end_date"),
+        "universe": (params or {}).get("universe"),
+        "benchmark": (params or {}).get("benchmark"),
+        "benchmark_source": (params or {}).get("benchmark_source"),
+        "n_candidates": n_candidates,
+        "direction": direction,
+        "profile_version": prof.fingerprint(),
+    }
+    trajectory_summary = summarize_trajectory(parent_meta, candidates)
+    return {"candidates": candidates, "trajectory_summary": trajectory_summary, "parent_meta": parent_meta}
+
 
 def run_iteration(
     parent_task_id: str,
@@ -284,11 +567,15 @@ def run_iteration(
     direction: str | None = None,
     task_id: str = "",
     on_progress: Callable[[int, dict], None] | None = None,
+    profile: EvalProfile | None = None,
 ) -> dict:
     """对已完成父任务跑一次自适应迭代，返回 ``candidates + trajectory_summary + parent_meta``。
 
     引擎入口仍是 :func:`quantgpt.iteration.generate_iteration_candidates`（三阶段进化
     不变）；这里只负责父任务校验、取数（PIT/默认日期）与结果整形。
+
+    T40 口径：父评分与候选评分都用父任务 ``params.eval_profile`` 里**冻结**的口径
+    （没有快照的旧任务仍是 DEFAULT_PROFILE，行为逐字不变）；显式传 ``profile`` 可覆盖。
     """
     validate_n_candidates(n_candidates)
     parent = load_parent(parent_task_id)
@@ -299,49 +586,21 @@ def run_iteration(
         )
 
     market_df, _stock_codes, effective_params = prepare_market_data(parent_expression, parent["params"])
-    if market_df is None or len(market_df) == 0:
-        raise NoMarketDataError(
-            "无法获取行情数据",
-            details={"parent_task_id": parent_task_id, "universe": effective_params.get("universe"),
-                     "start_date": effective_params.get("start_date"), "end_date": effective_params.get("end_date")},
-        )
+    state = parent_state_from_task(parent, profile=profile)
 
-    parent_result = parent["result"]
-    parent_backtest_summary = parent_result.get("backtest_summary", {})
-    parent_report_metrics = parent_result.get("metrics", {})
-    parent_scoring = compute_factor_score(parent_backtest_summary, parent_report_metrics)
-
-    candidates = generate_iteration_candidates(
-        parent_expression=parent_expression,
-        parent_metrics={
-            "backtest_summary": parent_backtest_summary,
-            "report_metrics": parent_report_metrics,
-        },
-        parent_score=parent_scoring["score"],
-        parent_grade=parent_scoring["grade"],
+    return run_iteration_from_state(
+        parent_expression=state["expression"],
+        parent_metrics=state["metrics"],
+        parent_score=state["score"],
+        parent_grade=state["grade"],
         params=effective_params,
         market_df=market_df,
         user_id=user_id,
         n_candidates=n_candidates,
-        max_concurrent=50,
-        on_progress=on_progress,
-        task_id=task_id,
         direction=direction,
+        task_id=task_id,
+        on_progress=on_progress,
+        parent_task_id=parent_task_id,
+        profile=profile,
     )
-    candidates = _ensure_report_status(candidates)
 
-    parent_meta = {
-        "parent_task_id": parent_task_id,
-        "parent_expression": parent_expression,
-        "parent_score": parent_scoring["score"],
-        "parent_grade": parent_scoring["grade"],
-        "start_date": effective_params["start_date"],
-        "end_date": effective_params["end_date"],
-        "universe": effective_params["universe"],
-        "benchmark": effective_params["benchmark"],
-        "benchmark_source": effective_params["benchmark_source"],
-        "n_candidates": n_candidates,
-        "direction": direction,
-    }
-    trajectory_summary = summarize_trajectory(parent_meta, candidates)
-    return {"candidates": candidates, "trajectory_summary": trajectory_summary, "parent_meta": parent_meta}

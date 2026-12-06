@@ -733,7 +733,7 @@ curl http://localhost:8003/api/v1/reports/backtest_report_20260321_a1b2c3d4e5f6.
 
 ## MCP Tools
 
-QuantGPT 提供 MCP (Model Context Protocol) 服务，`quantgpt/mcp_server.py` 注册 **17 个工具**。完整参数、返回字段、错误语义与批次用法见 [MCP_GUIDE.md](MCP_GUIDE.md)。
+QuantGPT 提供 MCP (Model Context Protocol) 服务，`quantgpt/mcp_server.py` 注册 **18 个工具**。完整参数、返回字段、错误语义、批次与多轮进化用法见 [MCP_GUIDE.md](MCP_GUIDE.md)。
 
 | 工具 | 说明 |
 |------|------|
@@ -745,6 +745,7 @@ QuantGPT 提供 MCP (Model Context Protocol) 服务，`quantgpt/mcp_server.py` �
 | `run_batch` | 批量研究入口：逐条预检、逐条错误、瞬态重试、默认 `async_report=true` |
 | `diagnose_factor` | 诊断因子失败模式，返回突变策略与定向提示词 |
 | `iterate_factor` | 对已完成任务跑一次自适应迭代（1–10 个候选，返回 `strategy_used`/评分/报告与 `trajectory_summary`） |
+| `evolve_factors` | 一次调用跑完多轮进化：`rounds`（1–3）×`candidates_per_round`（1–5）、`max_backtests`（1–20）硬预算、`target_score` 达到即停；返回 `rounds_completed`/`stop_reason`/`final_best`/`lineage`（谱系文件 `reports/evolution/<evolution_id>/lineage.jsonl`） |
 | `run_anti_overfit` | 独立反过拟合检测（4 项测试） |
 | `run_rolling_validation` | Walk-Forward 滚动验证 |
 | `compute_factor_values` | 计算因子截面值（窗口 ≤ 750 天） |

@@ -207,8 +207,13 @@ def is_duplicate_expression(expr: str, existing: list[str]) -> bool:
 
 def _evaluate_candidate(
     expression: str, params: dict, market_df: pd.DataFrame, user_id: str,
+    profile: EvalProfile = DEFAULT_PROFILE,
 ) -> dict:
-    """Run backtest + anti-overfit + report + score for a single expression."""
+    """Run backtest + anti-overfit + report + score for a single expression.
+
+    T40：``profile`` 一路透传（父任务冻结的口径），候选评分与父评分因此同口径可比；
+    不传就是 :data:`DEFAULT_PROFILE`，旧行为逐字不变。
+    """
     n_groups = params.get("n_groups", 5)
     holding_period = params.get("holding_period", 5)
     executor = get_executor()
@@ -280,7 +285,7 @@ def _evaluate_candidate(
         "turnover": result.get("turnover", 0),
         "wq_fitness": result.get("wq_fitness", 0),
     }
-    scoring = compute_factor_score(backtest_summary, report_result["metrics"], ao_val)
+    scoring = compute_factor_score(backtest_summary, report_result["metrics"], ao_val, profile=profile)
 
     return {
         "expression": expression,
@@ -288,6 +293,8 @@ def _evaluate_candidate(
         "score": scoring["score"],
         "grade": scoring["grade"],
         "component_scores": scoring["component_scores"],
+        # T40：候选带口径指纹，与父评分的 profile_version 一致才算可比
+        "profile_version": scoring["profile_version"],
         "backtest_summary": backtest_summary,
         "wq_brain": result.get("wq_brain", {}),
         "anti_overfit": anti_overfit_result,
@@ -370,11 +377,15 @@ def generate_iteration_candidates(
     on_progress: Callable[[int, dict], None] | None = None,
     task_id: str = "",
     direction: str | None = None,
+    profile: EvalProfile = DEFAULT_PROFILE,
 ) -> list[dict]:
     """Generate N candidate factor improvements using adaptive evolution.
 
     Serial-adaptive loop: generate → evaluate → analyze trajectory → select strategy → repeat.
     Each candidate builds on the trajectory of all previous candidates.
+
+    T40：``profile`` 透传到每个候选的评分（与父评分同一口径）。默认 DEFAULT_PROFILE，
+    旧调用（不传 profile）行为不变。
     """
     from .llm_service import OPERATORS_DOC as _FACTOR_OPERATORS
 
@@ -465,7 +476,7 @@ def generate_iteration_candidates(
             all_expressions.append(raw_expression)
 
             # Evaluate
-            result = _evaluate_candidate(raw_expression, params, market_df, user_id)
+            result = _evaluate_candidate(raw_expression, params, market_df, user_id, profile=profile)
             result["strategy_used"] = strategy.value
             candidates.append(result)
 
