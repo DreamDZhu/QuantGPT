@@ -504,7 +504,7 @@ def render_report(results: dict) -> str:
           f"跌出 Top{s['top20']['window']}（{len(t['dropped'])} 条）")
         sub += 1
         w("")
-        w(_md_table(["变化", "hash", "score(新→现状)", "表达式"],
+        w(_md_table(["变化", "hash", "score（进入=新口径 / 跌出=现状）", "表达式"],
                     [["进入", r["hash"], r["score"], r["expression"][:56]] for r in t["entered"]]
                     + [["跌出", r["hash"], r["score"], r["expression"][:56]] for r in t["dropped"]]))
         w("")
