@@ -124,7 +124,8 @@ class TestUniverse:
 
 class TestBenchmarkCodes:
     def test_known_benchmarks(self):
-        for name in ("hs300", "zz500", "csi500", "csi1000", "sz50", "sh000001"):
+        for name in ("hs300", "zz500", "csi500", "csi1000", "sz50", "sh000001",
+                     "full_market", "csi_all"):
             assert name in BENCHMARK_CODES
             info = BENCHMARK_CODES[name]
             assert "baostock" in info
@@ -133,6 +134,16 @@ class TestBenchmarkCodes:
 
     def test_csi500_is_zz500_alias(self):
         assert BENCHMARK_CODES["csi500"]["baostock"] == BENCHMARK_CODES["zz500"]["baostock"]
+
+    def test_full_market_is_csi_all_index(self):
+        """T26(P6)：中证全指 000985.SH；csi_all 是同指的别名。
+        裸码 000985 同时也是个股南京熊猫（000985.SZ）⇒ 只有带 .SH 的星耀请求才是指数。"""
+        info = BENCHMARK_CODES["full_market"]
+        assert info["name"] == "中证全指"
+        assert BENCHMARK_CODES["csi_all"] == info
+        assert info["rqdatac"] == "000985.XSHG"
+        # 全市场池本身仍未纳入（T26 明确不新增超大 universe）
+        assert "full_market" not in UNIVERSES
 
     def test_sh000001_is_sse_composite(self):
         """T23(P3) 口径：sh000001 是**对照基准**（只在显式选择时生效），但映射本身必须仍在。"""

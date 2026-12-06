@@ -61,6 +61,14 @@ OLD_BENCHMARK_POLICY = {
     "reference_only": ["sh000001"],
     "fallback_when_unpaired": "hs300",
 }
+# T26(P6)（计划 §9）明确新增的一条配对：全市场池 ↔ 中证全指。旧字面量夹具保持改造前的值，
+# 这条单独声明 ⇒ 「其余配对与默认值一个都没动」仍然是硬约束（合并后逐值相等，不是放宽）。
+T26_PAIRING_ADDITIONS = {"full_market": "full_market"}
+EXPECTED_BENCHMARK_POLICY = {
+    "pairing": {**OLD_BENCHMARK_POLICY["pairing"], **T26_PAIRING_ADDITIONS},
+    "reference_only": list(OLD_BENCHMARK_POLICY["reference_only"]),
+    "fallback_when_unpaired": OLD_BENCHMARK_POLICY["fallback_when_unpaired"],
+}
 OLD_DEDUPE_POLICY = {"correlation_threshold": 0.85, "keep": "long_direction_ls_positive"}
 OLD_LIBRARY_GATE = {"max_corr_with_library": None}
 
@@ -230,8 +238,9 @@ class TestDefaultProfileEqualsLegacyLiterals:
         assert {"display": list(dd.display), "gate": list(dd.gate),
                 "optional_gates": list(dd.optional_gates)} == OLD_DRAWDOWN_POLICY
         bp = DEFAULT_PROFILE.benchmark_policy
+        # 逐值等于「改造前字面量 + T26 声明的那一条配对」：其余配对一个没动
         assert {"pairing": dict(bp.pairing), "reference_only": list(bp.reference_only),
-                "fallback_when_unpaired": bp.fallback_when_unpaired} == OLD_BENCHMARK_POLICY
+                "fallback_when_unpaired": bp.fallback_when_unpaired} == EXPECTED_BENCHMARK_POLICY
         dp = DEFAULT_PROFILE.dedupe_policy
         assert {"correlation_threshold": dp.correlation_threshold,
                 "keep": dp.keep} == OLD_DEDUPE_POLICY
@@ -263,7 +272,10 @@ class TestDefaultProfileEqualsLegacyLiterals:
                                            "recommend_bands": list(OLD_ANTI_OVERFIT["recommend_bands"])}
         assert payload["report_metrics"] == OLD_REPORT_METRICS
         assert payload["drawdown_policy"] == OLD_DRAWDOWN_POLICY
-        assert payload["benchmark_policy"] == OLD_BENCHMARK_POLICY
+        # benchmark_policy = 改造前字面量 + T26 的 full_market 配对（其余逐值不变）
+        assert payload["benchmark_policy"] == EXPECTED_BENCHMARK_POLICY
+        assert payload["benchmark_policy"]["pairing"] != OLD_BENCHMARK_POLICY["pairing"]
+        assert set(payload["benchmark_policy"]["pairing"]) - set(OLD_BENCHMARK_POLICY["pairing"]) == {"full_market"}
         assert payload["dedupe_policy"] == OLD_DEDUPE_POLICY
         assert payload["library_gate"] == OLD_LIBRARY_GATE
 

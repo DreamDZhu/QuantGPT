@@ -72,6 +72,12 @@ BENCHMARK_CODES = {
     # T10 默认基准：上证指数（000001.SH）。裸码 000001 与平安银行 000001.SZ 相同，
     # 交易所后缀决定了它是指数还是个股 —— 星耀请求必须带 ".SH"。
     "sh000001": {"baostock": "sh.000001", "rqdatac": "000001.XSHG", "name": "上证指数"},
+    # T26(P6)：中证全指（000985.SH）= 全市场基准；csi_all 是别名，同一份缓存。
+    # ⚠ 裸码 000985 同时是南京熊猫 000985.SZ（个股）⇒ 只有带 .SH 的请求才是指数。
+    # ⚠ 星耀实测只给到 2013-01-04..2016-06-13（见 benchmark_service 模块 docstring 第 6 条）；
+    #   baostock/rqdatac 这两条是旧链路备用映射，**未实测**该指数在备用源是否可得。
+    "full_market": {"baostock": "sh.000985", "rqdatac": "000985.XSHG", "name": "中证全指"},
+    "csi_all": {"baostock": "sh.000985", "rqdatac": "000985.XSHG", "name": "中证全指"},  # alias
 }
 
 # rqdatac index codes for universe fetching
@@ -862,8 +868,11 @@ def fetch_benchmark_returns(
     quantgpt/benchmark_service.py，日K 分段拉取 + data/benchmark_xingyao 增量缓存）**
     → 旧链路（``data/benchmark`` 缓存 → rqdatac → baostock）。
 
-    支持 sh000001(上证指数) / sz50(上证50) / hs300 / zz500 / csi500 / csi1000；
+    支持 sh000001(上证指数) / sz50(上证50) / hs300 / zz500 / csi500 / csi1000 /
+    full_market(中证全指, 别名 csi_all)；
     星耀不支持的基准（csi2000）、星耀失败或离线时，一律回退旧链路；
+    注意 full_market 的星耀覆盖实测只有 2013-01-04..2016-06-13，窗口落在区间外会回退旧链路
+    并可能返回 None（不是取数代码坏了，是上游没有这个指数的近 10 年数据）。
     返回类型不变：``pd.Series``（index=trade_date，name=指数中文名，值=日收益，NaN 已 dropna）
     或 ``None``。
     """

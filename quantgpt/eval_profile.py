@@ -148,6 +148,10 @@ class BenchmarkPolicy:
         "csi500": "zz500",
         "csi1000": "csi1000",
         "sz50": "sz50",
+        # T26(P6)：全市场池 ↔ 中证全指。**当前不可达**：universe_service / schemas 里没有
+        # full_market 股票池（计划明确不新增超大 universe）。这条配对是「池一旦支持就自动生效」
+        # 的声明，测试锁住它同时锁住「池未支持」这一事实。
+        "full_market": "full_market",
     })
     reference_only: tuple[str, ...] = ("sh000001",)
     fallback_when_unpaired: str = "hs300"
