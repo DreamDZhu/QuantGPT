@@ -20,6 +20,7 @@ from typing import Callable
 import pandas as pd
 
 from .crossover_engine import build_crossover_prompt, extract_top_segments
+from .eval_profile import DEFAULT_PROFILE, EvalProfile
 from .expression_parser import parse_expression
 from .meta_evolution import EvolutionStrategy, select_strategy
 from .mutation_engine import MutationEngine
@@ -31,61 +32,81 @@ from .trajectory_analyzer import analyze_trajectory
 logger = logging.getLogger(__name__)
 
 
-# ---- Factor scoring (unchanged) ----
+# ---- Factor scoring ----
+
+# 分量内部配比与「无 anti_overfit 分数」的中性值不在 EvalProfile 字段里（计划 v2 §3 未列），
+# 保持原字面量；权重/锚点/评级边界/负净值封顶全部读 profile（默认 = DEFAULT_PROFILE = 原值）。
+_STABILITY_MIX = (0.6, 0.4)
+_GROUP_BACKTEST_MIX = (0.4, 0.4, 0.2)
+_IC_WIN_RATE_BASE = 0.5
+_ANTI_OVERFIT_NEUTRAL = 50.0
+
 
 def compute_factor_score(
     backtest_summary: dict,
     report_metrics: dict,
     anti_overfit_score: float | None = None,
+    profile: EvalProfile = DEFAULT_PROFILE,
 ) -> dict:
     """Compute a composite 0-100 score for a factor backtest result.
 
-    5-component equal-weight scoring:
-      IC Mean 20%, IC IR 20%, Stability 20%, Anti-Overfit 20%, Group BT 20%.
+    5-component weighted scoring (weights/anchors/bands/negative-nav cap come from `profile`;
+    DEFAULT_PROFILE reproduces the previous literals value-for-value):
+      IC Mean / IC IR / Stability / Anti-Overfit / Group BT — 0.20 each by default.
+
+    结果带 `profile_version`（口径指纹），历史口径因此可追溯（计划 v2 §5）。
     """
+    profile = profile or DEFAULT_PROFILE
+    weights = profile.scoring.weights
+    anchors = profile.scoring.anchors
+    cap = profile.scoring.negative_nav_cap
+
     def _clamp(v, lo, hi):
         return max(lo, min(hi, v))
 
     ic_mean = backtest_summary.get("ic_mean", 0.0) or backtest_summary.get("rank_ic_mean", 0.0)
-    ic_mean_score = min(abs(ic_mean) / 0.05, 1.0) * 100
+    ic_mean_score = min(abs(ic_mean) / anchors.ic_mean, 1.0) * 100
 
     ic_ir = backtest_summary.get("ic_ir", 0.0)
-    ic_ir_score = min(abs(ic_ir) / 1.0, 1.0) * 100
+    ic_ir_score = min(abs(ic_ir) / anchors.ic_ir, 1.0) * 100
 
     ic_win_rate = backtest_summary.get("ic_win_rate", 0.5)
-    ic_wr_sub = min(max(ic_win_rate - 0.5, 0) / 0.2, 1.0) * 100
+    ic_wr_sub = min(max(ic_win_rate - _IC_WIN_RATE_BASE, 0) / anchors.ic_win_rate_excess, 1.0) * 100
     ls_sharpe = backtest_summary.get("long_short_sharpe", 0.0)
-    ls_consistency_sub = min(abs(ls_sharpe) / 2.0, 1.0) * 100
-    stability_score = ic_wr_sub * 0.6 + ls_consistency_sub * 0.4
+    ls_consistency_sub = min(abs(ls_sharpe) / anchors.ls_consistency, 1.0) * 100
+    stability_score = ic_wr_sub * _STABILITY_MIX[0] + ls_consistency_sub * _STABILITY_MIX[1]
 
-    ao_score = _clamp(anti_overfit_score, 0, 100) if anti_overfit_score is not None else 50.0
+    ao_score = (_clamp(anti_overfit_score, 0, 100) if anti_overfit_score is not None
+                else _ANTI_OVERFIT_NEUTRAL)
 
-    ls_sharpe_gb = min(max(ls_sharpe, 0) / 1.0, 1.0) * 100
+    ls_sharpe_gb = min(max(ls_sharpe, 0) / anchors.ls_group, 1.0) * 100
     mono = backtest_summary.get("monotonicity_score", 0.0)
     mono_sub = _clamp(mono, 0, 1) * 100
     spread = backtest_summary.get("spread", 0.0)
     top_positive_sub = 100.0 if spread > 0 else 0.0
-    group_bt_score = ls_sharpe_gb * 0.4 + mono_sub * 0.4 + top_positive_sub * 0.2
+    group_bt_score = (ls_sharpe_gb * _GROUP_BACKTEST_MIX[0] + mono_sub * _GROUP_BACKTEST_MIX[1]
+                      + top_positive_sub * _GROUP_BACKTEST_MIX[2])
 
-    score = (ic_mean_score * 0.20 + ic_ir_score * 0.20 + stability_score * 0.20
-             + ao_score * 0.20 + group_bt_score * 0.20)
+    score = (ic_mean_score * weights.ic_mean + ic_ir_score * weights.ic_ir
+             + stability_score * weights.stability + ao_score * weights.anti_overfit
+             + group_bt_score * weights.group_backtest)
     score = round(_clamp(score, 0, 100), 1)
 
-    grade = "A" if score >= 80 else "B" if score >= 60 else "C" if score >= 40 else "D"
+    grade = profile.grade_for_score(score)
 
     capped = False
     cap_reason = None
     cagr = report_metrics.get("cagr", 0.0)
     sharpe = report_metrics.get("sharpe", 0.0)
-    if cagr < 0 or sharpe < 0:
-        if grade in ("A", "B"):
-            grade = "C"
-            score = min(score, 59.9)
-            capped = True
-            cap_reason = "negative_cagr" if cagr < 0 else "negative_sharpe"
+    if (cagr < 0 or sharpe < 0) and profile.negative_nav_cap_applies(grade):
+        grade = cap.demote_to
+        score = min(score, cap.cap_score)
+        capped = True
+        cap_reason = "negative_cagr" if cagr < 0 else "negative_sharpe"
 
     return {
         "score": score, "grade": grade,
+        "profile_version": profile.fingerprint(),
         "component_scores": {
             "ic_mean": round(ic_mean_score, 1), "ic_ir": round(ic_ir_score, 1),
             "stability": round(stability_score, 1), "anti_overfit": round(ao_score, 1),

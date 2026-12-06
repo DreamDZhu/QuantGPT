@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import GUEST_USER_ID, get_current_user, get_optional_user
 from ..db import get_db
+from ..eval_profile import DEFAULT_PROFILE, frozen_snapshot
 from ..expression_parser import parse_expression
 from ..fundamental_data import FundamentalDataUnavailable
 from ..iteration import compute_factor_score
@@ -481,7 +482,8 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             task["status"] = "analyzing"
             try:
                 from ..anti_overfit import run_anti_overfit
-                anti_overfit_result = run_anti_overfit(factor_df, req.holding_period)
+                anti_overfit_result = run_anti_overfit(
+                    factor_df, req.holding_period, profile=DEFAULT_PROFILE)
             except Exception as e:
                 logger.warning(f"[{task_id}] anti-overfit analysis failed: {e}")
 
@@ -508,7 +510,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         report_metrics = compute_report_metrics(
             result["strategy_returns"],
             benchmark_returns=bm_returns,
-            periods_per_year=252,
+            periods_per_year=DEFAULT_PROFILE.report_metrics.periods_per_year,
         )
         report_inputs = (result["strategy_returns"], bm_returns, str(user_report_dir))
 
@@ -529,6 +531,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             },
             report_metrics=report_metrics,
             anti_overfit_score=ao_score_val,
+            profile=DEFAULT_PROFILE,
         )
         interpretation["rating"] = scoring["grade"]
         interpretation["rating_reason"] = f"综合评分 {scoring['score']}/100"
@@ -774,7 +777,10 @@ async def auto_backtest(
             "session_id": session_id,
             "status": "pending",
             "cancelled": False,
-            "params": req.model_dump(exclude={"session_id"}),
+            # T21(P1)：提交时冻结评价口径快照（计划 v2 §5）。P1 恒用 DEFAULT_PROFILE，
+            # 不读数据库 active profile（那是 P2/T22）；历史任务不追溯。
+            "params": {**req.model_dump(exclude={"session_id"}),
+                       "eval_profile": frozen_snapshot(DEFAULT_PROFILE)},
             "created_at": time.time(),
             "is_guest": is_guest,
         }

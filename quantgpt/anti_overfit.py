@@ -20,6 +20,8 @@ import pandas as pd
 from scipy import stats as sp_stats
 from scipy.optimize import curve_fit
 
+from .eval_profile import DEFAULT_PROFILE, EvalProfile
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,12 +47,16 @@ class AntiOverfitDetector:
     Args:
         factor_df: DataFrame with columns trade_date, stock_code, factor_value, daily_ret.
         holding_period: Holding period in trading days.
+        profile: 评价口径（T21）；IC 同号率/绝对值阈值、年度反转开关与推荐档位都从 profile 取。
+            默认 DEFAULT_PROFILE 逐值等于原来的字面量，默认输出不变。
     """
 
-    def __init__(self, factor_df: pd.DataFrame, holding_period: int = 5):
+    def __init__(self, factor_df: pd.DataFrame, holding_period: int = 5,
+                 profile: EvalProfile = DEFAULT_PROFILE):
         self.df = factor_df.copy()
         self.df["trade_date"] = pd.to_datetime(self.df["trade_date"])
         self.holding_period = holding_period
+        self.profile = profile or DEFAULT_PROFILE
         self._prepare_forward_returns()
 
     def _prepare_forward_returns(self):
@@ -77,11 +83,13 @@ class AntiOverfitDetector:
         passed = sum(1 for t in tests if t.passed)
         score = passed / 4 * 100
 
-        if score >= 80:
+        # 推荐档位来自口径（默认 80/60/40，与改造前一致）
+        recommend_at, caution_at, improve_at = self.profile.anti_overfit.recommend_bands
+        if score >= recommend_at:
             rec = "推荐"
-        elif score >= 60:
+        elif score >= caution_at:
             rec = "谨慎"
-        elif score >= 40:
+        elif score >= improve_at:
             rec = "需改进"
         else:
             rec = "不推荐"
@@ -99,11 +107,12 @@ class AntiOverfitDetector:
     def test_ic_stability(self) -> TestResult:
         """Check IC consistency across years.
 
-        Pass conditions:
-        - Positive IC rate >= 55%
-        - Mean IC >= 0.02
-        - No yearly IC reversal (all years same sign as overall)
+        Pass conditions (阈值来自 self.profile.anti_overfit，默认 0.55 / 0.02 / 禁止年度反转):
+        - Positive IC rate >= ic_positive_rate_min
+        - |Mean IC| >= ic_abs_min
+        - No yearly IC reversal (all years same sign as overall) unless forbidden=False
         """
+        policy = self.profile.anti_overfit
         ic_series = self._calc_daily_ic()
         if len(ic_series) < 20:
             return TestResult("IC稳定性", False, {"error": "IC数据不足"})
@@ -117,7 +126,9 @@ class AntiOverfitDetector:
         yearly_signs = np.sign(yearly_ic.values)
         has_reversal = bool(np.any(yearly_signs != overall_sign)) if overall_sign != 0 else True
 
-        passed = (positive_rate >= 0.55) and (abs(ic_mean) >= 0.02) and (not has_reversal)
+        passed = ((positive_rate >= policy.ic_positive_rate_min)
+                  and (abs(ic_mean) >= policy.ic_abs_min)
+                  and (not has_reversal or not policy.forbid_yearly_reversal))
 
         return TestResult("IC稳定性", passed, {
             "ic_mean": round(ic_mean, 4),
@@ -334,9 +345,10 @@ class AntiOverfitDetector:
         })
 
 
-def run_anti_overfit(factor_df: pd.DataFrame, holding_period: int = 5) -> dict:
+def run_anti_overfit(factor_df: pd.DataFrame, holding_period: int = 5,
+                     profile: EvalProfile = DEFAULT_PROFILE) -> dict:
     """Convenience function: run all anti-overfit tests and return serializable dict."""
-    detector = AntiOverfitDetector(factor_df, holding_period)
+    detector = AntiOverfitDetector(factor_df, holding_period, profile=profile)
     result = detector.run_all()
     return {
         "score": result.score,
