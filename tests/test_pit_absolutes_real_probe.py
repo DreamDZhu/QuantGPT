@@ -53,9 +53,10 @@ PEERS: dict[str, str] = {
     "equity_multiplier": "debt_ratio",
     "dupont_roe": "roe_ttm",
     "dupont_asset_turn": "asset_turnover_ttm",
-    "yoy_equity": "bps",
-    "yoy_asset": "debt_ratio",
 }
+#: 同比字段的分母不是「有本期报表的代码」，而是「本期与上年同期都有报表的代码」：
+#: 缺上年同期必须是 NaN（计划写死不填 0），所以它相对「有本期数据的代码」天然低几个百分点。
+YOY_BASE: dict[str, str] = {"yoy_equity": "equity", "yoy_asset": "assets"}
 
 LOG_LINES: list[str] = []
 
@@ -93,7 +94,11 @@ def _prev_year_period(period: str) -> str:
 
 
 def test_stage_b_indicators_are_in_the_panel_with_real_coverage() -> None:
-    frame = _panel(tuple(PEERS) + NEW_INDICATORS, PROBE_PERIODS)
+    # 对照指标（bps/debt_ratio/roe_ttm/asset_turnover_ttm）与上年同期也必须一起读出来
+    periods = tuple(PROBE_PERIODS) + tuple(_prev_year_period(p) for p in PROBE_PERIODS)
+    needed = tuple(sorted({*PEERS, *PEERS.values(), *YOY_BASE, *YOY_BASE.values()}
+                          | set(NEW_INDICATORS)))
+    frame = _panel(needed, periods)
     rows: list[str] = []
     for period in PROBE_PERIODS:
         for indicator, peer in PEERS.items():
@@ -105,7 +110,23 @@ def test_stage_b_indicators_are_in_the_panel_with_real_coverage() -> None:
             rows.append(f"  {period} {indicator}: codes={new.shape[0]} "
                         f"peer={peer}({base.shape[0]}) coverage={ratio:.3f}")
             assert ratio >= 0.95, f"{indicator}@{period} 只覆盖 {ratio:.1%} 的 {peer} 代码"
-    print("[t28-probe] 新指标覆盖率（对照同口径既有指标）:\n" + "\n".join(rows))
+        for indicator, base in YOY_BASE.items():
+            prev_period = _prev_year_period(period)
+            have_cur = set(_latest_row(frame, base, period).dropna(subset=["value"])["code"])
+            have_prev = set(_latest_row(frame, base, prev_period).dropna(subset=["value"])["code"])
+            got = set(_latest_row(frame, indicator, period).dropna(subset=["value"])["code"])
+            denominator = have_cur & have_prev
+            if len(denominator) < 500:
+                pytest.skip(f"{base}@{period}∩{prev_period} 样本太少（{len(denominator)} 码）")
+            ratio = len(got & denominator) / len(denominator)
+            rows.append(f"  {period} {indicator}: codes={len(got)} 有上年同期={len(denominator)} "
+                        f"coverage={ratio:.3f}（相对有本期数据的 {len(have_cur)} 码 = "
+                        f"{len(got) / max(len(have_cur), 1):.3f}）")
+            assert ratio >= 0.95, f"{indicator}@{period} 对「有上年同期报表」的代码只覆盖 {ratio:.1%}"
+            # 不许有无中生有的同比值
+            stray = got - have_cur
+            assert not stray, f"{indicator}@{period} 有 {len(stray)} 个代码没有本期绝对额却有同比值"
+    print("[t28-probe] 新指标覆盖率（对照同口径既有指标 / 有上年同期的代码）:\n" + "\n".join(rows))
 
 
 def test_derived_indicators_match_their_formulas_row_by_row() -> None:
@@ -143,7 +164,8 @@ def test_derived_indicators_match_their_formulas_row_by_row() -> None:
 
 
 def test_yoy_fields_use_the_same_quarter_of_last_year() -> None:
-    frame = _panel(("equity", "assets", "yoy_equity", "yoy_asset"), PROBE_PERIODS)
+    periods = tuple(PROBE_PERIODS) + tuple(_prev_year_period(p) for p in PROBE_PERIODS)
+    frame = _panel(("equity", "assets", "yoy_equity", "yoy_asset"), periods)
     checked = 0
     for period in PROBE_PERIODS:
         prev = _prev_year_period(period)
