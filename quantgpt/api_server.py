@@ -236,6 +236,25 @@ async def fundamental_data_unavailable_handler(request: Request, exc: Fundamenta
 
 app.add_exception_handler(FundamentalDataUnavailable, fundamental_data_unavailable_handler)  # type: ignore[arg-type]
 
+# ---- T18c：业务异常分档 → HTTP 状态（计划_业务异常分档映射_v1.md §4.1/§4.2）----------
+# 422 = 参数/区间/池不足（改输入才有用）；503 + Retry-After = 数据服务不可用或内存闸门
+# （可重试）。`detail` 保持字符串：前端 toast 读的就是它。未归因异常仍走 500 通用文案，
+# 任务面在 routes/backtest_tasks.py 里写 task["error"] + task["error_code"] + traceback_id。
+from .error_taxonomy import BusinessError
+
+
+async def business_error_handler(request: Request, exc: BusinessError) -> JSONResponse:
+    log = logger.info if exc.http_status == 422 else logger.warning
+    log("业务异常 %s → HTTP %s: %s", exc.code, exc.http_status, exc.zh)
+    return JSONResponse(
+        status_code=exc.http_status,
+        content=exc.to_dict(),
+        headers=exc.response_headers(),
+    )
+
+
+app.add_exception_handler(BusinessError, business_error_handler)  # type: ignore[arg-type]
+
 # Register route modules
 from .routes.admin import router as admin_router
 from .routes.backtest_tasks import router as backtest_tasks_router

@@ -35,6 +35,7 @@ import pandas as pd
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+from .admission import require_admission
 from .benchmark_policy import AUTO, resolve_benchmark
 from .auth import _DEV_USER_ID
 from .eval_profile import DEFAULT_PROFILE
@@ -185,6 +186,9 @@ async def _execute_backtest_core(
     market_df = await asyncio.to_thread(_enrich_with_fundamentals, expression, market_df, stock_codes, start_date, end_date)
 
     logger.info(f"Running backtest: {expression}")
+    # T18c：MCP 通道用同一个准入函数，阈值单独（QUANTGPT_MCP_MIN_FREE_MEM_MB，默认 400MB）。
+    # 不足抛 DataUnavailableError → 调用方 error_json（data_unavailable / retryable=true），不投进程池。
+    require_admission(channel="mcp")
     executor = get_executor()
     submit_kwargs: dict = {"neutralize_industry": neutralize_industry, "neutralize_cap": neutralize_cap}
     if cost_rate is not None:
@@ -787,6 +791,9 @@ async def run_anti_overfit(
 
         market_df = await asyncio.to_thread(_enrich_with_fundamentals, expression, market_df, stock_codes, start_date, end_date)
 
+        # T18c：投进程池前先过 MCP 闸门（阈值 QUANTGPT_MCP_MIN_FREE_MEM_MB，默认 400MB）；
+        # 不足 → error_json(data_unavailable, retryable=true)，不投进程池也不返回半成品
+        require_admission(channel="mcp")
         executor = get_executor()
         future = executor.submit_cpu_work(
             _run_backtest_in_process, market_df, expression, 5, holding_period,
@@ -857,6 +864,9 @@ async def run_rolling_validation(
 
         market_df = await asyncio.to_thread(_enrich_with_fundamentals, expression, market_df, stock_codes, start_date, end_date)
 
+        # T18c：投进程池前先过 MCP 闸门（阈值 QUANTGPT_MCP_MIN_FREE_MEM_MB，默认 400MB）；
+        # 不足 → error_json(data_unavailable, retryable=true)，不投进程池也不返回半成品
+        require_admission(channel="mcp")
         executor = get_executor()
         future = executor.submit_cpu_work(
             _run_backtest_in_process, market_df, expression, 5, holding_period,
@@ -1314,6 +1324,9 @@ async def compute_factor_values(
     def _compute():
         from datetime import date, timedelta
 
+        # T18c：这条工具路径不投进程池，但整池取数 + 全样本求值同样吃内存，
+        # 与其余三个 MCP 入口用同一个闸门（不足 → error_json(data_unavailable, retryable=true)）
+        require_admission(channel="mcp")
         with api_context():
             fetcher = MarketDataFetcher()
             stocks = get_universe(universe)

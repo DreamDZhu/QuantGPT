@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..admission import require_admission
 from ..auth import get_current_user
 from ..benchmark_policy import resolve_benchmark
 from ..db import get_db
@@ -226,6 +227,9 @@ async def iterate_task(
 
     if active_task_count() >= MAX_ACTIVE_TASKS:
         raise HTTPException(status_code=503, detail="当前任务已满，请稍后再试")
+
+    # T18c：迭代任务会连续投 N 个候选回测（iteration.submit_cpu_work），闸门在建任务之前
+    require_admission()
 
     cleanup_tasks()
 

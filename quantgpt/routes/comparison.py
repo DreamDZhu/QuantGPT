@@ -6,6 +6,7 @@ import math
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+from ..admission import require_admission
 from ..auth import get_current_user
 from ..models import User
 from ..schemas import fetch_market_data, validate_date_format, validate_universe_value
@@ -54,6 +55,9 @@ async def compare_factors(
     """
     from ..composite import compute_factor_correlation
     from ..task_executor import _run_backtest_in_process, get_executor
+
+    # T18c：接受即起 CPU 任务的入口一律过闸门（不足 → 503 + Retry-After）
+    require_admission()
 
     # 1. Fetch data once
     try:

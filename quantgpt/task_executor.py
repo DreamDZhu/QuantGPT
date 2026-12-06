@@ -139,7 +139,16 @@ def describe_worker_crash(cause: BaseException | None, *, rebuilds: int) -> str:
 
 
 def describe_task_exception(exc: BaseException) -> str | None:
-    """把 worker 侧的内存类失败翻译成可读文案；其它异常返回 None（保留通用文案）。"""
+    """失败任务的可归因文案。
+
+    T18c 的顺序（计划 §4.2）：**业务分档 → 内存归因 → None**（None 表示交回调用方的通用文案
+    + traceback_id）。内存类的文案与 T18b 逐字不变，只是排在业务档之后。
+    """
+    from .error_taxonomy import describe_business_error
+
+    business_text = describe_business_error(exc)
+    if business_text is not None:
+        return business_text
     if not is_memory_error(exc):
         return None
     reason_zh, reason_en = _memory_pressure_note()

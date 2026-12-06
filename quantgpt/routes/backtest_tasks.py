@@ -20,9 +20,18 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..admission import require_admission
 from ..auth import GUEST_USER_ID, get_current_user, get_optional_user
 from ..benchmark_policy import SOURCE_EXPLICIT, resolve_benchmark
 from ..db import get_db
+from ..error_taxonomy import (
+    CODE_INSUFFICIENT_DATA,
+    CODE_WORKER_CRASH,
+    classify,
+    internal_error_text,
+    new_traceback_id,
+    runtime_error_code,
+)
 from ..eval_profile import frozen_snapshot
 from ..expression_parser import parse_expression
 from ..fundamental_data import (
@@ -48,7 +57,6 @@ from ..llm_service import (
     validate_parentheses as _validate_parentheses,
 )
 from ..market_data import MarketDataFetcher, fetch_benchmark_returns, get_universe
-from ..memory_guard import check_memory_admission, memory_pressure_message
 from ..models import Task as TaskModel
 from ..models import User
 from ..report import compute_report_metrics, render_report_html
@@ -465,6 +473,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         if market_df is None or len(market_df) == 0:
             task["status"] = "failed"
             task["error"] = "未获取到行情数据，请检查日期范围"
+            task["error_code"] = CODE_INSUFFICIENT_DATA  # T18c：区间/池问题，不是内部错误
             return
 
         from ..fundamental_data import detect_fundamental_vars, enrich_market_data
@@ -668,20 +677,39 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         logger.error(f"[{task_id}] fundamentals unavailable: {e}")
         task["status"] = "failed"
         task["error"] = str(e)
+        task["error_code"] = runtime_error_code(e)  # T18c：确定性字段缺口 → business.invalid_param
     except WorkerCrashError as e:
         # T18b P0-1：worker 崩溃 + 重建重试仍失败 → 说清楚是内存还是 worker 被杀
         logger.error(f"[{task_id}] worker 崩溃（已重建进程池并重试 1 次）: {e}")
         task["status"] = "failed"
         task["error"] = str(e)[:500]
+        task["error_code"] = runtime_error_code(e)  # T18c：memory / worker_crash（与 MCP 同一词表）
     except BrokenProcessPool as e:
         logger.error(f"[{task_id}] 进程池不可用: {traceback.format_exc()}")
         task["status"] = "failed"
         task["error"] = describe_worker_crash(e, rebuilds=0)
+        task["error_code"] = CODE_WORKER_CRASH
     except Exception as exc:
-        logger.error(f"[{task_id}] failed: {traceback.format_exc()}")
+        # T18c（计划 §4.2）：业务类失败先分档（422 语义、可自查正），
+        # 内存类仍走 T18b 的归因文案，两者都不是才落通用文案 + traceback_id。
         task["status"] = "failed"
-        # 内存类失败给可归因文案（原来一律「回测过程中发生内部错误」，用户无从下手）
-        task["error"] = describe_task_exception(exc) or "回测过程中发生内部错误，请稍后重试"
+        business = classify(exc)
+        traceback_id = new_traceback_id()
+        task["error_code"] = business.code if business is not None else runtime_error_code(exc)
+        task["traceback_id"] = traceback_id
+        if business is not None:
+            logger.info(
+                "[%s] 业务失败 error_code=%s traceback_id=%s: %s",
+                task_id, business.code, traceback_id, business.zh,
+            )
+            task["error"] = business.user_message()
+        else:
+            # 内存类失败给可归因文案（原来一律「回测过程中发生内部错误」，用户无从下手）
+            task["error"] = describe_task_exception(exc) or internal_error_text(traceback_id)
+            logger.error(
+                f"[{task_id}] failed error_code={task['error_code']} traceback_id={traceback_id}: "
+                f"{traceback.format_exc()}"
+            )
     finally:
         if "completed_at" not in task:
             task["completed_at"] = time.time()
@@ -800,14 +828,9 @@ async def auto_backtest(
     if active_task_count() >= MAX_ACTIVE_TASKS:
         raise HTTPException(status_code=503, detail="当前回测任务已满，请稍后再试")
 
-    # T18b P0-1：内存准入 —— 可用物理内存不足时不让任务进去等 worker 崩
-    allowed, available_mb, threshold_mb = check_memory_admission()
-    if not allowed and available_mb is not None:
-        raise HTTPException(
-            status_code=503,
-            detail=memory_pressure_message(available_mb, threshold_mb),
-            headers={"Retry-After": "30"},
-        )
+    # T18b P0-1 / T18c：内存准入 —— 可用物理内存不足时不让任务进去等 worker 崩。
+    # 判定与阈值不变（QUANTGPT_MIN_FREE_MEM_MB），503 + Retry-After 由 BusinessError 处理器统一给出。
+    require_admission()
 
     cleanup_tasks()
 

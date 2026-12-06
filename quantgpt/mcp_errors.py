@@ -84,6 +84,15 @@ def _exception_label(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def _is_business_error(exc: BaseException):
+    """T18c：`error_taxonomy.BusinessError`（业务分档）——命中就照它的档位，不猜。"""
+    try:
+        from .error_taxonomy import BusinessError
+    except Exception:  # pragma: no cover
+        return None
+    return exc if isinstance(exc, BusinessError) else None
+
+
 def classify_exception(exc: BaseException, stage: str) -> dict[str, Any]:
     """把一个异常归到六个错误码之一，返回统一错误字典（``error`` 字段保持原文案）。"""
     details: dict[str, Any] = {"exception_type": _exception_label(exc)}
@@ -101,6 +110,13 @@ def classify_exception(exc: BaseException, stage: str) -> dict[str, Any]:
         else:
             error_code = "internal"
             details["declared_error_code"] = candidate
+    elif (business := _is_business_error(exc)) is not None:
+        # T18c：业务档 → MCP 词表的映射（503=可重试的数据不可用，422=确定性 validation）
+        error_code = "data_unavailable" if business.http_status >= 500 else "validation"
+        retryable = bool(business.retryable)
+        details["business_error_code"] = business.code
+        if business.details:
+            details["business_details"] = dict(business.details)
     elif isinstance(exc, MemoryError) or _memory_error(exc):
         error_code = "memory"
     elif isinstance(exc, BrokenProcessPool):

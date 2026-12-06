@@ -104,28 +104,36 @@ def _available_mb_linux() -> float | None:
     return float(match.group(1)) / 1024.0
 
 
-def memory_pressure_message(available_mb: float, threshold_mb: int) -> str:
-    """503 的中英双语文案（含两个数字，用户能自己调阈值）。"""
+def memory_pressure_message(
+    available_mb: float, threshold_mb: int, *, env_name: str = ENV_MIN_FREE_MEM_MB
+) -> str:
+    """503 的中英双语文案（含两个数字与阈值变量名，用户能自己调）。
+
+    ``env_name``（T18c）：MCP 通道的阈值另有变量，文案必须写对是哪个变量，
+    否则用户按 HTTP 的变量调半天也不会生效。
+    """
     zh = (
         f"服务内存不足，已拒绝新任务：系统可用物理内存约 {available_mb:.0f}MB，"
-        f"低于准入阈值 {threshold_mb}MB（可用 QUANTGPT_MIN_FREE_MEM_MB 调整）。"
+        f"低于准入阈值 {threshold_mb}MB（可用 {env_name} 调整）。"
         "已有任务不受影响；请关闭占内存的进程或清理残留 worker 后重试。"
     )
     en = (
         f"Out of memory admission: only {available_mb:.0f}MB physical memory available, "
-        f"below the {threshold_mb}MB admission threshold (set QUANTGPT_MIN_FREE_MEM_MB). "
+        f"below the {threshold_mb}MB admission threshold (set {env_name}). "
         "Running tasks are unaffected; free memory or clean up leftover workers and retry."
     )
     return f"{zh}\n[EN] {en}"[:MAX_MESSAGE_CHARS]
 
 
-def check_memory_admission() -> tuple[bool, float | None, int]:
+def check_memory_admission(threshold_mb: int | None = None) -> tuple[bool, float | None, int]:
     """提交准入。返回 ``(允许, 可用MB或None, 阈值MB)``。
 
+    - ``threshold_mb=None`` ⇒ 用 ``QUANTGPT_MIN_FREE_MEM_MB``（HTTP 通道默认，向后兼容）；
+      传数值则按该阈值判定（T18c：MCP 通道用自己的 400MB）；
     - 阈值为 0（显式关闭）或量不到内存 ⇒ 放行；
     - 可用内存 < 阈值 ⇒ 拒绝（调用方应返回 503）。
     """
-    threshold = min_free_mem_mb()
+    threshold = min_free_mem_mb() if threshold_mb is None else int(threshold_mb)
     available = available_memory_mb()
     if threshold <= 0 or available is None:
         return True, available, threshold

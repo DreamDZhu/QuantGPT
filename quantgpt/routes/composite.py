@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
+from ..admission import require_admission
 from ..auth import get_current_user
 from ..models import User
 from ..report_i18n import normalize_lang, report_title
@@ -91,6 +92,9 @@ async def composite_backtest(
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
     if _active_task_count() >= MAX_ACTIVE_TASKS:
         raise HTTPException(status_code=503, detail="当前回测任务已满，请稍后再试")
+
+    # T18c：参数/限流之后、建任务之前过闸门（不足 → 503 + Retry-After，不建任务）
+    require_admission()
 
     _cleanup_tasks()
 
@@ -254,6 +258,9 @@ async def factor_correlation(
     """计算多因子间的相关性矩阵。"""
     from ..composite import compute_factor_correlation
 
+    # T18c：整池取数 + 逐因子求值都在本进程里跑，属于「接受即起 CPU 任务」
+    require_admission()
+
     try:
         market_df, stock_codes = fetch_market_data(req.universe, req.start_date, req.end_date)
     except ValueError as e:
@@ -279,6 +286,9 @@ async def factor_attribution(
 ):
     """因子归因分解：分析各子因子对组合的贡献度。"""
     from ..attribution import compute_factor_attribution
+
+    # T18c：归因会对每个子因子投进程池任务（attribution.submit_cpu_work）
+    require_admission()
 
     try:
         market_df, stock_codes = fetch_market_data(req.universe, req.start_date, req.end_date)
