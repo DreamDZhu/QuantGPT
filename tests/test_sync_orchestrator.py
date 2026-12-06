@@ -31,7 +31,10 @@ TODAY_INT = int(date.today().strftime("%Y%m%d"))
 TODAY_STR = date.today().strftime("%Y%m%d")
 YESTERDAY_INT = int((date.today() - timedelta(days=1)).strftime("%Y%m%d"))
 
-STEP_NAMES = {"stockdb_updater", "mirror", "xingyao_daily", "xingyao_60m", "reconcile_snapshot"}
+STEP_NAMES = {"stockdb_updater", "mirror", "xingyao_daily", "xingyao_60m", "reconcile_snapshot",
+              "fundamentals_pit"}
+#: T34 之前的行情五步（顺序与语义不得变；fundamentals_pit 只能排在它们之后）。
+CORE_STEP_NAMES = STEP_NAMES - {"fundamentals_pit"}
 RECORD_KEYS = {"status", "duration_seconds", "rows_new", "error", "reason", "attempts"}
 TOP_KEYS = {"ran_at", "started_at", "date", "steps", "failed_steps", "ok", "duration_seconds"}
 
@@ -49,6 +52,8 @@ def step_of(argv: list[str]) -> str:
         return "mirror"
     if "xingyao_sync" in joined:
         return "xingyao_60m"
+    if "pit_maintenance" in joined:
+        return "fundamentals_pit"
     if "updater" in joined or "数据更新" in joined:
         return "stockdb_updater"
     return "custom"
@@ -70,6 +75,7 @@ class FakeRunner:
         self.hooks = hooks or {}
         self.timeout_steps = set(timeout_steps)
         self.calls: list[tuple[list[str], float]] = []
+        self.cwd_calls: list[tuple[list[str], str | None]] = []
 
     def attempts(self, step: str) -> int:
         return sum(1 for argv, _ in self.calls if step_of(argv) == step)
@@ -77,16 +83,23 @@ class FakeRunner:
     def argv_for(self, step: str) -> list[list[str]]:
         return [argv for argv, _ in self.calls if step_of(argv) == step]
 
+    def cwd_for(self, step: str) -> list[str | None]:
+        return [cwd for argv, cwd in self.cwd_calls if step_of(argv) == step]
+
+    def timeouts_for(self, step: str) -> list[float]:
+        return [t for argv, t in self.calls if step_of(argv) == step]
+
     def argv_containing(self, fragment: str) -> list[list[str]]:
         return [argv for argv, _ in self.calls if fragment in " ".join(argv)]
 
     def timeouts(self) -> list[float]:
         return [timeout for _, timeout in self.calls]
 
-    def __call__(self, argv: Any, timeout: float) -> FakeCompleted:
+    def __call__(self, argv: Any, timeout: float, *, cwd: str | None = None) -> FakeCompleted:
         argv = [str(a) for a in argv]
         step = step_of(argv)
         self.calls.append((argv, float(timeout)))
+        self.cwd_calls.append((argv, cwd))
         attempt = self.attempts(step) - 1
         if step in self.timeout_steps:
             raise subprocess.TimeoutExpired(cmd=" ".join(argv), timeout=timeout)
@@ -256,7 +269,8 @@ def test_happy_path_full_chain(sandbox, monkeypatch):
     assert runner.argv_for("mirror") == [[sys.executable, str(sandbox["mirror_script"]), "--incremental"]]
     assert runner.argv_for("xingyao_60m") == [[sys.executable, str(sandbox["xy_script"]),
                                                "daily-60m", "--date", TODAY_STR]]
-    assert all(timeout == 1800.0 for timeout in runner.timeouts())
+    assert all(timeout == 1800.0 for argv, timeout in runner.calls
+               if step_of(argv) != "fundamentals_pit")      # PIT 步用自己的超时（见 T34 用例）
     assert [(m, p, q) for m, p, q, _t in http.calls] == [
         ("GET", "/v1/sync/status", ""),
         ("GET", "/api/v1/data-health/compare", "sample=120"),
@@ -285,9 +299,10 @@ def test_state_file_schema(sandbox):
         assert isinstance(record["duration_seconds"], float)
         assert record["duration_seconds"] >= 0.0
         assert isinstance(record["attempts"], int)
-        if record["status"] == "skipped":
+        assert record["optional"] == (name == "fundamentals_pit")
+        if record["status"] == "skipped" and name not in {"fundamentals_pit"}:
             assert record["attempts"] == 0          # 未执行的步骤不得伪装成尝试过
-        else:
+        elif record["status"] != "skipped":
             assert record["attempts"] >= 1
         assert isinstance(record["error"], str) or record["error"] is None
         assert isinstance(record["reason"], str) or record["reason"] is None
@@ -402,7 +417,7 @@ def test_subprocess_timeout_is_caught_and_retried(sandbox, monkeypatch):
     monkeypatch.setenv("QUANTGPT_SYNC_TIMEOUT", "7")
     runner = FakeRunner(hooks=dict(success_hooks(sandbox)), timeout_steps=("mirror",))
     out = run(sandbox, runner=runner)
-    assert all(timeout == 7.0 for timeout in runner.timeouts())
+    assert all(timeout == 7.0 for argv, timeout in runner.calls if step_of(argv) != "fundamentals_pit")
     assert runner.attempts("mirror") == 3
     assert out["steps"]["mirror"]["status"] == "failed"
     assert "timeout" in out["steps"]["mirror"]["error"].lower()

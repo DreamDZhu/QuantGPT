@@ -6,7 +6,8 @@
 
 真实路径，不 mock：读 `G:/ptrade/data/xingyao/fundamentals_pit/{panel.parquet,meta.json}`
 （不重定向 QUANTGPT_XINGYAO_DIR）。判据：
-- status 的 rows/codes/indicators/window/last_ann_date/future_violations 与直接扫面板逐值一致；
+- status 的 rows/codes/indicators/window/future_violations 与直接扫面板逐值一致；
+- last_ann_date 取 meta.last_ann_date（T34），面板 ann_date 最大值仍在 panel_last_ann_date；
 - generated_at/schema_version/meta_indicators 与 meta.json 一致；
 - 60s 内第二次请求不再全表扫描（cache.hit=true）；
 - catalog 返回 32/32 指标 + 4 日频派生、每个 PIT 指标的 coverage 与 meta 的期数/最新期一致。
@@ -56,8 +57,18 @@ async def test_status_matches_real_panel_and_meta(client):
 
     body = (await client.get(STATUS_URL)).json()
     assert body["available"] is True and body["reason"] is None
+    # 面板扫描类字段逐值一致；last_ann_date 单独按 T34 口径校验（下面）
     for key, value in expected.items():
+        if key == "last_ann_date":
+            continue
         assert body[key] == value, key
+    # T34：增量水位 meta.last_ann_date 优先，面板 ann_date 最大值仍作为 panel_last_ann_date 可见
+    meta_watermark = meta.get("last_ann_date")
+    assert body["panel_last_ann_date"] == expected["last_ann_date"]
+    assert body["meta_last_ann_date"] == meta_watermark
+    assert body["last_ann_date"] == (meta_watermark if meta_watermark is not None
+                                     else expected["last_ann_date"])
+    assert body["last_ann_date_source"] == ("meta" if meta_watermark is not None else "panel")
     assert body["generated_at"] == meta["generated_at"]
     assert body["meta_available"] is True
     assert body["meta_indicators"] == len(meta["indicators"])

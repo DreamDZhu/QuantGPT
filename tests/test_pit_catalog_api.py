@@ -254,6 +254,53 @@ async def test_status_missing_panel_available_false(client, tmp_path, monkeypatc
     assert body["future_violations"] is None and body["last_ann_date"] is None
 
 
+# ─── T34：last_ann_date 必须优先取增量水位 meta.last_ann_date ────────
+
+def _write_meta(root, meta: dict) -> None:
+    pit_dir = root / "fundamentals_pit"
+    pit_dir.mkdir(parents=True, exist_ok=True)
+    (pit_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+
+async def test_status_last_ann_date_prefers_meta_watermark(client, pit_env):
+    """增量水位比面板更新是常态：公告已处理（水位推进）但生效交易日还没到。"""
+    stamped = dict(META)
+    stamped.update({"schema_version": "pit-panel-v2", "last_ann_date": 20261205,
+                    "last_build_at": "2026-12-06T18:03:59", "build_mode": "incremental"})
+    _write_meta(pit_env, stamped)
+
+    body = (await client.get(STATUS_URL)).json()
+    assert body["available"] is True
+    assert body["last_ann_date"] == 20261205, "不得回退到面板里的 ann_date 最大值"
+    assert body["last_ann_date_source"] == "meta"
+    assert body["meta_last_ann_date"] == 20261205
+    assert body["panel_last_ann_date"] == PANEL_STATS["last_ann_date"]  # 面板原值仍然可见
+    # 其它字段仍然来自面板扫描，逐值不变
+    for key in ("rows", "codes", "indicators", "window", "future_violations"):
+        assert body[key] == PANEL_STATS[key], key
+
+
+async def test_status_last_ann_date_falls_back_to_panel_without_watermark(client, pit_env):
+    """meta 没有水位字段（旧全量构建产物）才回退面板，并明确标 source=panel。"""
+    body = (await client.get(STATUS_URL)).json()
+    assert "last_ann_date" not in META
+    assert body["last_ann_date"] == PANEL_STATS["last_ann_date"]
+    assert body["last_ann_date_source"] == "panel"
+    assert body["meta_last_ann_date"] is None
+    assert body["panel_last_ann_date"] == PANEL_STATS["last_ann_date"]
+
+
+async def test_status_last_ann_date_watermark_visible_even_without_panel(client, tmp_path, monkeypatch):
+    """缺面板 → available=false、last_ann_date 仍是 None，但 meta 水位单独可见。"""
+    monkeypatch.setenv("QUANTGPT_XINGYAO_DIR", str(tmp_path))
+    _write_meta(tmp_path, {"generated_at": "x", "indicators": {}, "last_ann_date": 20261205})
+    body = (await client.get(STATUS_URL)).json()
+    assert body["available"] is False
+    assert body["last_ann_date"] is None and body["last_ann_date_source"] == "none"
+    assert body["meta_last_ann_date"] == 20261205
+    assert body["panel_last_ann_date"] is None
+
+
 async def test_status_invalid_query_422(client, pit_env):
     resp = await client.get(STATUS_URL, params={"refresh": "banana"})
     assert resp.status_code == 422

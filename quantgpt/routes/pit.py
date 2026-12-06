@@ -3,6 +3,9 @@
 端点:
   GET /api/v1/pit/status   面板可用性 + 行数/码数/指标数/窗口/最后构建(generated_at)/
                            schema_version/增量水位(last_ann_date)/前视违规(future_violations)
+                           last_ann_date 取 meta.last_ann_date（增量水位，T34 起优先），
+                           面板 ann_date 最大值只在 meta 没有该字段时回退；两个原值分别落在
+                           meta_last_ann_date / panel_last_ann_date，来源标 last_ann_date_source。
   GET /api/v1/pit/catalog  四大分类（盈利/成长/质量/估值）× 逐指标公式/源表/单位/别名 +
                            meta 真值覆盖率 + 日频派生(pe/pb/ps/dividend_yield)口径说明
 
@@ -67,6 +70,24 @@ def _read_meta() -> dict[str, Any] | None:
         return None
 
 
+def _as_int(value: Any) -> int | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return int(number)
+
+
+def _meta_last_ann_date(meta: Any) -> int | None:
+    """增量水位 meta.last_ann_date（T34：它比面板里的 ann_date 最大值更新——
+    公告到达但还没到生效交易日时，水位已经推进而面板没有那一行）。"""
+    if not isinstance(meta, dict):
+        return None
+    return _as_int(meta.get("last_ann_date"))
+
+
 def _scan_panel_stats() -> dict[str, Any] | None:
     """全表扫描面板统计；不可读/空表 → None（调用方按 available=false 处理）。"""
     global _panel_scan_count
@@ -109,6 +130,10 @@ def pit_status(refresh: bool = False) -> dict[str, Any]:
     meta = _read_meta()
     meta_indicators = (meta or {}).get("indicators")
     stats = _scan_panel_stats()
+    # 增量水位的口径（T34）：meta.last_ann_date 优先，面板 ann_date 最大值只作回退。
+    # 两者经常不同：公告已处理完（水位推进）但生效交易日还没到 → 面板里没有那一行。
+    meta_last_ann = _meta_last_ann_date(meta)
+    panel_last_ann = _as_int((stats or {}).get("last_ann_date"))
 
     generated_at = (meta or {}).get("generated_at")
     schema_version = (meta or {}).get("schema_version") or SCHEMA_VERSION
@@ -119,6 +144,9 @@ def pit_status(refresh: bool = False) -> dict[str, Any]:
                        if not panel_path().exists() else "panel.parquet 存在但不可读/为空"),
             "rows": None, "codes": None, "indicators": None, "window": None,
             "last_ann_date": None, "future_violations": None,
+            "last_ann_date_source": "none",
+            "panel_last_ann_date": None,
+            "meta_last_ann_date": meta_last_ann,
             "generated_at": generated_at,
             "schema_version": schema_version,
             "meta_available": meta is not None,
@@ -127,10 +155,16 @@ def pit_status(refresh: bool = False) -> dict[str, Any]:
             "last_build_at": (meta or {}).get("last_build_at"),
         }
     else:
+        resolved_last_ann = meta_last_ann if meta_last_ann is not None else panel_last_ann
         payload = {
             "available": True,
             "reason": None,
             **stats,
+            "last_ann_date": resolved_last_ann,
+            "last_ann_date_source": ("meta" if meta_last_ann is not None
+                                     else ("panel" if panel_last_ann is not None else "none")),
+            "panel_last_ann_date": panel_last_ann,
+            "meta_last_ann_date": meta_last_ann,
             "generated_at": generated_at,
             "schema_version": schema_version,
             "meta_available": meta is not None,

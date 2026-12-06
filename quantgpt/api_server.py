@@ -55,6 +55,9 @@ async def _data_sync_job() -> None:
         return
 
     failed = [str(name) for name in (result.get("failed_steps") or [])]
+    optional_failed = [str(name) for name in (result.get("failed_optional_steps") or [])]
+    if optional_failed:
+        logger.warning("Daily data sync: optional steps failed (%s)", ", ".join(optional_failed))
     if failed:
         logger.warning("Daily data sync job partial: %s", ", ".join(failed))
         record_job_run(SYNC_JOB_ID, "partial", ", ".join(failed))
@@ -78,7 +81,8 @@ def _register_sync_jobs(scheduler, tz) -> bool:
     register_job(
         SYNC_JOB_ID,
         "每日 18:00 三源同步",
-        "stockdb 上游(可选) → 镜像增量 → 星耀 daily 收盘校验 → 星耀 60m 当日增量 → 对账快照，"
+        "stockdb 上游(可选) → 镜像增量 → 星耀 daily 收盘校验 → 星耀 60m 当日增量 → 对账快照 → "
+        "PIT 基本面增量（可选；周日增量后 --verify，不一致才 --full），"
         "状态写 data/state/sync_status.json",
         "每天 18:00 CST",
     )

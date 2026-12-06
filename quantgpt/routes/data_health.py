@@ -805,9 +805,16 @@ def sync_status():
     if isinstance(raw, Mapping):
         raw_steps = raw.get("steps")
         steps: Mapping[str, Any] = raw_steps if isinstance(raw_steps, Mapping) else {}
-        failed = [name for name, step in steps.items()
-                  if isinstance(step, Mapping)
-                  and str(step.get("status", "ok")).lower() not in ("ok", "success", "done", "skip", "skipped")]
+        # 「可选步骤」（如 fundamentals_pit）失败只进 failed_optional_steps：
+        # 它不表示行情同步失败（与 sync_orchestrator 的 OPTIONAL_STEPS 同一口径）。
+        def _is_failed(step: Any) -> bool:
+            return (isinstance(step, Mapping)
+                    and str(step.get("status", "ok")).lower()
+                    not in ("ok", "success", "done", "skip", "skipped"))
+
+        failed = [name for name, step in steps.items() if _is_failed(step) and not step.get("optional")]
+        optional_failed = [name for name, step in steps.items()
+                           if _is_failed(step) and step.get("optional")]
         status = {
             "available": True, "has_run": True, "path": str(path), "reason": None,
             "ran_at": raw.get("ran_at") or raw.get("finished_at"),
@@ -816,6 +823,7 @@ def sync_status():
             "duration_seconds": raw.get("duration_seconds"),
             "steps": dict(steps),
             "failed_steps": failed,
+            "failed_optional_steps": list(raw.get("failed_optional_steps") or optional_failed),
             "extra_fields": sorted(key for key in raw if key not in known),
         }
     else:
@@ -823,7 +831,7 @@ def sync_status():
             "available": False, "has_run": False, "path": str(path),
             "reason": f"缺 {SUMMARY_FILE_NAME}（18:00 编排尚未运行或未落状态文件）",
             "ran_at": None, "started_at": None, "date": None, "duration_seconds": None,
-            "steps": {}, "failed_steps": [], "extra_fields": [],
+            "steps": {}, "failed_steps": [], "failed_optional_steps": [], "extra_fields": [],
         }
 
     problems: list[str] = []
