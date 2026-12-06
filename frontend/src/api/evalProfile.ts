@@ -15,7 +15,16 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`${res.status} ${text || res.statusText}`);
+    // 后端错误一律是 {"detail": "中文 / english"}：把 detail 取出来给界面用，别把整个 JSON 甩给用户
+    let detail = text;
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed?.detail === "string") detail = parsed.detail;
+      else if (Array.isArray(parsed?.detail)) detail = parsed.detail.map((d: { msg?: string }) => d.msg ?? "").join("; ");
+    } catch {
+      /* 非 JSON 错误体（网关之类）就原样显示 */
+    }
+    throw new Error(`${res.status} ${detail || res.statusText}`);
   }
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;

@@ -221,6 +221,7 @@ export default function App() {
               {showResults && activeTask.result && (
                 <ResultsDashboard
                   result={activeTask.result}
+                  taskId={activeTask.task_id}
                   onSaveFactor={handleSaveFactor}
                   isSaving={saving}
                   isSaved={savedExpressions.has(activeTask.result.params.expression)}

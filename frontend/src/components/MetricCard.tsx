@@ -21,11 +21,14 @@ export default function MetricCard({ label, value, color = "default", sub, subLa
     <div className={`rounded-xl border ${isDark ? "border-gray-700" : "border-gray-200"} ${isDark ? "bg-gray-900" : "bg-white"} p-4`}>
       <p className={`text-xs font-medium ${isDark ? "text-gray-400" : "text-gray-500"} uppercase tracking-wide`}>{label}</p>
       <p className={`mt-1 text-xl font-semibold ${colorClass}`}>{value}</p>
-      {sub != null && (
+      {sub != null || subLabel != null ? (
         <p className={`mt-1 text-xs ${isDark ? "text-gray-500" : "text-gray-400"}`}>
-          {subLabel ?? "基准"} <span className={`font-medium ${isDark ? "text-gray-400" : "text-gray-500"}`}>{sub}</span>
+          {subLabel ?? "基准"}
+          {sub != null && (
+            <span className={`font-medium ${isDark ? "text-gray-400" : "text-gray-500"}`}> {sub}</span>
+          )}
         </p>
-      )}
+      ) : null}
     </div>
   );
 }

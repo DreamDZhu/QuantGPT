@@ -11,6 +11,7 @@ import WQBrainCard from "./WQBrainCard";
 import RobustnessCard from "./RobustnessCard";
 import ProfileVersionLine from "./ProfileVersionLine";
 import { useColorMode } from "../contexts/ColorModeContext";
+import { useLang } from "../contexts/LangContext";
 
 interface Props {
   result: BacktestResult;
@@ -18,6 +19,8 @@ interface Props {
   onSaveFactor?: () => void;
   isSaving?: boolean;
   isSaved?: boolean;
+  /** T24(P4)：口径预览需要任务 id（不传则预览里手填） */
+  taskId?: string;
 }
 
 function pct(n: number): string {
@@ -28,11 +31,12 @@ function num(n: number): string {
   return n.toFixed(4);
 }
 
-/** 基准从哪来（T23/P3）：explicit=显式选的，paired=随股票池配对，fallback=没配对才兜底。 */
-function benchmarkSourceLabel(source?: string | null): string {
-  if (source === "paired") return "（随股票池）";
-  if (source === "fallback") return "（池未配对，兜底）";
-  if (source === "explicit") return "（显式选择）";
+/** 基准从哪来（T23/P3）：explicit=显式选的，paired=随股票池配对，fallback=没配对才兜底。
+ *  T24(P4)：这段文案改走 LangContext，中英两套都在册；未知来源不猜，返回空串。 */
+function benchmarkSourceLabel(source: string | null | undefined, t: (key: string) => string): string {
+  if (source === "paired") return t("bench_src_paired");
+  if (source === "fallback") return t("bench_src_fallback");
+  if (source === "explicit") return t("bench_src_explicit");
   return "";
 }
 
@@ -41,8 +45,9 @@ function drawdownText(value?: number | null): string {
   return value == null ? "—" : pct(value);
 }
 
-export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, isSaving, isSaved }: Props) {
+export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, isSaving, isSaved, taskId }: Props) {
   const { isDark } = useColorMode();
+  const { t } = useLang();
   const { metrics, backtest_summary, report_url, params } = result;
 
   return (
@@ -67,7 +72,7 @@ export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, 
           )}
           <span className="text-xs text-gray-400">
             {params.universe} · {params.start_date} ~ {params.end_date} · {params.stock_count} 只股票
-            {params.benchmark ? ` · 基准 ${params.benchmark}${benchmarkSourceLabel(params.benchmark_source)}` : ""}
+            {params.benchmark ? ` · 基准 ${params.benchmark}${benchmarkSourceLabel(params.benchmark_source, t)}` : ""}
           </span>
         </div>
       </div>
@@ -81,8 +86,12 @@ export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, 
         <FactorInterpretationCard interpretation={result.interpretation} />
       )}
 
-      {/* T22(P2) 口径版本行：在指标卡之前，旧任务显示「历史默认（未冻结）」 */}
-      <ProfileVersionLine profileVersion={result.scoring?.profile_version ?? null} />
+      {/* T22(P2) 口径版本行：在指标卡之前，旧任务显示「历史默认（未冻结）」；
+          T24(P4) 行尾的「口径」入口打开编辑器，taskId 让 preview 自动带入当前任务 */}
+      <ProfileVersionLine
+        profileVersion={result.scoring?.profile_version ?? null}
+        taskId={taskId ?? null}
+      />
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <MetricCard label="总收益" value={pct(metrics.total_return)} color={metrics.total_return >= 0 ? "green" : "red"} sub={metrics.benchmark_total_return != null ? pct(metrics.benchmark_total_return) : undefined} />
@@ -95,20 +104,21 @@ export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, 
         <MetricCard label="盈亏比" value={num(metrics.profit_factor)} />
       </div>
 
-      {/* T23(P3) 三档回撤 + 超额指标：只做展示参考，不进评分/评级（drawdown_policy.gate 为空） */}
-      {(metrics.ls_max_drawdown != null || metrics.excess_max_drawdown != null) && (
+      {/* T23(P3) 三档回撤 + 超额指标：只做展示参考，不进评分/评级（drawdown_policy.gate 为空）。
+          T24(P4)：三档齐全（绝对 / 超额 / 多空）并补上「口径不同、不可互比」的说明，文案走中英两套。 */}
+      {(metrics.ls_max_drawdown != null || metrics.excess_max_drawdown != null || metrics.tracking_error != null) && (
         <>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <MetricCard label="多头最大回撤" value={drawdownText(Math.abs(metrics.max_drawdown))} color="red" />
-            <MetricCard label="超额回撤（相对基准）" value={drawdownText(metrics.excess_max_drawdown)} color="red" />
-            <MetricCard label="多空回撤（Top−Bottom）" value={drawdownText(metrics.ls_max_drawdown)} color="red" />
-            <MetricCard label="跟踪误差" value={drawdownText(metrics.tracking_error)} />
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3" data-testid="drawdown-trio">
+            <MetricCard label={t("dd_abs_label")} value={drawdownText(Math.abs(metrics.max_drawdown))} color="red" subLabel={t("dd_abs_hint")} />
+            <MetricCard label={t("dd_excess_label")} value={drawdownText(metrics.excess_max_drawdown)} color="red" subLabel={t("dd_excess_hint")} />
+            <MetricCard label={t("dd_ls_label")} value={drawdownText(metrics.ls_max_drawdown)} color="red" subLabel={t("dd_ls_hint")} />
+            <MetricCard label={t("dd_te_label")} value={drawdownText(metrics.tracking_error)} />
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <MetricCard label="信息比率 IR" value={metrics.information_ratio == null ? "—" : num(metrics.information_ratio)} />
+            <MetricCard label={t("dd_ir_label")} value={metrics.information_ratio == null ? "—" : num(metrics.information_ratio)} />
           </div>
-          <p className="text-xs text-gray-400">
-            以上为参考项：绝对回撤含市场 beta，基准下跌而 Top 组不跌时超额回撤接近 0；它们不参与评分与评级。
+          <p className="text-xs text-gray-400" data-testid="drawdown-note">
+            {t("dd_note")}
           </p>
         </>
       )}
