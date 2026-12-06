@@ -924,6 +924,12 @@ class ExpressionParser:
             elif ch == ')':
                 depth -= 1
             elif depth == 0 and i > 0 and expr[i:i + op_len] == op:
+                # 科学计数法：1e-8 / 2E+10 里的符号不是二元运算符，跳过，交给 float() 解析
+                if op in ('+', '-') and expr[i - 1] in ('e', 'E'):
+                    next_ch = expr[i + 1] if i + 1 < len(expr) else ''
+                    if next_ch.isdigit():
+                        i += 1
+                        continue
                 if op_len == 1 and ch in '<>=!':
                     # Single-char op: skip if it's part of a two-char operator
                     next_ch = expr[i + 1] if i + 1 < len(expr) else ''

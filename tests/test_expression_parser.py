@@ -60,6 +60,21 @@ class TestNumericLiteral:
         result = fn(sample_df)
         assert np.allclose(result, 3.14)
 
+    def test_scientific_notation_with_negative_exponent(self, sample_df):
+        fn = parse_expression("1e-8")
+        result = fn(sample_df)
+        assert np.allclose(result, 1e-8)
+
+    def test_scientific_notation_with_positive_exponent(self, sample_df):
+        fn = parse_expression("2E+10")
+        result = fn(sample_df)
+        assert np.allclose(result, 2e10)
+
+    def test_scientific_notation_inside_arithmetic(self, sample_df):
+        fn = parse_expression("close + 1e-8")
+        result = fn(sample_df)
+        assert np.allclose(result, sample_df["close"] + 1e-8)
+
 
 class TestArithmetic:
     def test_addition(self, sample_df):
