@@ -155,6 +155,34 @@ class SavedFactorReport(Base):
     )
 
 
+class EvalProfile(Base):
+    """T22(P2) 评价口径档案（计划 v2 §6）。
+
+    payload 就是 `quantgpt/eval_profile.py` 的 `EvalProfile.payload()`（JSON 可序列化，无 tuple），
+    fingerprint 是它的 12 位指纹 ⇒ 任何任务冻结的口径都能对回到这一行。
+    is_default 每用户互斥（由 activate 保证），默认口径不建库内行：无 active 时应用回退
+    DEFAULT_PROFILE，任务里冻结的仍是内置默认口径的指纹。
+    """
+
+    __tablename__ = "eval_profiles"
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id = Column(Uuid, ForeignKey("users.id"), nullable=False, index=True)
+    name = Column(String(100), nullable=False)
+    payload = Column(JSON, nullable=False)
+    is_default = Column(Boolean, default=False, nullable=False)
+    # 与 eval_profile.fingerprint() 同口径：sha256(payload 规范化 JSON) 前 12 位
+    fingerprint = Column(String(12), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    user = relationship("User")
+
+    __table_args__ = (
+        Index("ix_eval_profiles_user_default", "user_id", "is_default"),
+    )
+
+
 class Feedback(Base):
     __tablename__ = "feedbacks"
 

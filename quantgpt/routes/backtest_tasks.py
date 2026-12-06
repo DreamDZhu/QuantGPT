@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import GUEST_USER_ID, get_current_user, get_optional_user
 from ..db import get_db
-from ..eval_profile import DEFAULT_PROFILE, frozen_snapshot
+from ..eval_profile import frozen_snapshot
 from ..expression_parser import parse_expression
 from ..fundamental_data import FundamentalDataUnavailable
 from ..iteration import compute_factor_score
@@ -79,6 +79,8 @@ from ..task_store import (
     tasks,
     tasks_lock,
 )
+# T22(P2)：提交任务读被 activate 的口径（无 active 回退内置默认）；运行侧读任务里冻结的那一份。
+from .eval_profiles import profile_from_task, resolve_active_profile
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +341,10 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
     if not task:
         return
 
+    # T22(P2)：这条任务用的评价口径 = 提交时冻结在 params 里的那一份（不是当前 active，
+    # 也不是当前默认）。T21 之前的旧任务没有快照 ⇒ 内置默认口径（不报错）。
+    profile = profile_from_task(task)
+
     report_filename = None
     report_state: dict = {"filename": None}
     # (strategy_returns, benchmark_returns, report_dir)：回测核心成功后才填充
@@ -483,7 +489,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             try:
                 from ..anti_overfit import run_anti_overfit
                 anti_overfit_result = run_anti_overfit(
-                    factor_df, req.holding_period, profile=DEFAULT_PROFILE)
+                    factor_df, req.holding_period, profile=profile)
             except Exception as e:
                 logger.warning(f"[{task_id}] anti-overfit analysis failed: {e}")
 
@@ -510,7 +516,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         report_metrics = compute_report_metrics(
             result["strategy_returns"],
             benchmark_returns=bm_returns,
-            periods_per_year=DEFAULT_PROFILE.report_metrics.periods_per_year,
+            periods_per_year=profile.report_metrics.periods_per_year,
         )
         report_inputs = (result["strategy_returns"], bm_returns, str(user_report_dir))
 
@@ -531,12 +537,13 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             },
             report_metrics=report_metrics,
             anti_overfit_score=ao_score_val,
-            profile=DEFAULT_PROFILE,
+            profile=profile,
         )
         interpretation["rating"] = scoring["grade"]
         interpretation["rating_reason"] = f"综合评分 {scoring['score']}/100"
 
-        task["status"] = "completed"
+        # T22：status=completed 必须晚于 result 落位（见下方）——先翻状态再填结果会让
+        # 「completed 但没有 result」成为可观察到的状态（T21 的冻结用例因此在批量跑里偶发红）。
 
         nav_series = []
         try:
@@ -608,6 +615,8 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 "rewritten": expression.strip() != user_text.strip(),
             },
         }
+        # result 落位之后才宣布 completed：任何时刻 status=completed 都意味着 result 已可读
+        task["status"] = "completed"
         logger.info(f"[{task_id}] completed")
         cleanup_reports(user_id)
 
@@ -735,6 +744,7 @@ async def auto_backtest(
     req: AutoBacktestRequest,
     request: Request,
     user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """提交异步回测任务。支持自然语言 prompt 或直接因子表达式。返回 task_id，用 GET /api/v1/tasks/{task_id} 轮询结果。"""
     client_ip = request.client.host if request.client else "unknown"
@@ -770,6 +780,11 @@ async def auto_backtest(
         req.universe = "small_scale"
         session_id = None
 
+    # T22(P2)：提交时冻结评价口径快照（计划 v2 §5）——读当前被 activate 的档案；
+    # 没有 active（或那一行坏掉）回退内置 DEFAULT_PROFILE。历史任务不追溯。
+    eval_profile, profile_source = await resolve_active_profile(db, user)
+    logger.info("task %s 冻结评价口径 %s（来源=%s）", task_id, eval_profile.fingerprint(), profile_source)
+
     with tasks_lock:
         tasks[task_id] = {
             "task_id": task_id,
@@ -777,10 +792,9 @@ async def auto_backtest(
             "session_id": session_id,
             "status": "pending",
             "cancelled": False,
-            # T21(P1)：提交时冻结评价口径快照（计划 v2 §5）。P1 恒用 DEFAULT_PROFILE，
-            # 不读数据库 active profile（那是 P2/T22）；历史任务不追溯。
+            # 快照形状与 T21 一致：{fingerprint, payload}，追加在请求参数之后
             "params": {**req.model_dump(exclude={"session_id"}),
-                       "eval_profile": frozen_snapshot(DEFAULT_PROFILE)},
+                       "eval_profile": frozen_snapshot(eval_profile)},
             "created_at": time.time(),
             "is_guest": is_guest,
         }

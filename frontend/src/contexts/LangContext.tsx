@@ -337,6 +337,12 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   saved_factor_ok: { zh: "已保存到因子库，分类：%CATEGORY%", en: "Saved to the factor library, category: %CATEGORY%" },
   saved_factor_exists: { zh: "该因子已在因子库中", en: "This factor is already in the library" },
   saved_factor_failed: { zh: "保存失败：%REASON%", en: "Save failed: %REASON%" },
+  // T22(P2) 结果页的口径版本行（计划 v2 决策 5）
+  eval_profile_version: { zh: "口径版本 v%VERSION%", en: "Scoring profile v%VERSION%" },
+  eval_profile_builtin: { zh: "默认口径", en: "default profile" },
+  eval_profile_custom: { zh: "自定义口径", en: "custom profile" },
+  eval_profile_custom_named: { zh: "自定义口径：%NAME%", en: "custom profile: %NAME%" },
+  eval_profile_legacy: { zh: "口径：历史默认（未冻结）", en: "Scoring profile: legacy default (not frozen)" },
 };
 
 interface LangCtx {

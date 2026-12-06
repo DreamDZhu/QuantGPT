@@ -9,6 +9,7 @@ import FactorInterpretationCard from "./FactorInterpretationCard";
 import ShareCardButton from "./ShareCardButton";
 import WQBrainCard from "./WQBrainCard";
 import RobustnessCard from "./RobustnessCard";
+import ProfileVersionLine from "./ProfileVersionLine";
 import { useColorMode } from "../contexts/ColorModeContext";
 
 interface Props {
@@ -65,6 +66,9 @@ export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, 
       {result.interpretation && Object.keys(result.interpretation).length > 0 && (
         <FactorInterpretationCard interpretation={result.interpretation} />
       )}
+
+      {/* T22(P2) 口径版本行：在指标卡之前，旧任务显示「历史默认（未冻结）」 */}
+      <ProfileVersionLine profileVersion={result.scoring?.profile_version ?? null} />
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <MetricCard label="总收益" value={pct(metrics.total_return)} color={metrics.total_return >= 0 ? "green" : "red"} sub={metrics.benchmark_total_return != null ? pct(metrics.benchmark_total_return) : undefined} />

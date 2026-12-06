@@ -52,7 +52,11 @@ async def get_db():
 
 
 async def init_db():
-    """Create all tables (dev convenience). Use Alembic for production."""
+    """Create all tables (dev convenience). Use Alembic for production.
+
+    新表就是这里的 create_all：T22 的 eval_profiles 没有独立迁移脚本，重启服务即建表
+    （旧库不受影响，只多一张表）；只有「给已存在的表加列」才需要 _migrate_add_columns。
+    """
     engine = _get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

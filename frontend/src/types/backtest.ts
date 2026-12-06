@@ -149,6 +149,8 @@ export interface ScoringResult {
   component_scores: Record<string, number>;
   capped?: boolean;
   cap_reason?: string;
+  /** T21 起冻结的评价口径指纹；T21 之前的旧任务没有这个字段 */
+  profile_version?: string | null;
 }
 
 export type ReportStatus = "generating" | "ready" | "failed";
