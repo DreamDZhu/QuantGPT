@@ -506,3 +506,103 @@ export const TROUBLESHOOT: { title: Bi; body: Bi[]; code?: Bi }[] = [
 
 // 计数不在这里预置：页面一律从上面的实际清单现算（字段/算子的权威口径是运行时
 // MCP list_operators，硬编码数字会随白名单变化失真）。
+
+// ─── T32：PIT 只读页的命令块与口径说明 ────────────────────────────
+// 命令逐字对照 quantgpt/routes/pit.py（只读端点）与 scripts/ops/rebuild_pit_panel.py；
+// T33 的计划命令按计划 v1 §5.3 的原文占位，页面上明确标「T33 才上线」。
+
+/** 本页数据的全部来源：两条只读命令（页面不代跑，只给可复制的命令）。 */
+export const PIT_READ_COMMANDS: Bi = {
+  zh: [
+    "# 本页的数据来源：两条只读命令（不触发构建；/status 的全表扫描服务端缓存 60s）",
+    "curl http://127.0.0.1:8003/api/v1/pit/status",
+    "curl http://127.0.0.1:8003/api/v1/pit/catalog",
+    'curl "http://127.0.0.1:8003/api/v1/pit/catalog?category=quality"   # 只要一个分类（非法分类 → 422）',
+  ].join("\n"),
+  en: [
+    "# everything this page shows comes from these two read-only endpoints (no build is triggered; /status scans are cached 60s server-side)",
+    "curl http://127.0.0.1:8003/api/v1/pit/status",
+    "curl http://127.0.0.1:8003/api/v1/pit/catalog",
+    'curl "http://127.0.0.1:8003/api/v1/pit/catalog?category=quality"   # a single category (unknown category → 422)',
+  ].join("\n"),
+};
+
+/** 当前真实存在的手动全量重建入口（单进程、约 65 分钟、先备份）。 */
+export const PIT_MAINT_NOW: Bi = {
+  zh: [
+    "# 现在实际存在的手动全量重建（单进程，约 65 分钟；会先备份 panel.parquet + meta.json）",
+    "cd G:/ptrade/tools/QuantGPT",
+    ".venv/Scripts/python.exe scripts/ops/rebuild_pit_panel.py",
+    ".venv/Scripts/python.exe scripts/ops/rebuild_pit_panel.py --verify-only   # 只读校验，不重建",
+    ".venv/Scripts/python.exe scripts/ops/rebuild_pit_panel.py --restore <backup_dir>",
+  ].join("\n"),
+  en: [
+    "# the manual full rebuild that actually exists today (single process, ~65 min; backs up panel.parquet + meta.json first)",
+    "cd G:/ptrade/tools/QuantGPT",
+    ".venv/Scripts/python.exe scripts/ops/rebuild_pit_panel.py",
+    ".venv/Scripts/python.exe scripts/ops/rebuild_pit_panel.py --verify-only   # read-only check, no rebuild",
+    ".venv/Scripts/python.exe scripts/ops/rebuild_pit_panel.py --restore <backup_dir>",
+  ].join("\n"),
+};
+
+/** T33 才上线的统一维护入口：先把命令文案占住，页面上明确标注 T33。 */
+export const PIT_MAINT_T33: Bi = {
+  zh: [
+    "# T33 才上线的统一维护入口（此刻还不能执行，先在这里对齐命令文案）",
+    "python -m quantgpt.pit_maintenance --verify      # 校验：增量面板 vs 全量重算（不一致才全量）",
+    "python -m quantgpt.pit_maintenance --full        # 全量重建（约 65 分钟，先备份）",
+    "python -m quantgpt.pit_maintenance --incremental # 每日增量：只重算 ANN_DATE > 水位 的 (code, 报告期)",
+    "python -m quantgpt.pit_maintenance --restore <backup_dir>",
+  ].join("\n"),
+  en: [
+    "# the unified maintenance entry that lands with T33 (it cannot run yet; the wording is fixed here on purpose)",
+    "python -m quantgpt.pit_maintenance --verify      # compare the incremental panel against a full re-derivation",
+    "python -m quantgpt.pit_maintenance --full        # full rebuild (~65 min, backup first)",
+    "python -m quantgpt.pit_maintenance --incremental # daily increment: only (code, report_period) pairs with ANN_DATE above the watermark",
+    "python -m quantgpt.pit_maintenance --restore <backup_dir>",
+  ].join("\n"),
+};
+
+/** 日频派生字段（pe/pb/ps/dividend_yield）与 PIT 长表指标的区别。 */
+export const PIT_DAILY_VS_PIT: Bi[] = [
+  {
+    zh: "生效时点：PIT 长表指标的值在「公告日的下一个交易日」才生效，值本身来自财报派生；日频派生字段每天用当日 raw_close 现算，财报部分只借用 PIT 已生效的 TTM 分子/分母。",
+    en: "Effective timing: a PIT panel indicator only takes effect on the trading day after its announcement date, and its value comes from filing-derived math; a daily-derived field is recomputed every day from that day's raw_close, borrowing only already-effective TTM numerators/denominators from PIT.",
+  },
+  {
+    zh: "覆盖率语义：PIT 指标在 meta.json 里有逐报告期的覆盖率与 usable；日频派生字段在面板里没有行，因此没有期数、没有覆盖率——表格里这类字段一律显示「无覆盖率」，不是缺数据。",
+    en: "Coverage semantics: PIT indicators carry per-reporting-period coverage and usable in meta.json; daily-derived fields have no rows in the panel, so they have no periods and no coverage — the tables show \u201cno coverage\u201d for them, which is by design, not missing data.",
+  },
+  {
+    zh: "请求路径：PIT 指标进 PIT 请求与 PIT missing 统计；pe/pb/ps/dividend_yield 不进 PIT 请求，只在行情与 PIT 合并层由 derive_valuation_fields 现算（只算不取数）。",
+    en: "Request path: PIT indicators enter PIT requests and PIT missing-statistics; pe/pb/ps/dividend_yield never enter a PIT request and are computed in the merge layer by derive_valuation_fields (compute only, no extra fetching).",
+  },
+];
+
+/** 缺数据语义：与接口返回的 missing_semantics 配在一起显示（三条口径各自独立）。 */
+export const PIT_MISSING_RULES: { title: Bi; body: Bi }[] = [
+  {
+    title: { zh: "源字段缺失 → NaN", en: "Missing source field → NaN" },
+    body: {
+      zh: "某指标某期所需报表字段缺失，指标行仍然生成，值为 NaN：不补 0、不取均值、不猜。整张来源表没有该 code 的公告时，相关指标不生成行。整张源表缺失时派生直接报错，不会静默产出空面板。",
+      en: "When a filing field an indicator needs for a period is absent, the row is still produced with value NaN: never zero-filled, never averaged, never guessed. If a source table has no filing for that code, the related indicators produce no rows. A wholly missing source table raises an error instead of yielding a silently empty panel.",
+    },
+  },
+  {
+    title: {
+      zh: "覆盖率 < 60% ⇒ usable=false（仅作提示）",
+      en: "coverage < 60% ⇒ usable=false (a flag, not a deletion)",
+    },
+    body: {
+      zh: "覆盖率分母排除金融行业（结构性缺失单列）。低于 60% 只把该期标成 usable=false，用于诊断与页面提示；默认 lenient 口径仍保留这些期的 NaN，不删数据。年报期次（YYYY1231）天然只有约 2,700 只，季度期次约 5,000+，逐期看覆盖率才有意义。",
+      en: "Coverage denominators exclude the financial sector (structural absence reported separately). Below 60% a period is only flagged usable=false, for diagnosis and page hints; the default lenient read keeps those NaNs and drops nothing. Annual periods (YYYY1231) naturally hold only ~2,700 codes while quarterly periods hold ~5,000+, so coverage is only meaningful period by period.",
+    },
+  },
+  {
+    title: { zh: "lenient / strict 两种读取口径", en: "lenient vs strict read policy" },
+    body: {
+      zh: "默认 lenient：保留 NaN（rank / zscore / IC 本来就跳过 NaN），仅当某期覆盖率 < 10% 或有效样本 < 5 才剔期。strict（QUANTGPT_PIT_COVERAGE_POLICY=strict）复现旧口径：按 meta 的 usable 整期剔除。需要稠密矩阵时另有 QUANTGPT_PIT_IMPUTE=industry_median（交易日 × 申万一级行业中位数，金融单列，并标 _imputed）。这些都是读取层开关，不改动面板里的数据。",
+      en: "Default lenient: NaNs are kept (rank / zscore / IC already skip NaN) and a period is dropped only below 10% coverage or fewer than 5 valid samples. strict (QUANTGPT_PIT_COVERAGE_POLICY=strict) reproduces the old behaviour, dropping whole periods per meta usable. A dense matrix is available via QUANTGPT_PIT_IMPUTE=industry_median (median per trading day within the SW level-1 industry, financials separate, flagged _imputed). All of these are read-layer switches; the panel data itself is untouched.",
+    },
+  },
+];
