@@ -10,10 +10,13 @@
 |:-----|:---------|:---------|
 | CPU | 2 核 | 4 核 |
 | 内存 | 4 GB | 8 GB |
-| 磁盘 | 20 GB | 50 GB（含行情缓存） |
-| OS | Ubuntu 22.04 / Debian 12 / macOS | 同左 |
-| Python | 3.10+ | 3.12 |
+| 磁盘 | 20 GB | 50 GB（含行情数据镜像） |
+| OS | Ubuntu 22.04 / Debian 12 / macOS / Windows | 同左 |
+| Python | 3.10（`pyproject.toml: requires-python >= 3.10`） | **3.11 或 3.12**（CI 在 3.12 上跑；3.14 过新，部分依赖不兼容） |
 | Docker | 24.0+（Docker 部署方式） | 同左 |
+| 行情数据 | 本地 stockdb 镜像目录（`QUANTGPT_MIRROR_DIR`，默认 `G:/ptrade/data/mirror`） | 镜像 + 每日同步（`QUANTGPT_SYNC_ENABLED=1`，18:00） |
+
+表达式回测不需要任何 API Key。没有本地镜像时会回退 baostock（低配额，慢），或直接返回 `error_code="data_unavailable"`。
 
 ---
 
@@ -82,55 +85,74 @@ LLM_MODEL=deepseek-chat
 
 Docker 部署默认把 SQLite 存放在 `quantgpt-data` 卷（`/app/data/quantgpt.db`），不再挂载项目根目录的 `quantgpt.db`。升级时如需保留旧数据，请把旧文件复制到该卷中。
 
-### 3.3 认证
+行情镜像与可选数据源：
 
 ```bash
-# 本地使用建议保持 true，免登录
-AUTH_DISABLED=true
-
-# 如需多用户登录，设为 false 并配置以下项：
-# JWT_SECRET_KEY=（openssl rand -hex 32 生成）
-# SMTP_HOST=smtp.example.com
-# SMTP_PORT=465
-# SMTP_USER=your_email
-# SMTP_PASSWORD=your_password
-# SMTP_FROM=your_email
-# SMTP_USE_TLS=true
+QUANTGPT_MIRROR_DIR=G:/ptrade/data/mirror   # 只读权威源（日K/复权/指数 + meta.json）
+XINGYAO_BASE_URL=https://…                  # 星耀 HTTP：基本面/PIT/成分/60m（token 名 XY_API_TOKEN）
+QUANTGPT_SYNC_ENABLED=1                     # 每日 18:00 三源同步编排（默认关闭）
+QUANTGPT_OFFLINE=1                          # 断网演练：不发起任何外部请求
 ```
+
+完整环境变量清单见 [API_DOC.md](API_DOC.md#配置环境变量)。
+
+### 3.3 认证
+
+**当前版本不启用认证**：`quantgpt/auth.py` 是固定本地用户的 stub（无 JWT、无密码、无 API Key），`require_admin` 恒为真，
+`POST /api/v1/admin/login` 固定返回 `{"token": "local-admin"}`，`POST /api/v1/admin/api-keys` 返回 `{"detail": "API keys not available — auth is disabled"}`。
+
+`.env.example` 里的 `AUTH_DISABLED`、`JWT_*`、`SMTP_*`、`QUANTGPT_ADMIN_PASSWORD` 目前不会被读取生效（保留给未来多用户版本）。
+部署时只需要关心：跨域来源 `QUANTGPT_CORS_ORIGINS`、并发与配额（`QUANTGPT_MAX_ACTIVE_TASKS`、`QUANTGPT_RATE_LIMIT`、
+`QUANTGPT_WORKER_PROCESSES`、`QUANTGPT_TASK_BACKEND`）。运行状态用 `GET /api/v1/admin/overview`（任务数/成功率/状态分布）与
+`GET /api/v1/admin/scheduled-jobs`（排程任务与下次触发时间）查看；`POST /api/v1/admin/scheduled-jobs/{job_id}/run` 可手动触发。
 
 ---
 
 ## 4. MCP 集成
 
-部署完成后，可通过 MCP 协议连接 Claude Code / Claude Desktop：
+部署完成后，可通过 MCP 协议连接 Claude Code / Claude Desktop / Codex CLI。**`command` 必须写绝对路径**（Claude Desktop 不解析相对路径）：
 
 ```json
 {
   "mcpServers": {
     "quantgpt": {
       "type": "stdio",
-      "command": "python3",
-      "args": ["-m", "quantgpt"],
-      "cwd": "/你的项目路径/QuantGPT"
+      "command": "/你的项目路径/QuantGPT/venv/bin/python",
+      "args": ["-m", "quantgpt"]
     }
   }
 }
 ```
+
+Windows 写法：`"command": "C:\\项目路径\\QuantGPT\\venv\\Scripts\\python.exe"`。
 
 配置文件位置：
 - Claude Code：项目根目录 `.mcp.json`
 - Claude Desktop (Mac)：`~/Library/Application Support/Claude/claude_desktop_config.json`
 - Claude Desktop (Win)：`%APPDATA%\Claude\claude_desktop_config.json`
 
+HTTP 服务已在跑时，也可以挂到已运行的进程上：`/mcp`（streamable-HTTP）与 `/mcp-sse`（SSE），
+`python -m quantgpt --transport streamable-http --port 8003`。两种形态暴露同一套 **16 个工具**（10 本地 + 6 WQ BRAIN），
+清单与参数见 [MCP_GUIDE.md](MCP_GUIDE.md)。
+
 ---
 
-## 5. 数据预热（可选）
+## 5. 数据预热与每日同步（可选）
 
-首次回测会自动下载行情数据，也可以提前预热：
+首次回测会自动取数；也可以提前预热某个股票池：
 
 ```bash
 python -m quantgpt --prefetch hs300 csi500
 ```
+
+开启每日同步（默认关闭）后，18:00 会编排三源同步并写 `data/state/sync_status.json`：
+
+```bash
+QUANTGPT_SYNC_ENABLED=1
+```
+
+同步结果与健康度用 `GET /api/v1/data-health/summary`（含 `min_start_date`（当前为 `2014-01-01`）、默认起止日、镜像文件数与行数）和
+`GET /api/v1/data-health/sync-status` 查看。回测日期不得早于该下限，早于它会直接返回 422。
 
 ---
 

@@ -1,6 +1,8 @@
 # QuantGPT MCP 配置指南
 
-QuantGPT 提供标准 MCP (Model Context Protocol) 接口，支持 10 个因子研究工具。可通过 Claude Code、Claude Desktop 等 MCP 客户端直接调用。
+QuantGPT 提供标准 MCP (Model Context Protocol) 接口，`quantgpt/mcp_server.py` 注册 **16 个工具**（10 个本地研究工具 + 6 个 WQ BRAIN 工具，后者是可选能力，需要自备 BRAIN 账号）。可通过 Claude Code、Claude Desktop、OpenAI Codex CLI 等 MCP 客户端直接调用。
+
+> 工具名单、参数与默认值以运行中的服务为准：`mcp_server.py` 是唯一真源，本文件按 commit 时的签名逐项对齐。
 
 ## OpenAI Codex CLI（Windows，推荐 Streamable HTTP）
 
@@ -38,8 +40,8 @@ C:\path\to\python.exe scripts\test_codex_mcp.py --transport http --timeout 600
 调用 quantgpt 的 score_factor：
 expression="rank(close / ts_shift(close, 20) - 1)",
 universe="small_scale",
-start_date="2024-01-01",
-end_date="2025-12-31"
+start_date="2022-01-01",
+end_date="2024-12-31"
 ```
 
 也可继续用 stdio。QuantGPT 的 stdio compatibility layer 会保留原始 stdout 给 JSON-RPC，
@@ -142,21 +144,36 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 
 ---
 
-## 工具列表
+## 工具列表（16 个）
+
+### 本地研究工具（10 个）
 
 | 工具 | 说明 |
 |------|------|
-| `list_operators` | 返回全部因子表达式算子及用法 |
-| `list_universes` | 返回可用股票池和基准指数 |
-| `validate_expression` | 验证因子表达式语法 |
-| `run_backtest` | 执行因子回测，生成 HTML 报告 |
-| `score_factor` | 因子综合评分 (0-100, A/B/C/D) + 完整指标与回测摘要，**不渲染报告**（结果带 `score_only=true`；要报告用 `run_backtest` / `run_batch`） |
-| `run_batch` | 串行跑一批表达式：逐条预检、逐条错误、瞬态重试、默认**异步**生成报告、可选 ledger/summary |
-| `diagnose_factor` | 诊断因子问题，推荐改进策略 |
-| `run_anti_overfit` | 反过拟合检测 (4 项测试) |
-| `run_rolling_validation` | 滚动验证 (Walk-Forward) |
-| `wq_brain_submit` | 提交因子到 WorldQuant BRAIN |
-| `ask_deepseek` | 调用 DeepSeek LLM 进行研究评审（独立 MCP） |
+| `list_operators` | 返回全部因子表达式算子及用法（解析器模块文档原文） |
+| `list_universes` | 返回可用股票池、基准指数与基准配对口径（`benchmark_policy`） |
+| `validate_expression` | 验证表达式语法，`mode="local"`（默认）或 `mode="wq"`（放宽到 WQ 字段/算子） |
+| `run_backtest` | 完整回测 + **同步**渲染 QuantStats HTML（`report_status="ready"`、带 `report_url`，`score_only=false`） |
+| `score_factor` | 初筛评分 (0-100, A/B/C/D) + 完整 `metrics` / `backtest_summary`，**不渲染报告**（`report_status` 恒 `skipped`、结果带 `score_only=true`） |
+| `run_batch` | 串行跑一批表达式：逐条预检、逐条错误、瞬态重试、**默认异步生成报告**（`async_report=true`）、可选 ledger / summary |
+| `diagnose_factor` | 输入 IC/IR/单调性/评分 → 判定失败模式，返回突变策略与定向 mutation prompt |
+| `run_anti_overfit` | 反过拟合检测（IC 稳定性 / 子样本压力 / 安慰剂 / 半衰期 4 项） |
+| `run_rolling_validation` | Walk-Forward 滚动验证（默认 3 年训练 / 1 年验证 / 1 年测试，步长 3 个月） |
+| `compute_factor_values` | 计算因子截面值（`{trading_days, data:[{date, values, count}]}`），窗口上限 750 天 |
+
+### WQ BRAIN 工具（6 个，可选：需 `.env` 里 `WQ_BRAIN_EMAIL` / `WQ_BRAIN_PASSWORD`）
+
+| 工具 | 说明 |
+|------|------|
+| `wq_brain_submit` | 单因子提交到 BRAIN 模拟（`region`/`universe`/`delay`/`decay`/`neutralization`/`truncation`/`auto_submit`） |
+| `wq_brain_batch_submit` | 在 region × delay × universe × neutralization 网格上批量模拟（组合数上限 36） |
+| `wq_brain_submit_by_ids` | 按 `alpha_id` 直接提交已模拟的 alpha（最多 50 个，仅 `primary` 账号） |
+| `wq_brain_list_alphas` | 列出平台上的 alpha（可按 `min_fitness` / `status_filter` 过滤，`limit` ≤ 100） |
+| `wq_brain_check_alphas` | 批量查询 alpha 状态与 SC 检查（最多 50 个） |
+| `wq_brain_finalize_submissions` | 查询已提交 alpha 的最终 SC 结果（最多 100 个，`ACTIVE` / `SC_FAIL` / `SC_PENDING` / `ERROR`） |
+
+> WQ BRAIN 是一条**可选的外部平台通路**：它不改变本地回测口径，也没有「保证提交通过审核」这类承诺。未配置账号时这些工具返回 `error_code="internal"` + `details.reason="wq_not_configured"`。
+> `ask_deepseek`（`scripts/mcp_deepseek.py`）是**另一个独立 MCP 服务**，用于第二模型交叉评审，不计入上面 16 个工具。
 
 ### 批量研究：`run_batch`
 
@@ -166,7 +183,7 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 // plan_json 是 JSON 数组：元素可以是表达式字符串，也可以是带参数对象（对象参数优先于全局参数）
 run_batch(
   plan_json = '["rank(pe)", {"expression": "rank(revenue)", "holding_period": 10}]',
-  universe = "hs300", start_date = "2023-01-01", end_date = "2023-06-30",
+  universe = "hs300", start_date = "2021-01-01", end_date = "2023-12-31",  // 显式给窗口，别依赖函数默认
   max_items = 50,            // 默认 50，硬上限 500；超限整批不跑
   include_report = false,    // true 时每条**同步**渲染 HTML（慢，等它跑完才返回）
   async_report = true,       // 默认 true：任务先 completed，报告后台渲染成 report_url。
@@ -174,6 +191,7 @@ run_batch(
   ledger_path = ".../ledger.jsonl",   // 断点：已 completed 的条目下次直接跳过
   summary_path = ".../summary.csv",   // 每条一行的汇总
   retry_transient = 1        // 瞬态错误重试次数；0 = 不重试
+  lang = "zh"                // 报告语言 zh（默认）/ en，只在真的渲染报告时生效
 )
 ```
 
@@ -236,19 +254,29 @@ run_batch(
 
 ### 通用参数
 
-以下参数在 `run_backtest`、`score_factor`、`run_anti_overfit`、`run_rolling_validation` 中通用：
+以下参数在 `run_backtest`、`score_factor`、`run_anti_overfit`、`run_rolling_validation` 与 `run_batch` 中通用：
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `expression` | str | 必填 | 因子表达式 |
-| `universe` | str | `hs300` | 股票池：`hs300` / `csi500` / `csi1000` / `csi2000` / `small_scale` |
-| `start_date` | str | `2023-01-01` | 回测起始日期 |
-| `end_date` | str | `2025-12-31` | 回测结束日期 |
+| `universe` | str | `hs300` | 股票池：`small_scale` / `hs300` / `sz50` / `csi500` / `zz500` / `csi1000` / `csi2000` |
+| `start_date` / `end_date` | str | 见下方「日期口径」 | `YYYY-MM-DD` |
 | `n_groups` | int | `5` | 分组数量 |
 | `holding_period` | int | `5` | 持仓周期（交易日） |
-| `benchmark` | str | `hs300` | 基准指数：`hs300` / `zz500` / `sz50` |
+| `benchmark` | str | `auto` | 基准：默认随股票池配对（`resolve_benchmark`），显式基准名优先；合法值 `auto` / `hs300` / `zz500` / `csi1000` / `sz50` / `sh000001` |
 | `neutralize_industry` | bool | `true` | 行业中性化 |
 | `neutralize_cap` | bool | `true` | 市值中性化 |
+
+### 日期口径（真源 `quantgpt/schemas.py`）
+
+- **研究下限 `2014-01-01`**（`FACTOR_RESEARCH_MIN_DATE`）：早于它的 `start_date` 一定被拒 —— HTTP 是 422，MCP 是 `error_code="validation"`。区间**没有年数上限**，超过 10 年只给性能提示、不阻止提交。
+- **HTTP `POST /api/v1/auto_backtest` 的默认区间 = `2014-01-01` → 本地最新数据日**：结束日从 stockdb 镜像 `meta.json` 的 `codes[*].last` 读出，读不到才回退到今天 —— 没有任何写死的历史日期。
+- **MCP 工具签名里的字面默认窗口仍是 `2023-01-01` → `2025-12-31`**（`run_rolling_validation` 的起点是 `2020-01-01`）。这是遗留的函数默认值，不是研究口径；跨工具比较前请显式传 `start_date` / `end_date`。
+- 取当前的默认区间：`GET /api/v1/data-health/summary` 返回 `min_start_date` / `default_start_date` / `default_end_date`。
+
+### 基准配对口径（`benchmark="auto"`）
+
+`auto`（等价于不传 / `null`）按当前评价口径的 `benchmark_policy.pairing` 解析：`hs300→hs300`、`zz500→zz500`、`csi500→zz500`、`csi1000→csi1000`、`sz50→sz50`；未配对的池回退 `hs300`。`sh000001`（上证指数）是 **reference_only** —— 只有显式指定才生效。完整口径见 `GET /api/v1/eval-profiles` 与 `list_universes` 返回的 `benchmark_policy`。
 
 ---
 
@@ -301,21 +329,31 @@ rank(ts_delta(roe, 60))
 
 ## 股票池
 
-| 名称 | 说明 | 成分股数量 |
-|------|------|-----------|
-| `small_scale` | 蓝筹测试池 | 5 |
-| `hs300` | 沪深300 | ~300 |
-| `csi500` | 中证500 | ~500 |
-| `csi1000` | 中证1000 | ~1000 |
-| `csi2000` | 中证2000 | ~2000 |
+`list_universes` 返回的即当前可选项（校验真源 `quantgpt/schemas.py:VALID_UNIVERSES`）：
+
+| 名称 | 说明 | 成分来源 |
+|------|------|----------|
+| `small_scale` | 5 只蓝筹（快速测试，静态列表） | 内置 |
+| `hs300` | 沪深300 | 星耀时点成分（按 `INDATE`/`OUTDATE` 取任意历史时点），失败回退 baostock |
+| `sz50` | 上证50 | 同上 |
+| `csi500` / `zz500` | 中证500（同一指数，两个合法别名） | 同上 |
+| `csi1000` | 中证1000（派生：全A − HS300 − CSI500，取前 1000） | 派生 |
+| `csi2000` | 中证2000（派生：全A − HS300 − CSI500 − CSI1000，取前 2000） | 派生 |
+
+可用 `universe_date`（HTTP 面）固定某个历史时点的成分，用于子区间验证。
 
 ---
 
-## 数据源
+## 数据源（三源）
 
-- **akshare / baostock**：免费数据源，回测流程默认使用，自动缓存到 `data/stocks/*.parquet`
-- **rqdatac（米筐）**：仅手动触发（admin 端点 / prewarm 脚本），需在 `.env` 中配置 `RQDATAC_USERNAME` 和 `RQDATAC_PASSWORD`
-- 首次使用会自动下载并缓存数据，后续直接读取
+| 源 | 角色 | 说明 |
+|----|------|------|
+| **stockdb 镜像** | 本地权威源 | 日K 全历史 + 复权表（`raw` 不复权 + `q_*` 前复权，引擎默认读 `q_*`）；研究热路径只读 parquet，不联网 |
+| **星耀（HTTP 服务）** | 基本面 / 成分 / 基准 + 60 分钟主源 | 基本面与 PIT 面板、指数成分、基准指数都由它取；60 分钟线只用于数据校验与新鲜度，**回测口径仍是日线**；日K 只用于与镜像对账 |
+| **baostock** | 备用源 | 低配额，必须经 `baostock_guard` 限流；只在星耀/镜像不可用时兜底成分与行情 |
+
+每日 **18:00（Asia/Shanghai）** 的 `data_sync` 编排依次跑：stockdb 上游（可选）→ 镜像增量 → 星耀 daily 收盘校验 → 星耀 60m 当日增量 → 对账快照 → PIT 基本面增量；状态写 `data/state/sync_status.json`，用 `GET /api/v1/data-health/sync-status` 读（`expected_schedule="18:00"`）。
+`akshare` 属于已废弃的旧刷新链路（默认关闭），不是当前三源之一。
 
 ---
 

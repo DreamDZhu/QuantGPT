@@ -37,23 +37,20 @@ QuantGPT is an **agent-driven factor research engine** — not a backtest librar
 The core architecture:
 
 ```
-LLM Agent (Claude Code / Claude Desktop)
+LLM Agent (Claude Code / Claude Desktop / Codex CLI)
     │
-    ├── MCP Tools (15 个)         ← Agent 的工具箱
-    │   ├── run_backtest           ← 全市场分组回测
-    │   ├── score_factor           ← 0-100 综合评分
+    ├── MCP Tools (16 个)          ← Agent 的工具箱（quantgpt/mcp_server.py）
+    │   ├── list_operators / list_universes / validate_expression
+    │   ├── run_backtest           ← 完整回测 + 同步报告
+    │   ├── score_factor           ← 初筛评分（0-100，A/B/C/D，不出报告）
+    │   ├── run_batch              ← 批量研究：逐条预检 / 断点续跑 / 默认异步报告
     │   ├── diagnose_factor        ← 失败模式诊断
     │   ├── run_anti_overfit       ← 4 项反过拟合检验
-    │   ├── run_rolling_validation ← Walk-forward 验证
-    │   ├── validate_expression    ← 语法校验
-    │   ├── list_operators         ← 60+ 算子文档
-    │   ├── list_universes         ← 股票池和基准
-    │   ├── wq_brain_submit        ← WQ BRAIN 单因子提交
-    │   ├── wq_brain_batch_submit  ← 批量参数扫描提交
-    │   ├── wq_brain_submit_by_ids ← 按 ID 提交
-    │   ├── wq_brain_list_alphas   ← 查询已提交 alpha
-    │   ├── wq_brain_check_alphas  ← 检查 alpha 状态
-    │   └── wq_brain_finalize_submissions ← 最终提交确认
+    │   ├── run_rolling_validation ← Walk-forward 样本外验证
+    │   ├── compute_factor_values  ← 因子截面值
+    │   └── wq_brain_submit / wq_brain_batch_submit / wq_brain_submit_by_ids /
+    │       wq_brain_list_alphas / wq_brain_check_alphas / wq_brain_finalize_submissions
+    │       （WorldQuant BRAIN，可选：需要自备账号）
     │
     ├── Evolution Engine           ← 因子进化引擎
     │   ├── MutationEngine (8 方向突变)
@@ -61,11 +58,13 @@ LLM Agent (Claude Code / Claude Desktop)
     │   ├── MetaEvolutionSelector (自适应策略)
     │   └── TrajectoryAnalyzer (轨迹分析)
     │
-    ├── WQ BRAIN Integration       ← WorldQuant 直连（可选）
-    │   ├── Dollar-neutral 模拟
-    │   └── 一键正式提交
+    ├── Research Integrity Layer   ← 让「同一把尺」可追溯
+    │   ├── EvalProfile (评价口径档案 + sha256 指纹，任务提交时冻结快照)
+    │   ├── PIT 基本面面板 (32 个时点指标，ANN_DATE+1 生效，缺失=NaN)
+    │   ├── 三源数据 (stockdb 镜像 / 星耀 / baostock 备用) + 每日 18:00 同步编排
+    │   └── 统一错误语义 (error_code + retryable) 与报告三态
     │
-    └── Knowledge Base             ← 跨会话知识积累
+    └── Knowledge Base             ← 跨会话知识积累（由 Agent 按 FACTOR_MINING 读写）
         ├── rules/    (已验证规则)
         ├── findings/ (经验发现)
         └── failures/ (已证伪路径)
@@ -79,20 +78,27 @@ QuantGPT 的模式是：**人类定义目标 → Agent 自治研究 → 人类�
 
 这不是接口层的区别（自然语言 vs. 代码），而是**决策权**的区别。Agent 自主决定：探索哪个方向、生成什么表达式、评估哪些指标、何时迭代、何时放弃、何时提交。
 
-### Production Track Record
+### What The Engine Actually Provides
 
-| Metric | Value |
-|:-------|:------|
-| 累计回测任务 | **370+** |
-| 单轮迭代（8 候选因子） | **~15 分钟** |
-| 表达式算子 | **60+（含非线性、三元、技术指标）** |
-| WQ BRAIN 提交（可选） | **3 个因子 IS 全部 PASS，已提交（最佳 Fitness 1.26）** |
+| 能力 | 现状 |
+|:-----|:-----|
+| MCP 工具 | **16 个**（10 本地研究 + 6 WQ BRAIN 可选） |
+| 表达式算子 | **76 个算子名**（本地分派 46 个：45 个真正本地可算 + `indneutralize` 仅语法通过；仅 WQ 远程 30 个），14 个 Alpha101 别名，9 列行情，48 个基本面字段 |
+| 批量研究 | MCP `run_batch`：逐条预检、逐条错误、瞬态重试、断点续跑、默认异步报告 |
+| 数据 | 三源（stockdb 镜像为权威源、星耀取基本面/成分、baostock 备用）；每日 18:00 同步编排 + 数据健康端点 |
+| 评价口径 | EvalProfile 档案（sha256 指纹）；任务提交时冻结快照，评分可追溯到同一把尺 |
+| 时点基本面 | PIT 面板 32 个指标（4 类，目录 36 项含 4 个日频派生），`ANN_DATE+1` 生效，缺失保留 NaN；目录见 `GET /api/v1/pit/catalog` |
+| 验证 | 5 维评分 + 4 项反过拟合检验 + Walk-Forward 滚动验证 + 三维回撤口径 |
+| WQ BRAIN | **可选**外部通路（需要自备账号）；本仓库的历史运行截图见 `example_factor/` |
 
 ---
 
-## Validated Results
+## Validated Results（历史运行记录）
 
-QuantGPT 产出的因子先经过本地多维评分 + 反过拟合验证，高质量因子还可选提交至 WQ BRAIN。以下 3 个因子已通过 WQ BRAIN IS 检测并正式提交：
+> 下面 3 个因子来自早前接入 WorldQuant BRAIN 的会话（需要 BRAIN 账号才能复现，本项目不因此获得任何平台资格）。
+> 它们说明的是「这条链路能跑通到哪一步」，不构成当前账号状态或未来绩效承诺；本地评分与 WQ 指标也不是同一把尺。
+
+QuantGPT 产出的因子先经过本地多维评分 + 反过拟合验证，高质量因子还**可选**提交至 WQ BRAIN。以下 3 个因子当时通过了 BRAIN 的 IS 检测并提交：
 
 | Factor | Expression | WQ Sharpe | WQ Fitness | WQ Returns | IS Tests | Status |
 |:-------|:-----------|:---------:|:----------:|:----------:|:--------:|:------:|
@@ -133,6 +139,8 @@ QuantGPT 产出的因子先经过本地多维评分 + 反过拟合验证，高�
 > **This is QuantGPT's defining capability.**
 >
 > Agent 读知识库、设计假设、批量实验、分析结果、积累知识、自我迭代，每个结论经过双模型交叉验证。
+>
+> 边界说明：**这一层是 Agent 的研究方法论，不是产品代码强制执行的流程。** 产品提供工具、校验与可复现口径（评分、评价口径档案、错误语义）；研究纪律、双模型评审、知识沉淀由 Agent 按 [FACTOR_MINING.md](docs/FACTOR_MINING.md) 的 6 阶段循环执行（双模型评审需要另外配置第二个模型）。
 
 ### Research Cycle
 
@@ -214,15 +222,16 @@ research_notes/knowledge/
 
 **Batch Concurrent Evaluation**
 
-单次提交 10-20 个因子表达式，并发回测 + 三波重试。结果按 fitness 降序排列。hs300 fitness < 0.1 时自动跳过 csi500 验证，节省算力。
+一次调用提交 10–20 个候选：`run_batch` 逐条预检表达式、逐条返回 `error_code`、瞬态失败自动重试一次、
+可用 `ledger_path` 断点续跑、默认 `async_report=true` 让报告在后台渲染。「hs300 明显不行就不跑 csi500」这类算力节约是 Agent 侧的决策，不是工具内置规则。
 
-```python
-from scripts.factor_miner import batch_evaluate
-results = batch_evaluate(
-    server, expressions, params,
-    max_concurrent=10
-)
+```text
+run_batch(plan_json='[{"expression":"…","tag":"rev-01"}, …]', universe="hs300",
+          start_date="2021-01-01", end_date="2023-12-31",
+          ledger_path="research_notes/ledger/rev.jsonl")
 ```
+
+HTTP 面等价脚本：`scripts/factor_miner.py::batch_evaluate(server, expressions, params, max_concurrent=10)`（两阶段并发 + 三波重试 + 按 fitness 降序）。
 
 </td>
 <td>
@@ -254,10 +263,10 @@ results = batch_evaluate(
 │             │         Core Engine          │                       │
 │  Agent      │  ┌──────────────────────┐   │   Data Layer          │
 │  Interface  │  │  Expression Parser   │   │  ┌─────────────────┐  │
-│             │  │  60+ operators       │   │  │ baostock (free)  │  │
-│ MCP Tools   │  │  WQ compatible       │   │  │ akshare (free)   │  │
-│ REST API    │  └──────────┬───────────┘   │  │ PolarDB (opt)    │  │
-│ Web UI      │  ┌──────────▼───────────┐   │  │ Parquet cache    │  │
+│             │  │  76 operators        │   │  │ stockdb mirror   │  │
+│ MCP 16 tools│  │  local + wq modes    │   │  │ xingyao HTTP     │  │
+│ REST API    │  └──────────┬───────────┘   │  │ baostock (bak)   │  │
+│ Web UI      │  ┌──────────▼───────────┐   │  │ read-only mirror │  │
 │ (monitor)   │  │  Backtest Engine     │   │  └─────────────────┘  │
 │             │  │  Rank-based grouping │   │                       │
 │             │  │  IC / group returns  │   │   AI Layer            │
@@ -267,6 +276,7 @@ results = batch_evaluate(
 │             │  │  Anti-overfit (4x)   │   │  │ Cross-review    │  │
 │             │  │  Walk-forward        │   │  │ Mutation engine │  │
 │             │  │                      │   │  └─────────────────┘  │
+│             │  │  EvalProfile+PIT     │   │  │ 18:00 data sync │  │
 │             │  │  WQ BRAIN (optional) │   │                       │
 │             │  └──────────────────────┘   │   Storage             │
 │             │                             │  ┌─────────────────┐  │
@@ -282,14 +292,14 @@ results = batch_evaluate(
 
 | Layer | Technology |
 |:------|:-----------|
-| Agent | Claude Code (skill loop) / Claude Desktop (MCP) |
-| Backend | Python 3.10+, FastAPI, uvicorn, SQLAlchemy 2.0 async |
+| Agent | Claude Code (skill loop) / Claude Desktop (MCP) / Codex CLI |
+| Backend | Python 3.11+, FastAPI, uvicorn, SQLAlchemy 2.0 async |
 | Database | SQLite (default, zero-config) / PostgreSQL (optional) |
-| AI/LLM | DeepSeek (factor generation + cross-review) |
-| Market Data | baostock + akshare (free) → Parquet cache |
+| AI/LLM (optional) | Any OpenAI-compatible endpoint（常用 DeepSeek；密钥不写在仓库里） |
+| Market Data | stockdb 本地 parquet 镜像（权威源）+ 星耀 xingyao-test HTTP + baostock 备用 → 每日 18:00 同步编排 |
 | Frontend | React 18 + TypeScript + Tailwind CSS 4 (monitoring dashboard) |
-| MCP | FastMCP (stdio / SSE / streamable-http) |
-| Report | QuantStats HTML |
+| MCP | FastMCP (stdio / SSE / streamable-http) — 16 tools |
+| Report | QuantStats HTML（同步 / 后台生成 / 明确跳过三态） |
 
 ---
 
@@ -297,12 +307,12 @@ results = batch_evaluate(
 
 ### 1. Expression Parser — The Core Differentiator
 
-自研的表达式解析器（`expression_parser.py`, 1000+ lines）是整个系统的核心：
+自研的表达式解析器（`quantgpt/expression_parser.py`，真源）是整个系统的核心：
 
-- **60+ 算子**：截面（`rank`, `zscore`）、时序（`ts_corr`, `decay_linear`）、非线性（`sigmoid`, `tanh`, `sign_power`）、条件/三元（`where`, `trade_when`, `? :`）、技术指标（`rsi`, `macd`, `atr`）
-- **双模式**：`mode="local"` 开放全部 60+ 算子，`mode="wq"` 仅允许 WQ BRAIN 兼容子集（可选提交前校验）
-- **语义正确的截面/时序分离**：`rank()` 按 `trade_date` 分组（截面），`ts_mean()` 按 `stock_code` 分组（时序），自动处理分组逻辑
-- **安全约束**：递归深度限制、窗口上限、表达式长度限制，防止恶意输入
+- **76 个算子名**：本地分派 46 个（45 个真正本地可算 —— 截面 `rank`/`zscore`、时序 `ts_corr`/`decay_linear`、非线性 `sign_power`/`tanh`、条件 `where`/`trade_when`、技术指标 `rsi`/`macd`/`atr`/`boll_*`；`indneutralize` 只过语法，本地计算直接报错；`pow` 是 `power` 别名不单独计数）+ 仅 WQ BRAIN 远程 30 个；另有 14 个 Alpha101 兼容别名
+- **双模式**：`mode="local"` 只允许本地可计算算子（WQ-only 直接报错），`mode="wq"` 允许全部 76 个（用于 BRAIN 提交前校验，并对 `tanh`/`sigmoid`/`ema` 等给出替换写法）
+- **语义正确的截面/时序分离**：`rank()` 按 `trade_date` 分组（截面，pct 排名），`ts_mean()` 按 `stock_code` 分组（时序）；`scale(x)` 是 min-max 归一到 [0,1]，与 BRAIN 的「除以绝对值最大」不同
+- **硬校验**：窗口 `N ≤ 500`、嵌套深度 ≤ 100、长度 ≤ 1000、非法窗口表达式（`ts_mean(close, 10+2)`）报错；`indneutralize` 本地不可用；「常数与价格相减」这类量纲错误会被拦截
 
 ### 2. Three-Layer Anti-Overfit System
 
@@ -334,18 +344,25 @@ TrajectoryAnalyzer → MetaEvolutionSelector → Strategy Execution
 | **Web UI** | Monitoring dashboard | 任务监控、报告查看、因子库管理 |
 
 <details>
-<summary><b>MCP Tools (15 个)</b></summary>
+<summary><b>MCP Tools（16 个 = 10 本地 + 6 WQ BRAIN 可选）</b></summary>
 
 | Tool | Description |
 |:-----|:------------|
-| `list_operators` | 全部算子文档 |
-| `list_universes` | 股票池和基准 |
-| `validate_expression` | 语法校验 |
-| `run_backtest` | 完整回测 |
-| `score_factor` | 评分（0–100, A/B/C/D） |
-| `diagnose_factor` | 失败模式诊断 + 改进建议 |
+| `list_operators` | 76 个算子文档 + 别名 + WQ 替换写法 |
+| `list_universes` | 股票池、基准清单与基准自动配对口径（参数校验接受 `VALID_UNIVERSES` 的 7 个值） |
+| `validate_expression` | 语法校验（`mode="local"` / `mode="wq"`） |
+| `run_backtest` | 完整分组回测 + 同步 QuantStats 报告 |
+| `score_factor` | 评分（0–100, A/B/C/D）；返回 `backtest_summary`/`metrics`，`score_only=true`、`report_status="skipped"` |
+| `run_batch` | 批量研究：逐条预检、逐条错误、瞬态重试、断点续跑、默认异步报告 |
+| `diagnose_factor` | 失败模式诊断 + 定向突变建议 |
 | `run_anti_overfit` | 4 项反过拟合检验 |
-| `run_rolling_validation` | Walk-forward 验证 |
+| `run_rolling_validation` | Walk-forward 滚动验证 |
+| `compute_factor_values` | 因子截面值（供下游组合构建 / 外部分析） |
+| `wq_brain_submit` / `wq_brain_batch_submit` / `wq_brain_submit_by_ids` | 提交 BRAIN 模拟与正式提交（≤10 / ≤36 / ≤50） |
+| `wq_brain_list_alphas` / `wq_brain_check_alphas` / `wq_brain_finalize_submissions` | 查询 alpha 状态与 SC 结果（≤50 / ≤100 / ≤100） |
+
+工具名、参数与默认值的真源是 `quantgpt/mcp_server.py`；调用形态与错误语义见 [MCP Guide](docs/MCP_GUIDE.md)。
+所有工具（除 `validate_expression`）失败时返回同一份错误信封：`{error, error_code, retryable, stage, details}`。
 
 </details>
 
@@ -357,11 +374,12 @@ TrajectoryAnalyzer → MetaEvolutionSelector → Strategy Execution
 |:-----------|:------:|:------:|:------:|:------:|
 | Research mode | Human writes code | Human writes code | Human prompts, tool executes | **Agent autonomously researches** |
 | Factor discovery | Manual | Manual | One-shot LLM | **Multi-round evolution + knowledge base** |
-| Anti-bias | Researcher judgment | None | None | **Dual-LLM mandatory cross-review** |
-| Knowledge accumulation | Personal notes | None | Lost between sessions | **Structured KB across sessions** |
+| Anti-bias | Researcher judgment | None | None | **双模型交叉评审（Agent 侧方法论，需另配一个模型）+ 强制研究纪律** |
+| Knowledge accumulation | Personal notes | None | Lost between sessions | **Structured KB across sessions（Agent 按 FACTOR_MINING 读写 research_notes/）** |
 | Anti-overfit | -- | -- | -- | **4 statistical tests + walk-forward** |
-| WQ BRAIN (optional) | -- | -- | -- | Operator-aligned + direct submission |
-| MCP / AI Agent | -- | -- | -- | **15 tools, skill-loop orchestration** |
+| Reproducible grading | -- | -- | -- | **EvalProfile 档案 + sha256 指纹（任务提交时冻结）** |
+| WQ BRAIN (optional) | -- | -- | -- | Operator-aligned + direct submission（自备账号） |
+| MCP / AI Agent | -- | -- | -- | **16 tools, skill-loop orchestration** |
 | Live trading | Yes | Limited | -- | -- |
 | Intraday data | Yes | Yes | -- | Daily only |
 
@@ -377,30 +395,41 @@ make setup   # creates venv, installs deps, generates .env
 make run     # starts server at http://localhost:8003
 ```
 
-Add MCP configuration to Claude Code or Claude Desktop:
+Add MCP configuration to Claude Code (`.mcp.json`, 仓库根) or Claude Desktop (`claude_desktop_config.json`)。**command 用绝对路径**，相对路径在 Claude Desktop 里解析不到：
 
 ```json
 {
   "mcpServers": {
     "quantgpt": {
-      "command": "python",
+      "command": "/absolute/path/to/QuantGPT/.venv/bin/python",
       "args": ["-m", "quantgpt"]
     }
   }
 }
 ```
 
-Then let the Agent work: *"在沪深300上挖掘高质量因子"*
+Windows 写法：`"command": "G:\\path\\to\\QuantGPT\\.venv\\Scripts\\python.exe"`。
+表达式模式不需要任何 API Key；只有想用 LLM 生成因子（`auto_backtest` 的自然语言入口）或提交 BRAIN 时才需要配置 `DEEPSEEK_API_KEY` / `WQ_BRAIN_*`。
+
+Then let the Agent work: *"在沪深300上挖掘高质量因子，先初筛再批量精评"*
 
 ### Option 2: Expression Mode (No LLM Required)
 
 ```bash
-# Direct expression backtest via API
-curl -X POST http://localhost:8003/api/v1/auto_backtest \
+# 直接表达式回测：接口字段是 prompt（可写表达式，也可写自然语言）
+curl -s -X POST http://localhost:8003/api/v1/auto_backtest \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <token>" \
-  -d '{"expression": "rank(close / ts_mean(close, 20))", "universe": "hs300"}'
+  -d '{
+    "prompt": "rank(close / ts_mean(close, 20))",
+    "universe": "hs300",
+    "start_date": "2021-01-01",
+    "end_date": "2023-12-31"
+  }'
+# → 202 {"task_id":"…","status":"pending",…}（当前版本无认证，不传 Authorization）
+curl -s "http://localhost:8003/api/v1/tasks/<task_id>"   # 轮询到 completed
 ```
+
+不写日期时：起始取下限 `2014-01-01`，结束取本地数据的最新交易日。
 
 ### Windows Quick Start
 
@@ -431,7 +460,9 @@ python -m quantgpt --transport http
 > - 如果端口被占用：`netstat -ano | findstr :8003` 查进程，`taskkill /PID <pid> /F` 杀掉
 > - 也可以使用 WSL2（`wsl --install`），体验与 macOS/Linux 完全一致
 
-**Zero config by default**: SQLite database, baostock + akshare free data. See [full Quick Start guide](docs/QUICKSTART.md) for details.
+**默认零配置**：数据库用 SQLite，行情读本地 stockdb parquet 镜像（`QUANTGPT_MIRROR_DIR`，默认 `G:/ptrade/data/mirror`），镜像缺数据时 baostock 兜底；表达式回测不需要任何 API Key。
+启动后先自检：`curl http://localhost:8003/api/v1/health` 与 `curl http://localhost:8003/api/v1/data-health/summary`（后者会给出默认起止日与数据覆盖）。
+See [full Quick Start guide](docs/QUICKSTART.md) for details.
 
 <details>
 <summary><b>Optional: DeepSeek API (for factor generation & cross-review)</b></summary>
@@ -458,7 +489,7 @@ alembic upgrade head
 <details>
 <summary><b>Expression Examples</b></summary>
 
-**Local backtest** — works out of the box with baostock/akshare data:
+**Local backtest** — 读本地 stockdb 镜像（缺失时 baostock 兜底），无需 API Key：
 
 ```python
 # 20-day momentum
@@ -474,7 +505,7 @@ decay_linear(rank(ts_corr(vwap, volume, 10)), 5)
 -1 * rank(ts_av_diff(close, 10)) + rank(roe)
 ```
 
-**WQ BRAIN remote (optional)** — these expressions use fields only available via WQ BRAIN submission:
+**WQ BRAIN remote (optional)** — 这些表达式用到 BRAIN 才有的字段，本地跑会报未知列；括号里的 Fitness/Sharpe 是当时的 BRAIN 运行记录，不是当前账号状态：
 
 ```python
 # Debt-momentum composite — BRAIN submitted, Fitness 1.26, Sharpe 1.77
@@ -496,11 +527,17 @@ decay_linear(rank(ts_corr(vwap, volume, 10)), 5)
 ```
 quantgpt/
 ├── quantgpt/                    # Backend (Python)
-│   ├── expression_parser.py     # Factor expression parser (60+ ops, WQ compatible)
-│   ├── backtest.py              # Rank-based group backtest engine
-│   ├── market_data.py           # baostock/akshare → Parquet cache
-│   ├── api_server.py            # FastAPI REST API + SSE
-│   ├── mcp_server.py            # FastMCP server (15 tools — Agent's toolkit)
+│   ├── expression_parser.py     # 76 个算子名（46 本地 + 30 WQ-only）、14 别名、9 列 + 48 基本面字段
+│   ├── backtest.py              # Rank-based group backtest engine（含 0.3% 换手成本扣减）
+│   ├── market_data.py           # stockdb 镜像 / 星耀 / baostock 三源取数与成分
+│   ├── mirror_placeholder_clean.py + placeholder_rows.py  # 镜像占位行清洗与标记补齐
+│   ├── sync_orchestrator.py     # 每日 18:00 三源同步编排（data_health / 日志 / 排程）
+│   ├── pit_fundamentals.py / pit_catalog.py / pit_incremental.py / pit_maintenance.py  # PIT 面板（32 指标）
+│   ├── fundamental_data.py / fundamentals_xingyao.py / fundamental_history.py  # 基本面口径与缓存
+│   ├── eval_profile.py          # 评价口径档案（评分/反过拟合/报告指标/基准配对）+ sha256 指纹
+│   ├── api_server.py            # FastAPI REST API + SSE + 排程
+│   ├── mcp_server.py            # FastMCP server（16 tools — Agent 工具箱真源）
+│   ├── mcp_errors.py            # 统一错误信封（error_code / retryable / stage）
 │   ├── iteration.py             # 3-phase evolutionary iteration
 │   ├── mutation_engine.py       # 8 directed mutation strategies
 │   ├── crossover_engine.py      # High-score factor crossover
@@ -511,14 +548,15 @@ quantgpt/
 │   ├── wq_simulate.py           # Dollar-neutral simulator
 │   ├── wq_brain_client.py       # WQ BRAIN API (optional)
 │   ├── neutralize.py            # Industry & cap neutralization
-│   ├── daily_summary.py         # LLM-powered daily market report
-│   └── routes/                  # API route modules
+│   ├── daily_summary.py / weekly_report.py  # 定时研究简报（15:30 / 周一 09:03）
+│   └── routes/                  # API route modules（含 pit.py / eval_profiles.py / data_health.py）
 ├── frontend/                    # React 18 + TypeScript + Tailwind CSS 4
 │   └── src/components/          # Monitoring dashboard
 ├── scripts/
-│   └── factor_miner.py          # Batch factor evaluation toolkit
-├── tests/                       # 74 tests (parser + backtest + WQ simulate)
-├── example_factor/              # BRAIN validation screenshots
+│   ├── factor_miner.py          # HTTP 面的批跑工具库（含 batch_evaluate）
+│   └── ops/                     # 运维脚本（如 rebuild_pit_panel.py）
+├── tests/                       # 100 个测试文件（解析器 / 回测 / API / MCP / PIT / 口径）
+├── example_factor/              # BRAIN validation screenshots（历史运行记录）
 └── docs/                        # Architecture, API, MCP, Mining guides
 ```
 
@@ -526,9 +564,11 @@ quantgpt/
 
 ## Limitations
 
-- **Daily frequency only** — no intraday backtesting
-- **A-share market only** — China mainland equities
+- **Daily frequency only** — 因子口径是日频（分钟级数据可取，但不参与回测）
+- **A-share market only** — 中国大陆股票；池内成分按时点还原，退市样本已包含
+- **Group-level backtest, not execution** — 分组多空与换手成本（默认 0.3%）是近似，不含涨跌停/停牌撮合细节
 - **Agent quality depends on LLM** — better models produce better factors
+- **WQ BRAIN 是外部可选服务** — 需要自备账号；本仓库不因此获得 consultant 资格或任何平台承诺
 
 ---
 

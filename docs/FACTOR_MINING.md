@@ -8,7 +8,8 @@ AI-driven autonomous factor research loop: read notes → design factors → bac
 
 QuantGPT includes a systematic factor mining framework that combines LLM-based factor design with rigorous statistical validation. The process is structured into 6 phases, with built-in research discipline and cross-review mechanisms.
 
-The core tooling lives in [`scripts/factor_miner.py`](../scripts/factor_miner.py) — a stateless utility library for batch-submitting factor expressions to the QuantGPT server and parsing results.
+**Batch research has one integrated surface: the MCP tool `run_batch`** (see [Tool Selection](#tool-selection工具选择) and [MCP_GUIDE.md](MCP_GUIDE.md)).
+[`scripts/factor_miner.py`](../scripts/factor_miner.py) is a stateless helper library that drives the HTTP face instead (submit + poll + parse); it is useful for scripts and CI, but anything a research round needs — per-item preflight, ledger resume, async reports, error codes — `run_batch` already does.
 
 ---
 
@@ -36,26 +37,47 @@ Hard rules:
 
 ### Phase 0: Environment Check & Context Loading
 
-1. Verify the backtest server is healthy
-2. Load the target research notebook (e.g., `research_notes/archive/factor-mine-reversal.md`)
-3. Review: current baseline (expression + metrics), key findings, completed experiments (avoid repeats), next directions
-4. Load the knowledge base (`research_notes/knowledge/INDEX.md`): rules (must follow), findings (reference), failures (do not repeat)
-5. Identify starting point: first uncompleted direction
+1. Verify the backtest server is healthy: `GET /api/v1/health`, plus `GET /api/v1/data-health/summary` for data coverage and the current default date range (`min_start_date` / `default_start_date` / `default_end_date`)
+2. Check which evaluation profile is active: `GET /api/v1/eval-profiles` (`active_fingerprint`). Scores are only comparable within the same fingerprint — a new profile is a new measuring stick
+3. Load the target research notebook (e.g., `research_notes/archive/factor-mine-reversal.md`)
+4. Review: current baseline (expression + metrics), key findings, completed experiments (avoid repeats), next directions
+5. Load the knowledge base (`research_notes/knowledge/INDEX.md`): rules (must follow), findings (reference), failures (do not repeat)
+6. Identify starting point: first uncompleted direction
 
 ### Phase 1: Factor Design
 
 Design 1–3 factor expressions based on research context and knowledge base:
 
 - **State hypothesis** (one sentence)
-- **Use valid operators** — 50+ available (see [Operator Reference](#operator-reference) below)
-- **Constraints**: max 300 characters, max 8 nesting levels, no forbidden variable names
+- **Use valid operators** — the parser dispatches **76 operator names** (46 computable locally + 30 WQ-only), plus 14 Alpha101-compatible aliases: see [Operator Reference](#operator-reference)
+- **Method constraints** (research discipline, not parser limits): keep expressions short and shallow. The parser's hard limits are larger — window `N ≤ 500`, nesting depth ≤ 100, expression length ≤ 1000 — but a factor that needs those is already too complex to reason about.
 - **Design principles**:
   - Ratio > multiplication > addition: `rank(A/(B+eps))` > `rank(A)*rank(B)`
   - Nonlinear compression: `sign_power`, `tanh`, `sigmoid` for extreme values
   - Conditional gating: `where()`, `trade_when()` for regime-dependent behavior
   - Simplicity: >4 nesting levels usually degrades performance
+- **Check it first**: `validate_expression(expression, mode="local")` (or `mode="wq"` when the expression is meant for BRAIN)
 
 ### Phase 2: Batch Backtest Submission
+
+Primary path — MCP `run_batch` (one call, whole batch, reports rendered in the background by default):
+
+```text
+run_batch(
+  plan_json = '[{"expression": "rank(ts_delta(close, 5) / ts_shift(close, 5))", "tag": "rev-01"}, ...]',
+  universe = "hs300", start_date = "2021-01-01", end_date = "2023-12-31",   # 显式窗口，别依赖函数默认
+  ledger_path = "research_notes/ledger/rev-2026-12.jsonl",   # 断点续跑
+  summary_path = "research_notes/ledger/rev-2026-12.csv",
+  retry_transient = 1,
+)   # async_report 保持默认 true：候选批与最终批必须带报告
+```
+
+- Illegal items are pre-checked and reported as `status="invalid"` (they are never submitted); a failing item never blocks the rest.
+- Read `items[].error_code` to decide the next step: `validation` → fix the expression; `data_unavailable` → change universe / date window; only `memory` / `worker_crash` / `timeout` are worth re-submitting.
+- Date range: start no earlier than `2014-01-01`; long ranges are allowed (a >10-year window only produces a performance hint). Start with a 2–3 year window to test direction, then run the full range.
+- Benchmark: leave `benchmark` unset / `auto` — it pairs with the universe. Only pin `sh000001` when you deliberately want the Shanghai Composite as reference.
+
+Alternative (HTTP face, for scripts / CI):
 
 ```python
 from scripts.factor_miner import batch_evaluate
@@ -71,17 +93,15 @@ results = batch_evaluate(
         "universe": "hs300",
         "holding_period": 5,
         "n_groups": 5,
-        "benchmark": "hs300",
         "start_date": "2021-01-01",
-        "end_date": "2024-12-31",
+        "end_date": "2023-12-31",
     },
     max_concurrent=10,
 )
 ```
 
-- Two-phase concurrency: submit all (with 3-wave retry), then poll all
-- Results sorted by fitness descending
-- If hs300 fitness < 0.1, skip csi500 validation
+- Two-phase concurrency: submit all (with up to 3 retry waves), then poll all; results sorted by fitness descending.
+- The "skip the csi500 pass when the hs300 pass is clearly dead" rule is an **agent-side compute-saving heuristic**, not something `factor_miner.py` implements.
 - Tool choice for this step is fixed by **Tool Selection（工具选择）** above: a candidate or final
   batch must produce reports (`run_batch` with the default `async_report=true`, or `run_backtest`
   for a single factor); `score_factor` is screening only and never produces a report.
@@ -145,9 +165,12 @@ Output all A/B-rated factors, key findings, new knowledge base entries, and sugg
 
 ## Operator Reference
 
+真源 `quantgpt/expression_parser.py`：解析器分派 **76 个算子名**（本地分派 46 个 —— 45 个真正本地可算，`indneutralize` 只过语法 —— 加 30 个仅 WQ 远程），
+另有 14 个 Alpha101 兼容别名、9 列行情数据、48 个可请求的基本面字段。逐项清单见 [API_DOC.md](API_DOC.md#因子表达式语法)。
+
 ### WQ BRAIN Compatible Operators
 
-These operators produce expressions that can be directly submitted to WorldQuant BRAIN for independent validation.
+These operators produce expressions that can be submitted to WorldQuant BRAIN for independent validation (`validate_expression(..., mode="wq")` checks that).
 
 | Category | Operators |
 |----------|-----------|
@@ -157,8 +180,11 @@ These operators produce expressions that can be directly submitted to WorldQuant
 | Time-series | `ts_mean`, `ts_std`, `ts_max`, `ts_min`, `ts_sum`, `ts_shift`, `ts_delta`, `ts_rank`, `ts_argmax`, `ts_argmin`, `ts_av_diff`, `ts_corr`, `ts_cov`, `decay_linear`, `product` |
 | Conditional | `where(cond, t, f)`, `trade_when(cond, alpha, hold)` |
 | Binary | `max(a, b)`, `min(a, b)` |
-| Special | `adv20`, `returns`, `vwap`, `cap` |
-| Variables | `open`, `high`, `low`, `close`, `volume`, `market_cap` |
+| Special | `adv{N}` (e.g. `adv20`), `returns`, `vwap`, `cap` |
+| Variables (WQ side) | `open`, `high`, `low`, `close`, `volume`, `market_cap` + WQ 专有字段（`enterprise_value`、`debt`、`sales`、`est_eps`、`mdf_*` 等） |
+| WQ-only operators (30) | `vector_neut`, `group_neutralize`, `group_mean`, `ts_regression`, `ts_decay_exp_window`, `ts_ir`, `ts_skewness`, `ts_kurtosis`, `ts_backfill`, `normalize`, `quantile`, `pasteurize`, `bucket`, `humpdecay`, `vec_*` …（本地解析会直接报「仅在 WQ 模式下可用」） |
+
+> WQ BRAIN 是**可选**的外部通路：需要自备 BRAIN 账号（`WQ_BRAIN_EMAIL` / `WQ_BRAIN_PASSWORD`），它不改变本地口径，也不构成「提交必然通过审核」的承诺。
 
 ### Local-Only Operators
 
@@ -172,7 +198,22 @@ Available for local research but not accepted by BRAIN. Use the WQ substitution 
 | `clip(x, lo, hi)` | `max(lo, min(hi, x))` |
 | `ts_zscore(x, N)` | `(x - ts_mean(x,N)) / ts_std(x,N)` |
 | `ema/sma/wma` | `decay_linear(x,N)` / `ts_mean(x,N)` |
-| `rsi/macd/obv/atr` | Hand-write with base operators |
+| `rsi/macd/obv/atr/boll_*` | Hand-write with base operators |
+| `indneutralize(x, industry)` | 本地模式不支持（缺行业分类数据）；WQ 侧用 `group_neutralize` |
+| 本地独有列 `amount`, `pct_change`, `turnover_rate`, `float_market_cap`, `shares`（`_LOCAL_ONLY_COLUMNS`） | `vwap`, `returns`, `volume / adv20`, `market_cap` |
+
+### Fields & columns（本地）
+
+| 类别 | 可请求项 |
+|------|----------|
+| 行情列（9，真源 `expression_parser._PRICE_COLUMNS`） | `open`, `high`, `low`, `close`, `volume`, `amount`, `pct_change`, `market_cap`, `shares` |
+| 解析器标记的本地独有列（5，真源 `_LOCAL_ONLY_COLUMNS`） | `amount`, `pct_change`, `turnover_rate`, `float_market_cap`, `shares` —— WQ 侧要换成 `vwap` / `returns` / `volume / adv20` / `market_cap` |
+| 特殊变量 | `vwap`, `returns`, `cap`, `day`, `weekday`, `month`, `adv{N}` |
+| 基本面字段（48） | 既有基本面口径（`roe`、`np_margin`、`yoy_pni`、`debt_ratio`、`pe`、`pb`、`ps` …）∪ PIT 面板 32 指标，去重后 48 |
+| PIT 面板（32 指标 / 4 类，目录共 36 项含 4 个日频派生） | `profitability` 9 · `growth` 4 · `quality` 16 · `valuation` 7（如 `roe_ttm`、`net_profit_yoy`、`accruals`、`ocf_to_netprofit`、`bps`）；日频派生 `pe` / `pb` / `ps` / `dividend_yield` |
+
+PIT 目录用 `GET /api/v1/pit/catalog` 读（含每个指标的公式、来源表、单位与逐期覆盖率），面板状态用 `GET /api/v1/pit/status`。
+基本面字段缺失就是 NaN —— 用 `where()` / `rank()` 时先假设它会缺失，不要指望 0 填充。
 
 ### Proven Expression Templates
 

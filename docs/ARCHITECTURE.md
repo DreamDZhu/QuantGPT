@@ -5,28 +5,32 @@ QuantGPT 是 Agent-Driven 的因子研究引擎。核心架构分为六层：Age
 ## System Overview
 
 ```
-LLM Agent (Claude Code / Claude Desktop)
+LLM Agent (Claude Code / Claude Desktop / Codex CLI)
     │
-    ├── MCP Tools (14 个)            ← Agent 的工具箱
-    │   ├── run_backtest              ← 全市场分组回测
-    │   ├── score_factor              ← 0-100 综合评分
+    ├── MCP Tools (16 个)            ← Agent 的工具箱（真源 quantgpt/mcp_server.py）
+    │   ├── list_operators / list_universes / validate_expression
+    │   ├── run_backtest              ← 全市场分组回测 + 同步报告
+    │   ├── score_factor              ← 0-100 初筛评分（score_only=true，报告三态恒 skipped）
+    │   ├── run_batch                 ← 批量研究：逐条预检 / 逐条错误 / 瞬态重试 / 断点续跑 / 默认异步报告
     │   ├── diagnose_factor           ← 失败模式诊断
     │   ├── run_anti_overfit          ← 4 项反过拟合检验
     │   ├── run_rolling_validation    ← Walk-forward 验证
-    │   ├── validate_expression       ← 语法校验（local/wq 双模式）
-    │   ├── list_operators / list_universes
+    │   ├── compute_factor_values     ← 因子截面值（≤750 天，预热 260 天）
     │   ├── wq_brain_submit           ← WQ BRAIN 单因子提交
-    │   ├── wq_brain_batch_submit     ← 批量参数扫描提交
+    │   ├── wq_brain_batch_submit     ← 批量参数扫描提交（≤36 组合）
     │   ├── wq_brain_submit_by_ids    ← 按 ID 提交
     │   ├── wq_brain_list_alphas      ← 查询已提交 alpha
     │   ├── wq_brain_check_alphas     ← 检查 alpha 状态
     │   └── wq_brain_finalize_submissions ← 最终提交确认
+    │       （WQ BRAIN 6 个工具是可选通路，需要自备账号）
     │
-    ├── REST API                      ← 程序化访问
-    │   ├── /api/v1/auto_backtest
-    │   ├── /api/v1/wq-brain/submit
-    │   ├── /api/v1/wq-brain/batch
-    │   └── ...
+    ├── REST API                      ← 程序化访问（无认证；完整清单见 GET /openapi.json）
+    │   ├── /api/v1/auto_backtest     ← 必填字段只有 prompt
+    │   ├── /api/v1/tasks、/tasks/stats、/tasks/{id}/report
+    │   ├── /api/v1/eval-profiles      ← 评价口径档案 + sha256 指纹
+    │   ├── /api/v1/pit/status、/api/v1/pit/catalog
+    │   ├── /api/v1/data-health/*、/api/v1/admin/scheduled-jobs
+    │   └── /api/v1/wq-brain/*
     │
     └── Web UI (monitoring)           ← 任务监控 + 报告查看
 ```
@@ -38,20 +42,26 @@ LLM Agent (Claude Code / Claude Desktop)
 **关键设计**：
 - **截面 vs 时序分离**：`rank()`, `zscore()` 按 `trade_date` 分组计算（截面算子）；`ts_mean()`, `ts_corr()` 按 `stock_code` 分组计算（时序算子）
 - **递归下降解析**：支持嵌套、运算符优先级、比较/逻辑操作
-- **安全约束**：`MAX_DEPTH=100` 防止栈溢出，窗口上限防止 OOM
+- **安全约束**：`MAX_WINDOW=500`、`MAX_DEPTH=100`、`MAX_EXPRESSION_LENGTH=1000`；窗口参数必须是整数（`ts_mean(close, 10+2)` 直接报错）
+
+**算子规模**：解析器分派 **76 个算子名**（本地分派 46 个：45 个真正本地可算 + `indneutralize` 仅语法通过；仅 WQ 远程 30 个），另有 14 个 Alpha101 兼容别名（`Sub`/`Max`/`Log`/`IndNeutralize` …）。
 
 **算子分类**：
 
 | 类型 | 算子 | 分组方式 |
 |------|------|----------|
 | 截面 | rank, zscore, scale, sign | 按 trade_date |
-| 时序 | ts_mean, ts_std, ts_corr, decay_linear, ... | 按 stock_code |
-| 分组 | group_rank, group_zscore, group_neutralize | 按 group × trade_date |
-| 技术指标 | ema, sma, rsi, macd, atr, boll_* | 按 stock_code |
-| 无状态 | abs, log, sqrt, tanh, sigmoid | 无分组 |
-| WQ-only 远程 | vector_neut, trade_when, pasteurize, bucket, vec_*, indneutralize | 仅语法校验 |
+| 时序 | ts_mean, ts_std, ts_corr, ts_delta, decay_linear, … | 按 stock_code |
+| 双序列时序 | ts_corr, ts_cov, ts_regression | 按 stock_code（成对） |
+| 分组 | group_rank, group_zscore（本地）；group_neutralize, group_mean（仅 WQ） | 按 group × trade_date |
+| 技术指标 | ema, sma, wma, rsi, macd, obv, atr, boll_*, ts_zscore | 按 stock_code |
+| 无状态 | abs, log, sqrt, tanh, sigmoid, exp, clip, where | 无分组 |
+| WQ-only 远程（30） | vector_neut, pasteurize, bucket, vec_*, ts_decay_exp_window, ts_ir, normalize, … | 仅语法校验 |
 
-**双模式**：`mode="wq"` 支持 WQ BRAIN 全字段（价量 + 基本面 + MDF + 新闻 + 期权 + 关系数据 80+ 字段）和 WQ-only 远程算子（30+），本地做语法校验但不执行计算；`mode="local"` 开放本地可计算的全部算子。
+注意两处语义差异与一处不可用：`scale(x)` 本地是 min-max 归一到 [0,1]，与 BRAIN 的「除以绝对值最大」不同；
+`trade_when` 与 `indneutralize` 不属同一类 —— `trade_when` 本地可用，`indneutralize` 本地直接报错（缺行业分类数据，仅 `mode="wq"` 接受）。
+
+**双模式**：`mode="wq"` 接受全部 76 个算子与 WQ 专有字段（价量 + 基本面 + MDF + 新闻 + 期权 + 关系数据），只做语法校验并给出 `tanh`/`sigmoid`/`ema`/`ts_zscore` 等的本地替换写法；`mode="local"` 只允许本地可计算算子，WQ-only 算子直接抛错。
 
 ## 2. Backtest Engine (`backtest.py`)
 
@@ -96,28 +106,33 @@ Rank-based 分组回测引擎。
 - Fitness = Sharpe × √(|Returns| / max(Turnover, 0.125))
 - IS test compatibility scoring
 
-## 4. Data Pipeline (`market_data.py`)
+## 4. Data Pipeline
 
-多数据源 + Parquet 缓存。
+三个数据源 + 只读镜像 + 每日同步编排（真源 `quantgpt/market_data.py`、`quantgpt/sync_orchestrator.py`）。
 
 ```
 Request
   │
-  ├──▶ Parquet Cache (local, zero-latency)
-  │       │ miss
-  ├──▶ baostock (free, T+1 delay)
-  │       │ miss
-  └──▶ akshare (free, same-day data)
+  ├──▶ stockdb 本地 parquet 镜像（QUANTGPT_MIRROR_DIR，默认 G:/ptrade/data/mirror）
+  │       权威源：日K + 复权 + 指数；只读，产品侧不写镜像
+  │       缺失时按 stale_data / missing_data / data_unavailable 明确报错，不静默补零
+  ├──▶ 星耀 xingyao-test HTTP（基本面与 PIT 面板、指数成分、60m、实时行情）
+  └──▶ baostock（备用/兜底：跨进程会话锁，官方禁止并发）
 ```
 
-**缓存策略**：
-- 按股票单独缓存为 Parquet 文件：`data/stocks/{code}.parquet`
-- 请求时先检查缓存覆盖范围，仅增量获取缺失数据
+**股票池**：参数校验接受 7 个值（`schemas.py:VALID_UNIVERSES`）—— `small_scale`、`hs300`、`zz500`/`csi500`、`csi1000`、`csi2000`、`sz50`；
+MCP 的 `list_universes` 只描述其中 5 个（small_scale/hs300/csi500/csi1000/csi2000）并给出基准配对口径。
+成分按时点还原（星耀时点成分优先，`universe_date` 可显式指定），回看区间包含已退市样本。
 
-**股票池**：
-- `small_scale`：5 只蓝筹（静态，快速测试用）
-- `hs300`：沪深 300（动态获取成分股）
-- `csi500`/`csi1000`/`csi2000`：中证系列
+**PIT 基本面面板**（`pit_fundamentals.py` / `pit_catalog.py`）：4 类共 32 个时点指标，目录另有 4 个日频派生估值
+（`pe`/`pb`/`ps`/`dividend_yield`，由不复权收盘价派生）。口径：`ANN_DATE + 1 个交易日` 生效；缺失保留 NaN（不补 0、不均值）；
+逐期覆盖率 <60% 的指标在目录里标 `usable=false`。
+
+**每日同步编排**（`sync_orchestrator.py`，`QUANTGPT_SYNC_ENABLED` 开关，默认关闭）：18:00 编排三源同步、
+写 `data/state/sync_status.json` 与运行日志，产出 `/api/v1/data-health/*` 的覆盖率与新鲜度结论。
+
+**日期口径**（`quantgpt/schemas.py`）：`FACTOR_RESEARCH_MIN_DATE = "2014-01-01"` 为硬下限；未显式给日期时起点取该下限、
+终点取 `meta.json` 中 `codes[*].last` 的最近交易日；超过 10 年不设上限，只给性能提示。
 
 ## 5. Evolution Engine
 
@@ -130,12 +145,25 @@ Request
 
 ### MCP Server (`mcp_server.py`)
 
-14 个 MCP 工具，供 Claude Code / AI Agent 直接调用：
-- `list_operators` / `list_universes`
-- `validate_expression` / `run_backtest` / `score_factor`
-- `diagnose_factor` / `run_anti_overfit` / `run_rolling_validation`
-- `wq_brain_submit` / `wq_brain_batch_submit` / `wq_brain_submit_by_ids`
-- `wq_brain_list_alphas` / `wq_brain_check_alphas` / `wq_brain_finalize_submissions`
+**16 个 MCP 工具**（10 本地 + 6 WQ BRAIN），供 Claude Code / Claude Desktop / Codex CLI 直接调用：
+
+- 元数据与校验：`list_operators` / `list_universes` / `validate_expression`
+- 研究：`run_backtest` / `score_factor` / `run_batch` / `diagnose_factor` / `run_anti_overfit` / `run_rolling_validation` / `compute_factor_values`
+- WQ BRAIN（可选）：`wq_brain_submit` / `wq_brain_batch_submit` / `wq_brain_submit_by_ids` / `wq_brain_list_alphas` / `wq_brain_check_alphas` / `wq_brain_finalize_submissions`
+
+工具契约的要点（详见 [MCP_GUIDE.md](MCP_GUIDE.md)）：
+
+- 入口：stdio（`python -m quantgpt`）、HTTP `/mcp`、`/mcp-sse`
+- `run_batch` 是批量研究的集成面：逐条预检（非法项 `status="invalid"`，不提交）、逐条 `error_code`、瞬态错误自动重试 1 次、`ledger_path` 断点续跑、`async_report` 默认 `true`
+- `score_factor` 只评分：返回 `score`/`grade`/`backtest_summary`/`metrics` 与 `score_only=true`、`report_status="skipped"`（`report_note` 说明原因）
+- 错误统一走信封 `{error, error_code, retryable, stage, details}`，`error_code ∈ {validation, data_unavailable, memory, worker_crash, timeout, internal}`；只有后三类 `retryable=true`
+
+### Evaluation Profile（`eval_profile.py`）
+
+评分口径不是硬编码常量：`EvalProfile` 把评分权重与阈值、反过拟合阈值与压力窗口、报告展示指标与评级阈值、
+基准配对口径（`benchmark_policy`）、因子库去重口径（`dedupe_policy`，默认 `correlation_threshold=0.85`）、
+入库门槛（`library_gate`）打包成可版本化档案，指纹 = 规范化 JSON 的 sha256 前 12 位。
+任务提交时把当时的有效档案冻结进 `params.eval_profile`，历史结果因此始终对应它当时的那把尺。
 
 ### WQ BRAIN Integration (`wq_brain_client.py`)
 
@@ -145,29 +173,39 @@ Request
 
 ## 6. Database
 
-SQLAlchemy 2.0 async ORM，支持 SQLite（默认）和 PostgreSQL。
+SQLAlchemy 2.0 async ORM，支持 SQLite（默认，`DATABASE_URL` 为空时用 `sqlite+aiosqlite:///./quantgpt.db`）和 PostgreSQL。
+表结构真源 `quantgpt/models.py`（迁移在 `quantgpt/migrations/`）。
 
-**核心表**：
-- `users` — 用户账户
-- `tasks` — 回测任务（状态机：pending → running → completed/failed）
-- `reports` — HTML 报告文件记录
+**核心表**（与 `models.py` 的 `__tablename__` 一一对应）：
+- `users` / `verification_codes` / `sessions` / `api_keys` — 账户相关表；当前版本认证关闭，只有固定本地用户一行数据
+- `tasks` — 回测/评分/迭代任务（状态机：pending → running → completed/failed，另有 `iteration_completed`、`cancelled`）
+- `reports` / `saved_factor_reports` — HTML 报告文件记录
 - `saved_factors` — 用户保存的因子
+- `eval_profiles` — 评价口径档案（含指纹与 `is_default` 标记）
+- `feedbacks` — 用户反馈（admin 可 resolve）
 - `submitted_alphas` — WQ BRAIN 已提交 alpha 记录
-- `paper_strategies` / `paper_snapshots` / `paper_orders` — 模拟盘
+- `daily_summaries` — 定时研究简报记录
 
 ## 7. Frontend
 
-React 18 + TypeScript + Vite + Tailwind CSS 4。定位为监控面板，Agent 通过 MCP 工作，Web UI 用于查看结果。
+React 18 + TypeScript + Vite + Tailwind CSS 4。定位为监控面板：Agent 通过 MCP 工作，Web UI 用于查看结果与口径。
+组件真源 `frontend/src/components/`（下为实际存在的主要组件，不是全部）。
 
-**组件层次**：
 ```
 App
-├── ResearchDashboard     # 研究总览（统计/筛选/详情）
-├── BacktestForm          # 因子输入 + 参数配置
+├── ResearchDashboard     # 研究总览（统计/筛选/详情，含「仅评分」标识）
+├── BacktestForm          # 因子输入 + 参数配置（+ AdvancedSettings）
 ├── ProgressTracker       # SSE 实时进度
-├── ResultsDashboard      # 结果可视化
+├── ResultsDashboard      # 结果可视化（MetricCard / GroupReturnsTable / AttributionChart）
+├── RobustnessCard        # 反过拟合与稳健性结论
+├── CorrelationMatrix     # 因子相关性矩阵
+├── FactorComparison      # 多因子对比
 ├── IterationPanel        # AI 迭代优化
-├── FactorLibrary         # 因子库管理
+├── FactorLibrary(+Page)  # 因子库管理（含 ProfileVersionLine 口径版本标识）
 ├── CompositeBuilder      # 多因子组合
-└── PaperTrading          # 模拟盘
+├── EvalProfileEditor     # 评价口径档案编辑/预览
+├── DataHealth / GuidePitPanel  # 数据健康与 PIT 面板
+├── StockFactorPanel      # 单只股票的因子截面
+├── TaskHistory           # 任务历史与报告入口（ReportViewer）
+└── WQBrainCard           # WQ BRAIN 提交状态（可选）
 ```
