@@ -134,7 +134,9 @@ def test_auto_backtest_defaults_are_min_date_to_latest_data_date(mirror) -> None
     assert req.start_date == _MIN_DATE
     assert req.end_date == "2026-12-04"  # 来自夹具镜像，不是写死常量
     assert req.universe == "hs300"
-    assert req.benchmark == "sh000001"
+    # T23(P3) 迁移（原断言 req.benchmark == "sh000001"）：请求层不再有默认基准，
+    # 不传就是「随股票池解析」；真正生效的基准由 resolve_benchmark 决定（见下两条）。
+    assert req.benchmark is None
 
 
 def test_auto_backtest_default_end_follows_the_mirror(mirror, tmp_path, monkeypatch) -> None:
@@ -169,6 +171,7 @@ def stub_runner(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_route_accepts_2014_to_latest_full_range(client, auth_headers, mirror, stub_runner) -> None:
+    """显式传 benchmark=sh000001 仍然生效（T23 迁移里必须保留的「显式优先」用例）。"""
     resp = await client.post("/api/v1/auto_backtest", json={
         "prompt": "rank(close/ts_mean(close,20))",
         "universe": "hs300",
@@ -185,7 +188,9 @@ async def test_route_accepts_2014_to_latest_full_range(client, auth_headers, mir
 
     params = tasks[body["task_id"]]["params"]
     assert params["start_date"] == _MIN_DATE and params["end_date"] == "2026-12-04"
+    # 显式选择的基准优先于池配对
     assert params["benchmark"] == "sh000001"
+    assert params["benchmark_source"] == "explicit"
 
 
 @pytest.mark.asyncio
@@ -209,6 +214,29 @@ async def test_route_applies_new_defaults_when_dates_omitted(client, auth_header
     params = tasks[resp.json()["task_id"]]["params"]
     assert params["start_date"] == _MIN_DATE
     assert params["end_date"] == "2026-12-04"
+    # T23(P3) 迁移（原「默认基准 = sh000001」）：默认基准随股票池 —— hs300 池就是 hs300 基准
+    assert params["benchmark"] == "hs300"
+    assert params["benchmark_source"] == "paired"
+
+
+@pytest.mark.asyncio
+async def test_route_benchmark_defaults_follow_the_pool_for_every_pool(client, auth_headers, mirror, stub_runner) -> None:
+    """T23(P3)：四个池都不传基准 ⇒ 各自配对的基准（sh000001 一次都不出现）。"""
+    from quantgpt.task_store import tasks
+
+    expected = {"hs300": "hs300", "zz500": "zz500", "csi1000": "csi1000", "sz50": "sz50"}
+    for universe, want in expected.items():
+        resp = await client.post("/api/v1/auto_backtest", json={
+            "prompt": "rank(close)",
+            "universe": universe,
+            "start_date": _MIN_DATE,
+            "end_date": "2026-12-04",
+        }, headers=auth_headers)
+        assert resp.status_code == 202, (universe, resp.text)
+        params = tasks[resp.json()["task_id"]]["params"]
+        assert params["benchmark"] == want, (universe, params["benchmark"])
+        assert params["benchmark_source"] == "paired"
+    assert all(t["params"]["benchmark"] != "sh000001" for t in tasks.values())
 
 
 @pytest.mark.asyncio
@@ -223,9 +251,10 @@ async def test_route_rejects_unknown_universe_and_benchmark_names(client, auth_h
 
 @pytest.mark.asyncio
 async def test_route_accepts_the_four_pools_and_four_benchmarks(client, auth_headers, mirror, stub_runner) -> None:
-    """T10 新增的股票池/基准：sz50 股票池 + sh000001 基准必须能通过校验。"""
+    """T10 的股票池/基准 + T23 的 auto/null：显式基准与「随股票池」都必须能通过校验。"""
     cases = [(u, "sh000001") for u in ("sz50", "hs300", "zz500", "csi1000")]
     cases += [("hs300", b) for b in ("sh000001", "sz50", "hs300", "zz500", "csi1000")]
+    cases += [("hs300", b) for b in ("auto", None)]
     for universe, benchmark in cases:
             resp = await client.post("/api/v1/auto_backtest", json={
                 "prompt": "rank(close)",

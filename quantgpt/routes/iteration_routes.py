@@ -14,11 +14,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import get_current_user
+from ..benchmark_policy import resolve_benchmark
 from ..db import get_db
 from ..iteration import compute_factor_score, generate_iteration_candidates
 from ..market_data import MarketDataFetcher, get_universe
 from ..models import Task as TaskModel
 from ..models import User
+from .eval_profiles import profile_from_task
 from ..task_store import (
     MAX_ACTIVE_TASKS,
     REPORT_DIR,
@@ -228,6 +230,12 @@ async def iterate_task(
     cleanup_tasks()
 
     iter_task_id = uuid.uuid4().hex[:12]
+    # T23(P3)：迭代任务的基准走同一个解析器。父任务 params 里的基准就是它的显式选择
+    # （历史任务不追溯）；父任务没有基准时按父任务的股票池配对解析。
+    parent_profile = profile_from_task({"params": parent_params})
+    benchmark_name, benchmark_source = resolve_benchmark(
+        parent_params.get("universe"), parent_params.get("benchmark"), parent_profile
+    )
     with tasks_lock:
         tasks[iter_task_id] = {
             "task_id": iter_task_id,
@@ -237,6 +245,8 @@ async def iterate_task(
             "parent_task_id": task_id,
             "params": {
                 **parent_params,
+                "benchmark": benchmark_name,
+                "benchmark_source": benchmark_source,
                 "parent_task_id": task_id,
                 "n_candidates": req.n_candidates,
             },

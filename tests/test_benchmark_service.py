@@ -158,7 +158,8 @@ def call_windows(fake: FakeXingYao) -> list[tuple[date, date]]:
 
 
 def test_index_codes_maps_the_benchmarks_including_sse_composite() -> None:
-    """T10: 基准必须含 sh000001（上证指数 000001.SH，默认基准）与 sz50（上证50）。"""
+    """T10 的映射 + T23 的口径：基准表必须含 sz50 与 sh000001（后者是**对照基准**，
+    只有显式选择才生效，不再当默认）。"""
     assert INDEX_CODES == {
         "hs300": "000300.SH",
         "zz500": "000905.SH",
@@ -170,7 +171,8 @@ def test_index_codes_maps_the_benchmarks_including_sse_composite() -> None:
     assert "csi2000" not in INDEX_CODES
 
 
-def test_default_benchmark_aliases_map_to_their_own_cache_files(tmp_path) -> None:
+def test_reference_benchmark_aliases_map_to_their_own_cache_files(tmp_path) -> None:
+    """T23(P3) 迁移：sh000001 是显式才生效的对照基准，但一旦被显式选中仍要独立缓存。"""
     from quantgpt.benchmark_service import canonical_name
 
     assert canonical_name("sh000001") == "sh000001"
@@ -185,7 +187,7 @@ def test_default_benchmark_aliases_map_to_their_own_cache_files(tmp_path) -> Non
 
 
 def test_four_benchmarks_are_four_distinct_series(tmp_path) -> None:
-    """T10 验收 4：默认基准 + 三个指数基准必须各自非空且互不相同（不串数据）。"""
+    """T10 验收 4：四个池配对基准 + 对照基准必须各自非空且互不相同（不串数据）。"""
     names = ("sh000001", "sz50", "hs300", "zz500", "csi1000")
     frames = {name: get_benchmark(name, "2024-01-01", "2024-03-29", client=FakeXingYao()) for name in names}
     last = {name: float(df["close"].iloc[-1]) for name, df in frames.items()}
@@ -787,7 +789,7 @@ def test_integration_four_benchmarks_are_distinct_real_series(monkeypatch, tmp_p
             if a < b:
                 assert abs(closes[a] - closes[b]) > 50, (a, b, closes[a], closes[b])
 
-    # 默认基准（sh000001）与个股 000001.SZ 裸码相同：这里确认取到的是指数而不是平安银行
+    # 对照基准（sh000001，显式才生效）与个股 000001.SZ 裸码相同：这里确认取到的是指数而不是平安银行
     assert closes["sh000001"] > 1000
 
     logger.info("[PROBE] 五基准 2026-12-04 收盘=%s", closes)

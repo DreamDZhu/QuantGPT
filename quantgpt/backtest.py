@@ -61,6 +61,7 @@ def run_factor_backtest(
     precomputed_factor: pd.Series | None = None,
     trading_days_per_year: int = 252,
     rebalance_anchor: str | None = None,
+    benchmark_returns: pd.Series | None = None,
 ) -> dict:
     """Run quantile group backtest on a factor expression (long-only).
 
@@ -81,10 +82,18 @@ def run_factor_backtest(
         cost_rate: Single rebalance cost rate (default 0.3% = commission + stamp tax + slippage).
         precomputed_factor: Pre-computed factor values (Series indexed like market_df).
                            If provided, expression is ignored.
+        benchmark_returns: 可选基准日收益；给了就把它的**净值**附到结果里
+                           （新键 benchmark_nav），供 report.compute_report_metrics 算超额回撤/IR。
 
     Returns:
         Dict with keys: strategy_returns (daily Series), group_returns,
         top_group_sharpe, monotonicity_score, spread, cost_adjusted, etc.
+
+        T23(P3) 新增键（既有键一个不改、数值不变）：
+        - ``ls_series``: 多空组合（Top 组 − Bottom 组）日收益，与旧键 ``ls_returns`` 同一序列，
+          只是换成明确的名字 —— 三档回撤里的「多空回撤」用它算。
+        - ``benchmark_nav``: 基准净值（由传入的 benchmark_returns 复利而来）；没传基准就是 None。
+          这两个键只在内存里传给报告层，不落数据库。
     """
     _require_api_context()
 
@@ -351,9 +360,20 @@ def run_factor_backtest(
         wq_work["factor_value"] = -wq_work["factor_value"]
     wq_brain = wq_simulate(wq_work, rebalance_dates_set, trading_days_per_year)
 
+    # T23(P3)：基准净值附到返回对象（只给报告层用，不落库）。report.py 拉 matplotlib/quantstats，
+    # 所以延迟 import，别让回测内核为它付导入成本。
+    benchmark_nav = None
+    if benchmark_returns is not None:
+        from .report import nav_from_returns
+
+        benchmark_nav = nav_from_returns(pd.Series(benchmark_returns, dtype="float64"))
+
     return {
         "strategy_returns": strategy_series,
         "ls_returns": ls_series,  # kept for backward compat
+        # T23(P3) 新增键（旧键与数值一个不改）
+        "ls_series": ls_series,
+        "benchmark_nav": benchmark_nav,
         "group_returns": group_ret_summary,
         "long_short_sharpe": ls_sharpe,
         "long_short_annual": ls_annual,

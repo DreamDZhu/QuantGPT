@@ -136,7 +136,8 @@ def _install_pipeline_mocks(monkeypatch, tmp_path, render=None, *, metrics=None,
     monkeypatch.setattr(bt, "_user_report_dir", lambda user_id: tmp_path / "reports" / str(user_id))
     monkeypatch.setattr(
         bt, "compute_report_metrics",
-        lambda returns, benchmark_returns=None, periods_per_year=252: dict(metrics or FAKE_METRICS),
+        # T23(P3)：路由现在还会传 ls_series / benchmark_nav ⇒ 用 **_ 兼容新参数（断言本身不变）
+        lambda returns, benchmark_returns=None, periods_per_year=252, **_: dict(metrics or FAKE_METRICS),
     )
     monkeypatch.setattr(bt, "render_report_html", render or _default_render)
 

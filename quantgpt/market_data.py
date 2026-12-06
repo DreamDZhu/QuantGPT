@@ -843,12 +843,17 @@ def _try_xingyao_benchmark(name: str, start_date: str | None, end_date: str | No
 
 
 def fetch_benchmark_returns(
-    benchmark: str = "hs300",
+    benchmark: str,
     start_date: str | None = None,
     end_date: str | None = None,
     cache_dir: str | None = None,
 ) -> pd.Series | None:
     """Fetch benchmark index daily returns.
+
+    **基准必须显式传入**（T23/P3）：这里不再有内置默认。原先 ``benchmark="hs300"``
+    的缺省与请求层的 ``sh000001`` 是两个互不相干的默认，谁生效取决于调用链；现在
+    唯一解析点是 :func:`quantgpt.benchmark_policy.resolve_benchmark`，三个入口都先解析再取数。
+    传 None / 空串 / ``auto`` 直接报错，不静默挑一个基准。
 
     优先级：``adata`` 后端（显式配置时，旧行为不变）→ **星耀基准指数服务（T3，
     quantgpt/benchmark_service.py，日K 分段拉取 + data/benchmark_xingyao 增量缓存）**
@@ -859,6 +864,13 @@ def fetch_benchmark_returns(
     返回类型不变：``pd.Series``（index=trade_date，name=指数中文名，值=日收益，NaN 已 dropna）
     或 ``None``。
     """
+    if not isinstance(benchmark, str) or not benchmark.strip() or benchmark.strip() == "auto":
+        raise ValueError(
+            "取基准必须显式指定名字：先调 quantgpt.benchmark_policy.resolve_benchmark 解析"
+            f"（收到 {benchmark!r}）/ benchmark must be resolved explicitly before fetching"
+        )
+    benchmark = benchmark.strip()
+
     info = BENCHMARK_CODES.get(benchmark, BENCHMARK_CODES["hs300"])
     if adata_backend.is_enabled() and not CACHE_ONLY and start_date:
         resolved = benchmark if benchmark in BENCHMARK_CODES else "hs300"

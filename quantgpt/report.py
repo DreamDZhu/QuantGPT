@@ -237,21 +237,98 @@ def _prepare_series(
     return returns[valid], bm_aligned[valid]
 
 
+# ---- T23(P3)：净值 / 回撤幅度 / 超额指标（计划 v2 §7）-----------------------
+#
+# 三条曲线各自独立，缺一就看不出「赚的是 alpha 还是风格 beta」：
+#   ① Top 组多头净值绝对回撤 = 已有的 max_drawdown（负数，展示项，永不进评级）
+#   ② 相对基准的超额净值回撤 = excess_max_drawdown（正数幅度）
+#   ③ 多空组合（Top − Bottom）净值回撤 = ls_max_drawdown（正数幅度）
+# 三档**只展示、不进评分**：drawdown_policy.gate 为空 ⇒ compute_factor_score 完全不读它们。
+
+
+def nav_from_returns(returns: pd.Series) -> pd.Series:
+    """日收益 → 净值（首日之前为 1.0，逐日复利）。回撤必须建立在净值上。"""
+    return (1.0 + pd.Series(returns, dtype="float64")).cumprod()
+
+
+def _align_series_to(series: pd.Series | None, index: pd.DatetimeIndex) -> pd.Series | None:
+    """把一条序列（净值这类**水平值**）对齐到目标交易日：ffill 后只留有效点。"""
+    if series is None or len(index) == 0:
+        return None
+    aligned = pd.Series(series, dtype="float64").sort_index()
+    aligned = aligned.reindex(index, method="ffill").dropna()
+    return aligned if len(aligned) > 1 else None
+
+
+def _drawdown_magnitude(nav: pd.Series) -> float:
+    """净值序列的最大回撤，返回**正数幅度**（0.20 = 跌了两成）。
+
+    判据 `nav/nav.cummax() - 1`：先复利成净值再取峰谷，不先把首日归一化（归一化会把峰谷
+    日期算错，见 evaluation-scoring 参考）。初始资金 1.0 也计入峰候选 —— 这与既有
+    `max_drawdown`（quantstats 把「没建仓」当作最高点）一致，所以没给多空序列时本函数
+    就是 |max_drawdown|；只跌不涨的第一段同样算回撤。空序列 → 0.0。
+    """
+    if nav is None or len(nav) == 0:
+        return 0.0
+    values = pd.concat([pd.Series([1.0]), pd.Series(nav, dtype="float64")], ignore_index=True)
+    peak = values.cummax()
+    dd = (values - peak) / peak
+    return float(max(0.0, -float(dd.min())))
+
+
+def _annualized_excess_stats(
+    strategy_returns: pd.Series,
+    benchmark_returns: pd.Series,
+    periods_per_year: int,
+) -> tuple[float, float]:
+    """日频超额收益 → ``(information_ratio, tracking_error)``（年化）。
+
+    tracking_error = std(日超额, ddof=1) × √periods；
+    information_ratio = 年化超额收益 / tracking_error（TE=0 时无定义 → 0.0）。
+    不减无风险利率：这里量的是「跟住基准」的能力，不是夏普。
+    """
+    excess = pd.Series(strategy_returns, dtype="float64") - pd.Series(benchmark_returns, dtype="float64")
+    excess = excess.dropna()
+    if len(excess) < 2:
+        return 0.0, 0.0
+    std = float(excess.std(ddof=1))
+    if not (std > 0):
+        return 0.0, 0.0
+    tracking_error = std * float((periods_per_year) ** 0.5)
+    annualized_excess = float(excess.mean()) * float(periods_per_year)
+    return annualized_excess / tracking_error, tracking_error
+
+
 def compute_report_metrics(
     ls_returns: pd.Series,
     benchmark_returns: pd.Series | None = None,
     periods_per_year: int = 252,
+    ls_series: pd.Series | None = None,
+    benchmark_nav: pd.Series | None = None,
 ) -> dict:
     """Extract key metrics only (纯计算，约几毫秒)，不渲染 HTML。
 
     任务完成时先返回指标/评分，HTML 报告由调用方异步渲染。
     与 generate_report()["metrics"] 数值口径完全一致。
+
+    Args:
+        ls_returns: 主策略日收益序列（回测侧传的是 **Top 组净值** 的日收益）。
+        benchmark_returns: 基准日收益（None ⇒ 超额类指标为 None）。
+        periods_per_year: 年化周期数（口径来自 EvalProfile.report_metrics）。
+        ls_series: 可选的**多空组合（Top − Bottom）**日收益；给了才算真正的多空回撤，
+            没给则退化成主序列自身的回撤（数值上等于 |max_drawdown|）。
+        benchmark_nav: 可选的基准**净值**（水平值，backtest.py 附在结果里的那一份）；
+            没给则由 benchmark_returns 复利出来。两条都在，优先用传入的净值。
+
+    旧字段（total_return/cagr/sharpe/sortino/volatility/max_drawdown/win_rate/
+    profit_factor/benchmark_total_return/benchmark_cagr）的名称与数值一律不变，
+    新指标独立命名（tests/test_report_drawdown_ir.py 锁这条）。
     """
     import quantstats as qs
 
     returns, benchmark_returns = _prepare_series(ls_returns, benchmark_returns)
 
-    metrics = {
+    metrics: dict[str, float | None] = {
         "total_return": float(qs.stats.comp(returns)),
         "cagr": float(qs.stats.cagr(returns, periods=periods_per_year)),
         "sharpe": float(qs.stats.sharpe(returns, rf=0.03, periods=periods_per_year)),
@@ -265,6 +342,28 @@ def compute_report_metrics(
     if benchmark_returns is not None:
         metrics["benchmark_total_return"] = float(qs.stats.comp(benchmark_returns))
         metrics["benchmark_cagr"] = float(qs.stats.cagr(benchmark_returns, periods=periods_per_year))
+
+    # --- T23(P3) 三档回撤 / IR / TE：只展示，不进评分（gate 为空）-----------
+    # 对齐口径与上面完全同一份 _prepare_series 结果，避免「报告里的数字与接口不一致」。
+    ls_for_drawdown = _align_series_to(ls_series, returns.index)
+    if ls_for_drawdown is None:
+        ls_for_drawdown = returns
+    metrics["ls_max_drawdown"] = _drawdown_magnitude(nav_from_returns(ls_for_drawdown))
+
+    if benchmark_returns is not None:
+        benchmark_nav_aligned = _align_series_to(benchmark_nav, returns.index)
+        if benchmark_nav_aligned is None:
+            benchmark_nav_aligned = nav_from_returns(benchmark_returns)
+        strategy_nav = nav_from_returns(returns)
+        # 超额净值 = 策略净值 / 基准净值（不是「收益相减再复利」，逐日相除才是相对净值）
+        metrics["excess_max_drawdown"] = _drawdown_magnitude(strategy_nav / benchmark_nav_aligned)
+        metrics["information_ratio"], metrics["tracking_error"] = _annualized_excess_stats(
+            returns, benchmark_returns, periods_per_year
+        )
+    else:
+        metrics["excess_max_drawdown"] = None
+        metrics["information_ratio"] = None
+        metrics["tracking_error"] = None
 
     return metrics
 
@@ -345,6 +444,8 @@ def generate_report(
     periods_per_year: int = 252,
     lang: str | None = None,
     title_kind: str = "long_short",
+    ls_series: pd.Series | None = None,
+    benchmark_nav: pd.Series | None = None,
 ) -> dict:
     """Generate QuantStats HTML report and extract key metrics.
 
@@ -354,6 +455,7 @@ def generate_report(
         title: Report title（None → 按 title_kind + lang 生成）。
         output_dir: Directory for HTML output. Defaults to <project>/reports.
         lang: 报告语言，zh（默认）或 en。
+        ls_series / benchmark_nav: 见 compute_report_metrics（T23 三档回撤的可选输入）。
 
     Returns:
         Dict with report_path and metrics.

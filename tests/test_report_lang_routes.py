@@ -106,7 +106,7 @@ def _install_mocks(monkeypatch, tmp_path) -> dict:
     monkeypatch.setattr(bt, "cleanup_reports", lambda user_id=None: None)
     monkeypatch.setattr(bt, "_user_report_dir", lambda user_id: tmp_path / "reports" / str(user_id))
     monkeypatch.setattr(bt, "compute_report_metrics",
-                        lambda returns, benchmark_returns=None, periods_per_year=252: {
+                        lambda returns, benchmark_returns=None, periods_per_year=252, **_: {
                             "total_return": 0.12, "cagr": 0.05, "sharpe": 1.11, "sortino": 1.9,
                             "max_drawdown": -0.08, "volatility": 0.12, "win_rate": 0.55,
                             "profit_factor": 1.4,

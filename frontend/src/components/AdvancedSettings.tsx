@@ -34,13 +34,18 @@ const UNIVERSE_OPTIONS: { value: string; labelKey: string }[] = [
   { value: "small_scale", labelKey: "univ_small" },
 ];
 
-/** 基准顺序（T10）：上证指数 → 上证50 → 沪深300 → 中证500 → 中证1000。 */
+/**
+ * 基准顺序（T23/P3）：默认「自动（随股票池）」= 后端 resolve_benchmark 的配对口径
+ * （hs300→沪深300、zz500→中证500、csi1000→中证1000、sz50→上证50）。
+ * 上证指数只作为**对照基准**：它只有被显式选中才生效，不再是缺省。
+ */
 const BENCHMARK_OPTIONS: { value: string; labelKey: string }[] = [
-  { value: "sh000001", labelKey: "bench_sh000001" },
-  { value: "sz50", labelKey: "bench_sz50" },
+  { value: "auto", labelKey: "bench_auto" },
   { value: "hs300", labelKey: "bench_hs300" },
   { value: "zz500", labelKey: "bench_zz500" },
   { value: "csi1000", labelKey: "bench_csi1000" },
+  { value: "sz50", labelKey: "bench_sz50" },
+  { value: "sh000001", labelKey: "bench_sh000001" },
 ];
 
 /** 长区间只提示性能，不阻止提交（与后端 schemas.date_range_hint 同一口径）。 */

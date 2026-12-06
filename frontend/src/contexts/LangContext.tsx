@@ -252,7 +252,9 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   univ_csi1000: { zh: "中证1000", en: "CSI 1000" },
   univ_csi2000: { zh: "中证2000（旧链路推导）", en: "CSI 2000 (legacy derivation)" },
   univ_small: { zh: "调试池（5 只蓝筹，最快）", en: "Debug pool (5 large caps, fastest)" },
-  bench_sh000001: { zh: "上证指数（默认）", en: "SSE Composite (default)" },
+  // T23(P3)：基准默认随股票池配对；上证指数只在显式选择时生效（对照基准），不再是缺省。
+  bench_auto: { zh: "自动（随股票池）", en: "Auto (follow stock pool)" },
+  bench_sh000001: { zh: "上证指数（对照基准）", en: "SSE Composite (reference only)" },
   bench_sz50: { zh: "上证50", en: "SSE 50" },
   bench_hs300: { zh: "沪深300", en: "CSI 300" },
   bench_zz500: { zh: "中证500", en: "CSI 500" },

@@ -21,6 +21,8 @@ import pandas as pd
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+from .benchmark_policy import AUTO, resolve_benchmark
+from .eval_profile import DEFAULT_PROFILE
 from .expression_parser import __doc__ as _expr_module_doc
 from .expression_parser import parse_expression
 from .fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES
@@ -101,6 +103,13 @@ def list_universes() -> str:
     return json.dumps({
         "universes": a_share_info,
         "benchmarks": a_share_benchmarks,
+        # T23(P3)：基准默认随股票池配对（benchmark="auto"）；sh000001 只是对照基准。
+        "benchmark_policy": {
+            "default": "auto（随股票池配对，显式指定的基准优先）",
+            "pairing": dict(DEFAULT_PROFILE.benchmark_policy.pairing),
+            "reference_only": list(DEFAULT_PROFILE.benchmark_policy.reference_only),
+            "fallback_when_unpaired": DEFAULT_PROFILE.benchmark_policy.fallback_when_unpaired,
+        },
     }, ensure_ascii=False, indent=2)
 
 
@@ -142,7 +151,7 @@ async def run_backtest(
     end_date: str = "2025-12-31",
     n_groups: int = 5,
     holding_period: int = 5,
-    benchmark: str = "hs300",
+    benchmark: str = AUTO,
     neutralize_industry: bool = True,
     neutralize_cap: bool = True,
 ) -> str:
@@ -155,16 +164,19 @@ async def run_backtest(
         end_date: 回测结束日期 YYYY-MM-DD
         n_groups: 分组数量
         holding_period: 持仓周期(交易日)
-        benchmark: 基准 (hs300/zz500/sz50/csi1000)
+        benchmark: 基准，默认 auto = 随股票池配对（hs300→hs300、csi500→zz500、csi1000→csi1000、
+            sz50→sz50）；只有显式写 sh000001 才用上证指数作对照基准
         neutralize_industry: 行业中性化(默认开启)
         neutralize_cap: 市值中性化(默认开启)
 
     Returns:
         JSON string with report_path, metrics, group_returns, anti_overfit.
     """
+    benchmark_name, benchmark_source = resolve_benchmark(universe, benchmark)
     task_id = await start_mcp_task("backtest", expression, {
         "universe": universe, "start_date": start_date, "end_date": end_date,
-        "n_groups": n_groups, "holding_period": holding_period, "benchmark": benchmark,
+        "n_groups": n_groups, "holding_period": holding_period,
+        "benchmark": benchmark_name, "benchmark_source": benchmark_source,
         "neutralize_industry": neutralize_industry, "neutralize_cap": neutralize_cap,
     })
     _error_msg = None
@@ -196,7 +208,7 @@ async def run_backtest(
 
         bm_returns = None
         try:
-            bm_returns = await asyncio.to_thread(_fetch_benchmark_for_market, benchmark, start_date, end_date)
+            bm_returns = await asyncio.to_thread(_fetch_benchmark_for_market, benchmark_name, start_date, end_date)
         except Exception as e:
             logger.warning(f"Benchmark fetch failed: {e}")
 
@@ -205,6 +217,8 @@ async def run_backtest(
             result["ls_returns"],
             benchmark_returns=bm_returns,
             title=f"Factor: {expression}",
+            ls_series=result.get("ls_series"),
+            benchmark_nav=result.get("benchmark_nav"),
         )
 
         _result = {
@@ -235,7 +249,8 @@ async def run_backtest(
                 "end_date": end_date,
                 "n_groups": n_groups,
                 "holding_period": holding_period,
-                "benchmark": benchmark,
+                "benchmark": benchmark_name,
+                "benchmark_source": benchmark_source,
                 "neutralize_industry": neutralize_industry,
                 "neutralize_cap": neutralize_cap,
                 "stock_count": len(stock_codes),
@@ -259,7 +274,7 @@ async def score_factor(
     end_date: str = "2025-12-31",
     n_groups: int = 5,
     holding_period: int = 5,
-    benchmark: str = "hs300",
+    benchmark: str = AUTO,
     neutralize_industry: bool = True,
     neutralize_cap: bool = True,
 ) -> str:
@@ -274,7 +289,7 @@ async def score_factor(
         end_date: 结束日期 YYYY-MM-DD
         n_groups: 分组数量
         holding_period: 持仓周期(交易日)
-        benchmark: 基准 (hs300/zz500/sz50/csi1000)
+        benchmark: 基准，默认 auto = 随股票池配对；sh000001 只在显式指定时生效
         neutralize_industry: 行业中性化(默认开启)
         neutralize_cap: 市值中性化(默认开启)
 
@@ -283,9 +298,11 @@ async def score_factor(
     """
     from .iteration import compute_factor_score
 
+    benchmark_name, benchmark_source = resolve_benchmark(universe, benchmark)
     task_id = await start_mcp_task("score", expression, {
         "universe": universe, "start_date": start_date, "end_date": end_date,
-        "n_groups": n_groups, "holding_period": holding_period, "benchmark": benchmark,
+        "n_groups": n_groups, "holding_period": holding_period,
+        "benchmark": benchmark_name, "benchmark_source": benchmark_source,
     })
     _error_msg = None
     _result = None
@@ -305,7 +322,7 @@ async def score_factor(
 
         bm_returns = None
         try:
-            bm_returns = await asyncio.to_thread(_fetch_benchmark_for_market, benchmark, start_date, end_date)
+            bm_returns = await asyncio.to_thread(_fetch_benchmark_for_market, benchmark_name, start_date, end_date)
         except Exception:
             pass
 
@@ -314,6 +331,8 @@ async def score_factor(
             result["ls_returns"],
             benchmark_returns=bm_returns,
             title="Factor Score",
+            ls_series=result.get("ls_series"),
+            benchmark_nav=result.get("benchmark_nav"),
         )
 
         scoring = compute_factor_score(

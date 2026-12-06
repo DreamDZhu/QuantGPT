@@ -19,12 +19,13 @@ from typing import Callable
 
 import pandas as pd
 
+from .benchmark_policy import resolve_benchmark
 from .crossover_engine import build_crossover_prompt, extract_top_segments
 from .eval_profile import DEFAULT_PROFILE, EvalProfile
 from .expression_parser import parse_expression
 from .meta_evolution import EvolutionStrategy, select_strategy
 from .mutation_engine import MutationEngine
-from .report import generate_report
+from .report import generate_report, nav_from_returns
 from .report_i18n import normalize_lang, report_title
 from .task_executor import _run_backtest_in_process, get_executor
 from .trajectory_analyzer import analyze_trajectory
@@ -236,10 +237,13 @@ def _evaluate_candidate(
 
     # Generate report
     from .market_data import fetch_benchmark_returns
+
+    # T23(P3)：基准必须显式解析（这里不再有 "hs300" 缺省）。父任务 params 里的基准就是显式值。
+    benchmark_name, _ = resolve_benchmark(params.get("universe"), params.get("benchmark"))
     bm_returns = None
     try:
         bm_returns = fetch_benchmark_returns(
-            params.get("benchmark", "hs300"),
+            benchmark_name,
             params.get("start_date", "2023-01-01"),
             params.get("end_date", "2025-12-31"),
         )
@@ -254,6 +258,9 @@ def _evaluate_candidate(
         result["strategy_returns"], benchmark_returns=bm_returns,
         title=report_title("top_group", report_lang), output_dir=str(user_report_dir),
         lang=report_lang, title_kind="top_group",
+        # T23(P3)：三档回撤的输入（多空序列 + 基准净值），只进 metrics 不进评分
+        ls_series=result.get("ls_series"),
+        benchmark_nav=nav_from_returns(bm_returns) if bm_returns is not None else None,
     )
     report_filename = Path(report_result["report_path"]).name
 

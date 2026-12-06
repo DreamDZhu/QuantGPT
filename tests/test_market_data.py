@@ -135,11 +135,28 @@ class TestBenchmarkCodes:
         assert BENCHMARK_CODES["csi500"]["baostock"] == BENCHMARK_CODES["zz500"]["baostock"]
 
     def test_sh000001_is_sse_composite(self):
-        """T10 默认基准：上证指数（000001.SH）。"""
+        """T23(P3) 口径：sh000001 是**对照基准**（只在显式选择时生效），但映射本身必须仍在。"""
         info = BENCHMARK_CODES["sh000001"]
         assert info["baostock"] == "sh.000001"
         assert info["rqdatac"] == "000001.XSHG"
         assert info["name"] == "上证指数"
+
+    def test_fetch_benchmark_returns_has_no_builtin_default_anymore(self):
+        """T23(P3)：底层不再有默认基准 —— 不显式给名字就报错，不静默挑一个。
+
+        原先 ``fetch_benchmark_returns()`` 悄悄用 hs300，而请求层默认是 sh000001：
+        两个默认叠在一起，谁生效取决于调用链。现在必须先 resolve 再取数。
+        """
+        import inspect
+
+        from quantgpt import market_data as md
+
+        sig = inspect.signature(md.fetch_benchmark_returns)
+        assert sig.parameters["benchmark"].default is inspect.Parameter.empty
+
+        for bad in (None, "", "   ", "auto"):
+            with pytest.raises(ValueError, match="必须显式"):
+                md.fetch_benchmark_returns(bad, "2024-01-01", "2024-01-31")
 
 
 # ─── Cache path ──────────────────────────────────────────────────

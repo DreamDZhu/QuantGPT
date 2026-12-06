@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 VALID_UNIVERSES = {"small_scale", "hs300", "sz50", "csi500", "zz500", "csi1000", "csi2000"}
 VALID_BENCHMARKS = {"sh000001", "hs300", "zz500", "csi1000", "sz50"}
+#: 基准字段里表示「随股票池配对解析」的取值（计划 v2 决策 1）。null / 缺省与它等价。
+BENCHMARK_AUTO = "auto"
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -62,9 +64,22 @@ def validate_universe_value(cls, v: str) -> str:  # noqa: N805
     return v
 
 
-def validate_benchmark_value(cls, v: str) -> str:  # noqa: N805
+def validate_benchmark_value(cls, v: str | None) -> str | None:  # noqa: N805
+    """基准字段：显式基准名、``"auto"``（随股票池）或 null（等价于 auto）都合法。
+
+    T23(P3)/决策 1：请求层不再写死默认基准。这里只做**名字**校验，
+    「哪个基准真正生效」由 :func:`quantgpt.benchmark_policy.resolve_benchmark` 决定。
+    """
+    if v is None:
+        return None
+    if isinstance(v, str):
+        v = v.strip()
+        if not v or v == BENCHMARK_AUTO:
+            return BENCHMARK_AUTO
     if v not in VALID_BENCHMARKS:
-        raise ValueError(f"benchmark 必须是 {VALID_BENCHMARKS} 之一")
+        raise ValueError(
+            f"benchmark 必须是 {sorted(VALID_BENCHMARKS)} 之一，或用 {BENCHMARK_AUTO}/null 随股票池配对"
+        )
     return v
 
 

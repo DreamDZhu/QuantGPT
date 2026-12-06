@@ -32,7 +32,9 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
     end_date: todayIso(),
     n_groups: 5,
     holding_period: 5,
-    benchmark: "sh000001",
+    // T23(P3)：基准默认「随股票池」（后端 resolve_benchmark 配对），不再硬写上证指数。
+    // 前端继续传 sh000001 会让配对永远不生效，所以这里的默认必须是 auto。
+    benchmark: "auto",
     neutralize_industry: true,
     neutralize_cap: true,
   });

@@ -20,6 +20,8 @@ export interface BacktestRequest {
   end_date?: string;
   n_groups?: number;
   holding_period?: number;
+  /** T23(P3)：基准。缺省/auto/null = 随股票池配对（后端 resolve_benchmark）；只有显式写
+   *  sh000001 才用上证指数作对照基准。 */
   benchmark?: string;
   neutralize_industry?: boolean;
   neutralize_cap?: boolean;
@@ -38,6 +40,12 @@ export interface BacktestMetrics {
   profit_factor: number;
   benchmark_total_return?: number | null;
   benchmark_cagr?: number | null;
+  /** T23(P3) 三档回撤与超额指标（只展示，不进评分）。回撤是**正数幅度**；
+   *  没有基准时后三项为 null，多空回撤缺省退化成主序列自身回撤。 */
+  ls_max_drawdown?: number | null;
+  excess_max_drawdown?: number | null;
+  information_ratio?: number | null;
+  tracking_error?: number | null;
 }
 
 export interface GroupReturn {
@@ -188,6 +196,8 @@ export interface BacktestResult {
     n_groups: number;
     holding_period: number;
     benchmark: string;
+    /** T23(P3)：这个基准是怎么来的 —— explicit / paired / fallback（历史任务可能没有这个字段） */
+    benchmark_source?: string;
     stock_count: number;
   };
   llm: {

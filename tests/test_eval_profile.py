@@ -845,7 +845,7 @@ def _install_pipeline_mocks(monkeypatch, tmp_path):
     monkeypatch.setattr(bt, "cleanup_reports", lambda user_id=None: None)
     monkeypatch.setattr(bt, "_user_report_dir", lambda user_id: tmp_path / "reports" / str(user_id))
     monkeypatch.setattr(bt, "compute_report_metrics",
-                        lambda returns, benchmark_returns=None, periods_per_year=252: dict(FAKE_METRICS))
+                        lambda returns, benchmark_returns=None, periods_per_year=252, **_: dict(FAKE_METRICS))
     monkeypatch.setattr(bt, "render_report_html",
                         lambda returns, benchmark_returns=None, title="t", output_dir=None,
                         periods_per_year=252, **kw: str(Path(output_dir) / "r.html"))
@@ -943,7 +943,7 @@ class TestFrozenSnapshot:
     def test_report_metrics_periods_and_anti_overfit_use_default_profile(self, monkeypatch, tmp_path):
         seen = {}
 
-        def _spy_metrics(returns, benchmark_returns=None, periods_per_year=252):
+        def _spy_metrics(returns, benchmark_returns=None, periods_per_year=252, **_):
             seen["periods_per_year"] = periods_per_year
             return dict(FAKE_METRICS)
 

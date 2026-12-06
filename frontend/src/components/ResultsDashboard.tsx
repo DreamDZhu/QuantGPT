@@ -28,6 +28,19 @@ function num(n: number): string {
   return n.toFixed(4);
 }
 
+/** 基准从哪来（T23/P3）：explicit=显式选的，paired=随股票池配对，fallback=没配对才兜底。 */
+function benchmarkSourceLabel(source?: string | null): string {
+  if (source === "paired") return "（随股票池）";
+  if (source === "fallback") return "（池未配对，兜底）";
+  if (source === "explicit") return "（显式选择）";
+  return "";
+}
+
+/** 三档回撤是「幅度」（正数）；缺字段一律显示占位符，不猜数值。 */
+function drawdownText(value?: number | null): string {
+  return value == null ? "—" : pct(value);
+}
+
 export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, isSaving, isSaved }: Props) {
   const { isDark } = useColorMode();
   const { metrics, backtest_summary, report_url, params } = result;
@@ -54,6 +67,7 @@ export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, 
           )}
           <span className="text-xs text-gray-400">
             {params.universe} · {params.start_date} ~ {params.end_date} · {params.stock_count} 只股票
+            {params.benchmark ? ` · 基准 ${params.benchmark}${benchmarkSourceLabel(params.benchmark_source)}` : ""}
           </span>
         </div>
       </div>
@@ -80,6 +94,24 @@ export default function ResultsDashboard({ result, iterationSlot, onSaveFactor, 
         <MetricCard label="胜率" value={pct(metrics.win_rate)} />
         <MetricCard label="盈亏比" value={num(metrics.profit_factor)} />
       </div>
+
+      {/* T23(P3) 三档回撤 + 超额指标：只做展示参考，不进评分/评级（drawdown_policy.gate 为空） */}
+      {(metrics.ls_max_drawdown != null || metrics.excess_max_drawdown != null) && (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <MetricCard label="多头最大回撤" value={drawdownText(Math.abs(metrics.max_drawdown))} color="red" />
+            <MetricCard label="超额回撤（相对基准）" value={drawdownText(metrics.excess_max_drawdown)} color="red" />
+            <MetricCard label="多空回撤（Top−Bottom）" value={drawdownText(metrics.ls_max_drawdown)} color="red" />
+            <MetricCard label="跟踪误差" value={drawdownText(metrics.tracking_error)} />
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <MetricCard label="信息比率 IR" value={metrics.information_ratio == null ? "—" : num(metrics.information_ratio)} />
+          </div>
+          <p className="text-xs text-gray-400">
+            以上为参考项：绝对回撤含市场 beta，基准下跌而 Top 组不跌时超额回撤接近 0；它们不参与评分与评级。
+          </p>
+        </>
+      )}
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <MetricCard label="多头 Sharpe" value={num(backtest_summary.top_group_sharpe ?? backtest_summary.long_short_sharpe)} color={(backtest_summary.top_group_sharpe ?? backtest_summary.long_short_sharpe) >= 1 ? "green" : "default"} />

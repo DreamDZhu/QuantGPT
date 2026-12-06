@@ -21,6 +21,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import GUEST_USER_ID, get_current_user, get_optional_user
+from ..benchmark_policy import SOURCE_EXPLICIT, resolve_benchmark
 from ..db import get_db
 from ..eval_profile import frozen_snapshot
 from ..expression_parser import parse_expression
@@ -106,7 +107,9 @@ class AutoBacktestRequest(BaseModel):
     end_date: str = Field(default_factory=default_end_date, description="结束日期 YYYY-MM-DD（默认=本地最新数据日）")
     n_groups: int = Field(5, description="分组数量", ge=2, le=20)
     holding_period: int = Field(5, description="持仓周期(交易日)", ge=1, le=60)
-    benchmark: str = Field("sh000001", description="基准指数（默认上证指数）")
+    # T23(P3)/决策 1：请求层不再有默认基准。不传 / null / "auto" 都=「随股票池配对」
+    # （hs300→hs300、zz500→zz500、csi1000→csi1000、sz50→sz50）；sh000001 只有显式传才生效。
+    benchmark: str | None = Field(None, description="基准指数：默认随股票池（auto/null），或显式指定")
     session_id: str | None = Field(None, description="关联会话 ID")
     neutralize_industry: bool = Field(True, description="行业中性化")
     neutralize_cap: bool = Field(True, description="市值中性化")
@@ -336,6 +339,28 @@ def _record_expression_provenance(task: dict, original: str, generated: str, dir
     params["expression_rewritten"] = rewritten
 
 
+def _resolve_benchmark_for_task(task: dict, req: AutoBacktestRequest, profile) -> tuple[str, str]:
+    """这条任务真正用的基准（T23/P3，唯一入口=benchmark_policy.resolve_benchmark）。
+
+    - 提交路由已经把解析结果写进 ``params.benchmark`` / ``params.benchmark_source`` —— 那份是权威，
+      运行侧不再重算（同一口径重算也只会得到同样的答案，但历史任务的 params 原值必须照用）。
+    - params 里没有基准（测试直接种任务、或极旧的任务）⇒ 按这条任务冻结的口径现场解析并回填。
+    """
+    params = task.setdefault("params", {})
+    stored = params.get("benchmark")
+    if isinstance(stored, str) and stored.strip() and stored.strip() != "auto":
+        name = stored.strip()
+        source = params.get("benchmark_source") or SOURCE_EXPLICIT
+        params["benchmark"], params["benchmark_source"] = name, source
+        return name, source
+
+    name, source = resolve_benchmark(req.universe, req.benchmark, profile)
+    params["benchmark"], params["benchmark_source"] = name, source
+    logger.info("task %s 基准解析 = %s（来源=%s，股票池=%s，请求值=%s）",
+                task.get("task_id"), name, source, req.universe, req.benchmark)
+    return name, source
+
+
 def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
     task = tasks.get(task_id)
     if not task:
@@ -447,6 +472,15 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             market_df = enrich_market_data(market_df, fund_vars, stock_codes, req.start_date, req.end_date)
 
         check_cancelled(task_id)
+        # T23(P3)：基准先解析再取数（解析结果进 params），并把基准净值交给回测内核附到结果上，
+        # 报告层用它算超额回撤/IR/TE。取数失败不改变任务结局：基准缺席时超额类指标为 null。
+        benchmark_name, benchmark_source = _resolve_benchmark_for_task(task, req, profile)
+        bm_returns = None
+        try:
+            bm_returns = fetch_benchmark_returns(benchmark_name, req.start_date, req.end_date)
+        except Exception:
+            logger.warning(f"[{task_id}] benchmark {benchmark_name} fetch failed")
+
         task["status"] = "backtesting"
         executor = get_executor()
         # P3: 大 DataFrame 走 parquet 路径传递（进程池 pickle 大对象约 10s 开销）
@@ -462,6 +496,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             neutralize_cap=req.neutralize_cap,
             trading_days_per_year=252,
             rebalance_anchor=req.rebalance_anchor,
+            benchmark_returns=bm_returns,
         )
         while True:
             try:
@@ -503,20 +538,18 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
 
         check_cancelled(task_id)
         task["status"] = "generating_report"
-        bm_returns = None
-        try:
-            bm_returns = fetch_benchmark_returns(req.benchmark, req.start_date, req.end_date)
-        except Exception:
-            logger.warning(f"[{task_id}] benchmark fetch failed")
 
         user_report_dir = _user_report_dir(user_id)
 
         # Q3: 指标提取是纯计算（约几毫秒），留在同步路径，保证 completed 时
         # 指标/评分齐备；HTML 渲染（约 2-4s）改由后台线程做（见 _start_report_thread）。
+        # T23(P3)：多空序列与基准净值一并交给指标层 ⇒ ls/excess 回撤 + IR/TE（只展示，不进评分）。
         report_metrics = compute_report_metrics(
             result["strategy_returns"],
             benchmark_returns=bm_returns,
             periods_per_year=profile.report_metrics.periods_per_year,
+            ls_series=result.get("ls_series"),
+            benchmark_nav=result.get("benchmark_nav"),
         )
         report_inputs = (result["strategy_returns"], bm_returns, str(user_report_dir))
 
@@ -604,7 +637,10 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 "end_date": req.end_date,
                 "n_groups": req.n_groups,
                 "holding_period": req.holding_period,
-                "benchmark": req.benchmark,
+                # T23(P3)：落库的是**解析后真正生效的基准** + 它的来源（explicit/paired/fallback），
+                # 用户传没传 benchmark 都能从结果里读出口径。历史任务的原值不追溯。
+                "benchmark": benchmark_name,
+                "benchmark_source": benchmark_source,
                 "stock_count": len(stock_codes),
                 # 迭代任务从父任务继承报告语言
                 "lang": normalize_lang(req.lang),
@@ -785,6 +821,13 @@ async def auto_backtest(
     eval_profile, profile_source = await resolve_active_profile(db, user)
     logger.info("task %s 冻结评价口径 %s（来源=%s）", task_id, eval_profile.fingerprint(), profile_source)
 
+    # T23(P3)/决策 1：基准在提交时就解析一次（显式 > 池配对 > 未配对回退），
+    # 解析结果连同来源写进 params —— 落库、结果页、重跑看到的都是同一个基准。
+    benchmark_name, benchmark_source = resolve_benchmark(req.universe, req.benchmark, eval_profile)
+    if benchmark_name not in (req.benchmark, None):
+        logger.info("task %s 基准 %s → %s（来源=%s）", task_id, req.benchmark, benchmark_name, benchmark_source)
+    req.benchmark = benchmark_name
+
     with tasks_lock:
         tasks[task_id] = {
             "task_id": task_id,
@@ -794,6 +837,8 @@ async def auto_backtest(
             "cancelled": False,
             # 快照形状与 T21 一致：{fingerprint, payload}，追加在请求参数之后
             "params": {**req.model_dump(exclude={"session_id"}),
+                       "benchmark": benchmark_name,
+                       "benchmark_source": benchmark_source,
                        "eval_profile": frozen_snapshot(eval_profile)},
             "created_at": time.time(),
             "is_guest": is_guest,
