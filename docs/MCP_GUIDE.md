@@ -150,8 +150,8 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 | `list_universes` | 返回可用股票池和基准指数 |
 | `validate_expression` | 验证因子表达式语法 |
 | `run_backtest` | 执行因子回测，生成 HTML 报告 |
-| `score_factor` | 因子综合评分 (0-100, A/B/C/D)，**不渲染报告**（要报告用 `run_backtest`） |
-| `run_batch` | 串行跑一批表达式：逐条预检、逐条错误、瞬态重试、可选 ledger/summary |
+| `score_factor` | 因子综合评分 (0-100, A/B/C/D) + 完整指标与回测摘要，**不渲染报告**（结果带 `score_only=true`；要报告用 `run_backtest` / `run_batch`） |
+| `run_batch` | 串行跑一批表达式：逐条预检、逐条错误、瞬态重试、默认**异步**生成报告、可选 ledger/summary |
 | `diagnose_factor` | 诊断因子问题，推荐改进策略 |
 | `run_anti_overfit` | 反过拟合检测 (4 项测试) |
 | `run_rolling_validation` | 滚动验证 (Walk-Forward) |
@@ -168,7 +168,9 @@ run_batch(
   plan_json = '["rank(pe)", {"expression": "rank(revenue)", "holding_period": 10}]',
   universe = "hs300", start_date = "2023-01-01", end_date = "2023-06-30",
   max_items = 50,            // 默认 50，硬上限 500；超限整批不跑
-  include_report = false,    // true 时每条额外渲染 HTML（慢）
+  include_report = false,    // true 时每条**同步**渲染 HTML（慢，等它跑完才返回）
+  async_report = true,       // 默认 true：任务先 completed，报告后台渲染成 report_url。
+                             // 需要报告的批次不要设 false —— false 是这三态里唯一「没有报告」的一档
   ledger_path = ".../ledger.jsonl",   // 断点：已 completed 的条目下次直接跳过
   summary_path = ".../summary.csv",   // 每条一行的汇总
   retry_transient = 1        // 瞬态错误重试次数；0 = 不重试
@@ -179,7 +181,46 @@ run_batch(
 
 - **先预检再提交**：`parse_expression`（local 模式）+ 池/日期/参数不合法的条目标 `status="invalid"`，**不会**提交；
 - 逐条串行执行，一条失败不影响其余；`ok=true` 只在全计划完成时成立；
-- 每条记录：`index / expression / status / task_id / ic / ls_sharpe / score / grade / error / error_code / retryable / attempts`。
+- 每条记录：`index / expression / status / task_id / ic / ls_sharpe / score / grade / report_status / report_url / error / error_code / retryable / attempts`；
+- 每条任务都会落库（与 HTTP 任务面同一张表），`result` 带 `backtest_summary / metrics / scoring / interpretation.rating / report_status / report_url / score_only=false`；
+- `items[].report_status` 只是交付那一刻的状态（默认是 `generating`）：最终状态读任务详情 `GET /api/v1/tasks/{task_id}`。
+
+### 快速评分：`score_factor`（仅评分，只用于初筛）
+
+`score_factor` 与 `run_backtest` / `run_batch` 共用同一条回测与指标路径（数值口径完全一致），
+但**不渲染 HTML 报告**：它的定位是「一批候选里先筛一遍」，所以永远不起同步或异步渲染。
+
+返回字段（旧字段一个都没删，新增项标 ★）：
+
+| 字段 | 说明 |
+|------|------|
+| `score` / `grade` / `component_scores` | 综合评分、评级（A/B/C/D）、五分量分数 |
+| `key_metrics` | IC / ICIR / 单调性 / Top 组夏普 / 换手 / Sharpe / 最大回撤的摘要视图 |
+| `backtest_summary` ★ | 完整回测摘要（字段名与 `run_backtest` 同源：`ic_mean`、`rank_ic_mean`、`ic_ir`、`long_short_sharpe`、`monotonicity_score`、`group_returns`、`turnover` …） |
+| `metrics` ★ | QuantStats 指标（`compute_report_metrics` 的原始输出，与 `run_backtest` 同一份） |
+| `interpretation.rating` | 评级（界面与列表过滤读的就是这个字段） |
+| `report_rendered` | 恒 `false` |
+| `report_status` ★ | 恒 `"skipped"` —— 这条路径不生成报告 |
+| `score_only` ★ | 恒 `true` —— 「仅评分」标记；`run_backtest` / `run_batch` 写 `false` |
+| `report_note` ★ | 固定提示：`score_factor 只做快速评分；完整报告请用 run_backtest 或 run_batch(async_report=true)` |
+| `params` | 本次回测参数（含 `benchmark_source`、`stock_count`） |
+
+- **没有** `report_url` / `report_path`（不生成报告），私有 `_report_inputs` 也不会进结果；
+- 研究总览对 `result.score_only=true` 的任务打「仅评分 / score-only」徽标（列表评级列与详情卡片都有），
+  这样初筛任务不会被误读成「跑完了但报告坏了」；
+- 评分口径不变：`score_factor` 仍不注入实测反过拟合分（该分量取中性 50），与 HTTP 面的差异见 README / 评价口径文档。
+
+### 报告三态（`run_backtest` / `run_batch` / `score_factor`）
+
+| 入口与参数 | `report_status` | `report_url` | 说明 |
+|------------|-----------------|--------------|------|
+| `run_backtest` | `ready`（completed 时） | 有 | 同步渲染，返回即已落盘 |
+| `run_batch(include_report=true)` | `ready` | 有 | 同步渲染（慢） |
+| `run_batch()`（默认 `async_report=true`） | `generating` → `ready`（或 `failed`） | 生成完成后才有 | 任务先 completed，HTML 在后台渲染；渲染失败只改 `report_status`，任务仍是 completed |
+| `run_batch(async_report=false)` | `skipped` | 无 | 明确只要指标不要报告（一次性的探索批可以，需要报告的批次禁止） |
+| `score_factor` | `skipped` | 无 | 恒不渲染，另带 `score_only=true` |
+
+> 工作流约束（初筛用 `score_factor`、候选与最终批次必须带报告）见 [FACTOR_MINING.md](./FACTOR_MINING.md) 的「工具选择」。
 
 ### 统一错误语义
 
@@ -219,17 +260,19 @@ run_batch(
 1. list_operators         → 了解可用算子
 2. 构造因子表达式
 3. validate_expression    → 确认语法正确
-4. score_factor           → 快速评分
-5. run_backtest           → 完整回测 + HTML 报告
+4. score_factor           → 快速评分（初筛专用：只有指标与评分，没有报告，score_only=true）
+5. run_backtest           → 完整回测 + HTML 报告（准备保留/评审的单条因子）
 6. diagnose_factor        → 诊断改进方向
 7. run_anti_overfit       → 检查过拟合风险
 8. run_rolling_validation → 样本外验证
 
 批量研究（推荐）：
 1. list_operators / validate_expression → 生成并预检候选
-2. run_batch(plan_json=..., ledger_path=..., summary_path=...) → 一次跑完整批
-3. 读 items[] 的 error_code 决定下一步（validation 改表达式，data_unavailable 换窗口/池，
-   retryable=true 才重投）
+2. score_factor（可选，只对大批候选做初筛）→ 淘汰明显不成立的表达式
+3. run_batch(plan_json=..., ledger_path=..., summary_path=...) → 一次跑完整候选批
+   （保持 async_report 默认 true：候选批与最终批必须带报告，别设 async_report=false）
+4. 读 items[] 的 error_code 决定下一步（validation 改表达式，data_unavailable 换窗口/池，
+   retryable=true 才重投）；report_status=generating 的条目读任务详情取最终 report_url
 ```
 
 ### 常用因子表达式

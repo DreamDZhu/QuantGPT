@@ -169,6 +169,12 @@ export interface BacktestResult {
   /** 报告渲染状态；旧任务无此字段时按 report_url 是否存在推断 */
   report_status?: ReportStatus;
   report_error?: string | null;
+  /** T36：MCP score_factor 的初筛标记 —— true 表示这条任务只有评分、不会有报告。
+   *  run_backtest / run_batch 写 false，旧任务没有这个字段。 */
+  score_only?: boolean;
+  /** score_factor 下发的说明文案（界面只展示，不自己编造） */
+  report_note?: string | null;
+  report_rendered?: boolean;
   metrics: BacktestMetrics;
   wq_brain?: WQBrain;
   anti_overfit?: RobustnessResult | null;

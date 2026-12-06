@@ -63,6 +63,9 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   report_generating_hint: { zh: "指标与评分已生成，报告渲染完成后自动出现", en: "Metrics and scoring are ready; the report appears once rendering finishes" },
   report_failed: { zh: "报告生成失败", en: "Report generation failed" },
   report_failed_hint: { zh: "指标与评分不受影响，可稍后重新运行报告", en: "Metrics and scoring are unaffected; the report can be regenerated later" },
+  // T36：仅评分任务（MCP score_factor）——只有指标与评分，永远没有完整报告
+  score_only_badge: { zh: "仅评分", en: "score-only" },
+  score_only_hint: { zh: "该任务只做快速评分（score_factor），没有完整报告；完整报告请用 run_backtest 或 run_batch(async_report=true)", en: "Score-only task (score_factor): metrics and scoring only, no report. Use run_backtest or run_batch(async_report=true) for the full report." },
   page: { zh: "第", en: "Page" },
   page_suffix: { zh: "页", en: "" },
   m_ls_sharpe: { zh: "多空夏普", en: "L/S Sharpe" },

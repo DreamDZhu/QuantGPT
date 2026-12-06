@@ -12,6 +12,26 @@ The core tooling lives in [`scripts/factor_miner.py`](../scripts/factor_miner.py
 
 ---
 
+## Tool Selection（工具选择）
+
+Three MCP tools cover the backtest step. They share the same metric pipeline, but only two of them produce a report — using the wrong one is how a research batch ends up with "a score but nothing to read".
+
+| Tool | Produces | Result marker | Use it for |
+|------|----------|---------------|------------|
+| `score_factor` | metrics + backtest_summary + score/grade, **no report** | `score_only=true`, `report_status="skipped"`, no `report_url` | screening only: triage a wide candidate list cheaply |
+| `run_batch` | per-item metrics + score/grade + **async HTML report** (default) | `score_only=false`, `report_status="generating" → "ready"` | candidate batches and the final batch of a round |
+| `run_backtest` | metrics + score/grade + **sync HTML report** | `score_only=false`, `report_status="ready"` | a single factor you are about to keep, review or share |
+
+Hard rules:
+
+1. **`score_factor` is screening only.** It never renders a report (`report_status` is always `"skipped"`, there is no `report_url`) and its task result is flagged `score_only=true`. The research dashboard shows a "仅评分 / score-only" badge on those tasks so a screening run is never mistaken for a finished backtest.
+2. **Candidate and final batches must produce reports**: run `run_batch(plan_json=...)` with `async_report=true` (the default — do not pass `async_report=false`), or `run_backtest` for a single factor. Phase 3 analysis, the report viewer and anything a human has to review all read `result.report_url`; a batch without it cannot be reviewed.
+3. **Never set `async_report=false` for a batch that needs reports.** That is the only setting that turns a batch's reports off (`report_status="skipped"`) and it is a deliberate speed trade-off for throwaway runs — the metrics and scores are still complete, but there is nothing to read.
+4. Report state is exactly three-valued for `run_batch`: `include_report=true` → synchronous (`ready` at delivery); `async_report=true` (default) → `generating` at delivery, then `ready` in the task record (or `failed`, which never changes the task status); `async_report=false` → `skipped`. Field semantics and the full return schema are in [MCP_GUIDE.md](./MCP_GUIDE.md).
+
+---
+
+
 ## Research Loop (6 Phases)
 
 ### Phase 0: Environment Check & Context Loading
@@ -62,6 +82,9 @@ results = batch_evaluate(
 - Two-phase concurrency: submit all (with 3-wave retry), then poll all
 - Results sorted by fitness descending
 - If hs300 fitness < 0.1, skip csi500 validation
+- Tool choice for this step is fixed by **Tool Selection（工具选择）** above: a candidate or final
+  batch must produce reports (`run_batch` with the default `async_report=true`, or `run_backtest`
+  for a single factor); `score_factor` is screening only and never produces a report.
 
 ### Phase 3: Four-Step Analysis
 

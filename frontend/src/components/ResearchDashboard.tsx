@@ -276,6 +276,22 @@ export default function ResearchDashboard() {
       || (typeof wqFallback === "string" ? wqFallback : "");
     return typeof rating === "string" ? rating : "";
   };
+  // T36：「仅评分」徽标。判据只有一个：`result.score_only === true`（MCP score_factor 写 true，
+  // run_backtest / run_batch 写 false，旧任务没有这个字段 → 不打徽标）。徽标挂在已有的评级单元格
+  // 与详情面板的评级行里，不新增表格列、不参与任何筛选，所以既有列宽与过滤语义都不受影响。
+  const isScoreOnly = (task: Task) => task.result?.score_only === true;
+  // 说明文案只有一处出口：中文优先用服务端下发的 report_note（权威文案），英文界面用本地化文案
+  const scoreOnlyNote = (task: Task) =>
+    lang === "en" ? t("score_only_hint") : task.result?.report_note || t("score_only_hint");
+  const scoreOnlyBadge = (task: Task, testId: string) => (
+    <span
+      data-testid={testId}
+      title={scoreOnlyNote(task)}
+      className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-medium border whitespace-nowrap ${isDark ? "bg-gray-800 text-gray-400 border-gray-700" : "bg-gray-50 text-gray-500 border-gray-200"}`}
+    >
+      {t("score_only_badge")}
+    </span>
+  );
   // T12：列表里的报告指标。null 一律显示 —（不显示 0，避免把「没有指标」读成「指标为 0」）
   const metricText = (value: string | null) => value === null
     ? <span className={textMuted}>—</span>
@@ -518,11 +534,15 @@ export default function ResearchDashboard() {
                       )}
                     </td>
                     <td className="px-5 py-4 text-center">
-                      {rating ? (
-                        <span className={`inline-block px-2.5 py-0.5 rounded-md text-xs font-bold border ${isDark ? ratingColorDark(rating) : ratingColor(rating)}`}>{rating}</span>
-                      ) : (
-                        <span className={textMuted}>-</span>
-                      )}
+                      <div className="flex flex-col items-center gap-1">
+                        {rating ? (
+                          <span className={`inline-block px-2.5 py-0.5 rounded-md text-xs font-bold border ${isDark ? ratingColorDark(rating) : ratingColor(rating)}`}>{rating}</span>
+                        ) : (
+                          <span className={textMuted}>-</span>
+                        )}
+                        {/* T36：仅评分徽标（score_factor 的初筛任务）——放在已有评级列里，不加新列 */}
+                        {isScoreOnly(task) && scoreOnlyBadge(task, `score-only-${task.task_id}`)}
+                      </div>
                     </td>
                     {metrics.map((cell, index) => (
                       <td key={index} className="px-3 py-4 text-center whitespace-nowrap">{cell}</td>
@@ -595,12 +615,19 @@ export default function ResearchDashboard() {
                 </div>
               )}
 
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 flex-wrap">
                 {statusBadge(selectedTask.status)}
                 {getRating(selectedTask) && (
                   <span className={`px-2.5 py-0.5 rounded-md text-xs font-bold border ${isDark ? ratingColorDark(getRating(selectedTask)) : ratingColor(getRating(selectedTask))}`}>{getRating(selectedTask)}</span>
                 )}
+                {/* T36：卡片详情同样标注「仅评分」 */}
+                {isScoreOnly(selectedTask) && scoreOnlyBadge(selectedTask, "detail-score-only")}
               </div>
+              {isScoreOnly(selectedTask) && (
+                <div className={`text-sm p-3 rounded-lg border ${isDark ? "bg-amber-500/10 text-amber-400 border-amber-500/20" : "bg-amber-50 text-amber-700 border-amber-200"}`}>
+                  {scoreOnlyNote(selectedTask)}
+                </div>
+              )}
               {selectedTask.error && (
                 <div className={`text-sm p-3 rounded-lg border ${isDark ? "bg-red-500/10 text-red-400 border-red-500/20" : "bg-red-50 text-red-600 border-red-200"}`}>
                   {typeof selectedTask.error === "string" ? selectedTask.error : JSON.stringify(selectedTask.error)}

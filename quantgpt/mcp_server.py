@@ -5,7 +5,8 @@ Provides tools for Agent-driven backtest workflow:
 - list_universes: Show available stock universes
 - validate_expression: Check expression syntax
 - run_backtest: Execute full backtest pipeline
-- score_factor: Compute composite factor quality score (no HTML report, T29)
+- score_factor: Compute composite factor quality score (metrics + backtest_summary,
+  no HTML report, result 带 score_only=true，T29/T36)
 - diagnose_factor: Diagnose factor issues and suggest mutations
 - run_anti_overfit: Run anti-overfit detection
 - run_rolling_validation: Walk-forward rolling validation
@@ -304,6 +305,14 @@ DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0        # 与 REST 同一默认值
 PRIVATE_CORE_FIELDS = ("_report_inputs",)     # 私有字段：pandas 对象，不进任务 JSON
 _MCP_USER_ID = str(_DEV_USER_ID)              # MCP 任务一律挂在本地 dev 用户下（mcp_task_helper）
 
+# T36：报告三态之外的第四个标记 —— `score_only`。
+# score_factor 是初筛工具：指标与评分齐全，但**永远不生成报告**（report_status 恒为 skipped、
+# 没有 report_url），所以它的任务 result 带 `score_only=true`，研究总览据此打「仅评分」徽标。
+# run_backtest / run_batch 的报告开关只有同步 / 异步 / 跳过三态，它们的结果一律 `score_only=false`。
+SCORE_FACTOR_REPORT_NOTE = (
+    "score_factor 只做快速评分；完整报告请用 run_backtest 或 run_batch(async_report=true)"
+)
+
 
 def _report_timeout_seconds() -> float:
     """报告渲染超时（秒）：`QUANTGPT_REPORT_TIMEOUT` 覆盖，非法值回退默认。"""
@@ -556,7 +565,7 @@ async def run_backtest(
 
     Returns:
         JSON string with report_path, report_url, report_status, metrics, scoring/interpretation.rating,
-        backtest_summary, group_returns, anti_overfit.
+        backtest_summary, group_returns, anti_overfit, score_only=false.
         报告在这里是**同步**渲染的（run_backtest 的语义），所以 completed 时 report_status=ready、
         report_url 可直接取；要异步/批量请用 run_batch（async_report 默认 true）。
     """
@@ -592,6 +601,8 @@ async def run_backtest(
             "report_url": report_url,
             "report_status": "ready" if report_url else (core.get("report_status") or "skipped"),
             "report_error": None,
+            # T36：run_backtest 生成报告，所以它不是「仅评分」（界面徽标只认 score_only=true）
+            "score_only": False,
             "metrics": core["metrics"],
             "scoring": scoring,
             "interpretation": _rating_payload(scoring),
@@ -622,10 +633,13 @@ async def score_factor(
     neutralize_industry: bool = True,
     neutralize_cap: bool = True,
 ) -> str:
-    """执行因子回测并返回综合评分(0-100)和等级(A/B/C/D)。
+    """执行因子回测并返回综合评分(0-100)和等级(A/B/C/D)，同时返回完整指标与回测摘要。
 
-    只做 metrics + scoring，**不渲染 QuantStats HTML 报告**（T29）：需要报告请用 run_backtest。
-    指标数值口径与 run_backtest 完全一致（同一份 compute_report_metrics）。
+    **初筛工具**：只做 metrics + backtest_summary + scoring，**不渲染 QuantStats HTML 报告**
+    （T29/T36）——`report_status` 恒为 `skipped`、没有 `report_url`，结果里带 `score_only=true`。
+    指标数值口径与 run_backtest 完全一致（同一份 compute_report_metrics），
+    所以初筛阶段不需要为了拿 IC / 回撤 / 分组收益再跑一次 run_backtest。
+    候选批次与最终批次请用 run_batch（async_report 默认 true）或 run_backtest（见 docs/FACTOR_MINING.md 的「工具选择」）。
 
     Args:
         expression: 因子表达式
@@ -639,7 +653,9 @@ async def score_factor(
         neutralize_cap: 市值中性化(默认开启)
 
     Returns:
-        JSON with score, grade, component_scores, key metrics.
+        JSON with score, grade, component_scores, key_metrics, backtest_summary, metrics,
+        interpretation.rating, report_status="skipped", score_only=true, report_note, params.
+        没有 report_url / report_path（这条路径不生成报告），私有 `_report_inputs` 也不进结果。
     """
     benchmark_name, benchmark_source = resolve_benchmark(universe, benchmark)
     task_id = await start_mcp_task("score", expression, {
@@ -675,8 +691,17 @@ async def score_factor(
                 "sharpe": metrics.get("sharpe", 0),
                 "max_drawdown": metrics.get("max_drawdown", 0),
             },
+            # T36：评分之外把完整指标与回测摘要一并交回（字段名与 run_backtest 同源），
+            # 初筛阶段因此不必为了 IC / 分组收益 / 回撤再跑一次 run_backtest。
+            "backtest_summary": core["backtest_summary"],
+            "metrics": metrics,
             "interpretation": {"rating": scoring["grade"]},
             "report_rendered": False,
+            # 报告三态里 score_factor 恒为 skipped（不做异步渲染），所以没有 report_url/report_path；
+            # `score_only` 是界面与台账用来区分「初筛评分」和「带报告的回测」的标记。
+            "report_status": "skipped",
+            "score_only": True,
+            "report_note": SCORE_FACTOR_REPORT_NOTE,
             "params": core["params"],
         }
         return json.dumps(_result, ensure_ascii=False, indent=2, default=str)
@@ -1708,6 +1733,8 @@ async def _run_single_batch_item(
                 "report_url": report_url,
                 "report_status": report_status,
                 "report_error": None,
+                # T36：批跑任务不是「仅评分」——报告要么已生成、要么在生成，要么是显式 skipped
+                "score_only": False,
                 "params": core["params"],
             }, None, entry["expression"])
             if report_status == "generating":
