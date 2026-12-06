@@ -278,6 +278,107 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   tab_comparison: { zh: "因子对比", en: "Comparison" },
   tab_factors: { zh: "因子库", en: "Factor Library" },
   tab_health: { zh: "数据健康", en: "Data Health" },
+  tab_guide: { zh: "使用指南", en: "User Guide" },
+
+  // ─── T30 使用指南页：顶级 Tab + 两个子页（使用指南 / PIT 只读概览）───
+  // 页面骨架文案在这里登记；长文正文与表格行在 content/guideContent.ts（同样 zh/en 双份），
+  // 组件一律用 useLang().lang 选择语言。
+  guide_title: { zh: "使用指南", en: "User Guide" },
+  guide_sub_usage: { zh: "使用指南", en: "How to use QuantGPT" },
+  guide_sub_pit: { zh: "PIT 面板", en: "PIT Panel" },
+  guide_lead: {
+    zh: "本页只读，不执行任何计算：左边讲怎么手动用界面、怎么让 Agent 通过 MCP 做批量研究，右边给 PIT 基本面面板的只读概览。",
+    en: "This page is read-only and runs nothing: on the left, how to use the UI by hand and how an agent drives batch research through MCP; on the right, a read-only overview of the PIT fundamentals panel.",
+  },
+  guide_sec_manual: { zh: "一、手动使用", en: "1. Using the UI by hand" },
+  guide_sec_agent: { zh: "二、Agent 使用（推荐）", en: "2. Using an agent (recommended)" },
+  guide_sec_expr: { zh: "三、因子表达式", en: "3. Factor expressions" },
+  guide_sec_batch: { zh: "四、MCP run_batch 用法", en: "4. MCP run_batch usage" },
+  guide_sec_trouble: { zh: "五、排障", en: "5. Troubleshooting" },
+  guide_copy: { zh: "复制", en: "Copy" },
+  guide_copied: { zh: "已复制", en: "Copied" },
+  guide_copy_failed: { zh: "复制失败，请手动选择", en: "Copy failed — select the text manually" },
+  // 手动使用 / Agent 使用
+  guide_mcp_endpoint: { zh: "MCP 端点", en: "MCP endpoint" },
+  guide_link_mining: { zh: "因子挖掘方法论 docs/FACTOR_MINING.md", en: "Factor mining methodology, docs/FACTOR_MINING.md" },
+  guide_link_quickstart: { zh: "快速开始 docs/QUICKSTART.md", en: "Quick start, docs/QUICKSTART.md" },
+  guide_link_openapi: { zh: "REST 契约 /openapi.json", en: "REST contract, /openapi.json" },
+  guide_repo_docs_note: {
+    zh: "仓库内对应文件：docs/FACTOR_MINING.md、docs/QUICKSTART.md（服务本身不静态托管 docs 目录）。",
+    en: "Files in the repository: docs/FACTOR_MINING.md, docs/QUICKSTART.md (the server does not serve the docs directory).",
+  },
+  guide_skills_title: { zh: "配套技能（Agent 侧）", en: "Companion skills (agent side)" },
+  guide_chain_title: { zh: "固定链路", en: "Fixed chain" },
+  guide_tools_title: { zh: "MCP 工具（%COUNT% 个，与当前服务一致）", en: "MCP tools (%COUNT%, matching the running service)" },
+  guide_col_tool: { zh: "工具", en: "Tool" },
+  guide_col_use: { zh: "用途", en: "Purpose" },
+  // 因子表达式
+  guide_fields_title: { zh: "可写字段", en: "Fields you can write" },
+  guide_fields_summary: {
+    zh: "本地表达式白名单 = 行情 9 列 + 引擎现算的派生变量 + 基本面 48 个（27 个通用与日频派生 + 21 个 PIT 面板独有口径）。权威清单以运行时 MCP list_operators / list_universes 为准。",
+    en: "The local whitelist = 9 market columns + engine-computed variables + 48 fundamental fields (27 general and daily-derived, 21 PIT-panel-only). The authoritative list is the runtime MCP list_operators / list_universes.",
+  },
+  guide_ops_title: { zh: "算子：共 %TOTAL% 个，本地可跑 %LOCAL% 个，仅 WQ 模式 %WQONLY% 个", en: "Operators: %TOTAL% in total, %LOCAL% run locally, %WQONLY% are WQ-mode only" },
+  guide_ops_local_badge: { zh: "本地可跑", en: "Runs locally" },
+  guide_ops_wq_badge: { zh: "仅 WQ 远端", en: "WQ remote only" },
+  guide_examples_title: { zh: "可运行案例（每条都用解析器 local 模式实测通过）", en: "Runnable examples (each verified against the parser in local mode)" },
+  guide_limits_title: { zh: "表达式限制", en: "Expression limits" },
+  guide_errors_title: { zh: "常见错误与处置", en: "Common errors and what to do" },
+  guide_err_symptom: { zh: "现象", en: "Symptom" },
+  guide_err_cause: { zh: "原因", en: "Cause" },
+  guide_err_fix: { zh: "处置", en: "Action" },
+  // run_batch
+  guide_plan_title: { zh: "plan_json 与调用形状", en: "plan_json and the call shape" },
+  guide_args_title: { zh: "参数", en: "Arguments" },
+  guide_return_title: { zh: "返回字段", en: "Returned fields" },
+  guide_col_name: { zh: "名称", en: "Name" },
+  guide_col_type: { zh: "类型", en: "Type" },
+  guide_col_default: { zh: "默认", en: "Default" },
+  guide_col_meaning: { zh: "说明", en: "Meaning" },
+  guide_batch_notes_title: { zh: "使用要点", en: "Usage notes" },
+  guide_no_cli: {
+    zh: "这里没有 CLI：批跑只走 MCP run_batch（quantgpt.batch_runner 不存在）。",
+    en: "There is no CLI for this: batches go through MCP run_batch only (quantgpt.batch_runner does not exist).",
+  },
+  // PIT 面板（只读）
+  guide_pit_title: { zh: "PIT 面板（只读概览）", en: "PIT panel (read-only overview)" },
+  guide_pit_source_note: {
+    zh: "数据取自 GET /api/v1/data-health/sources 的 sources.xingyao.fundamentals_pit，本页不另开接口、不触发构建。",
+    en: "Read from GET /api/v1/data-health/sources → sources.xingyao.fundamentals_pit. This page opens no extra endpoint and triggers no build.",
+  },
+  guide_pit_readonly_note: {
+    zh: "只读：没有重建按钮。构建与维护走 CLI / MCP（T33/T34 落地）。指标目录、公式与「盈利 / 成长 / 质量 / 估值」四大类分类在 T31 + T32 上线，本轮不提供。",
+    en: "Read-only: no rebuild button. Builds and maintenance run through CLI / MCP (T33/T34). The indicator catalogue, formulas and the profitability / growth / quality / valuation grouping arrive with T31 + T32 and are not provided here.",
+  },
+  guide_pit_panel_rows: { zh: "面板行数", en: "Panel Rows" },
+  guide_pit_panel_file: { zh: "面板文件", en: "Panel File" },
+  guide_pit_indicators_usable: { zh: "有可用期次的指标", en: "Indicators With Usable Periods" },
+  guide_pit_last_build: { zh: "最后构建时间", en: "Last Build" },
+  guide_pit_codes: { zh: "码数", en: "Codes" },
+  guide_pit_future_violations: { zh: "前视违规", en: "Look-ahead Violations" },
+  guide_pit_incremental_watermark: { zh: "增量水位（last ANN_DATE）", en: "Incremental watermark (last ANN_DATE)" },
+  guide_pit_not_exposed: {
+    zh: "当前 /sources 不返回该字段",
+    en: "not returned by the current /sources endpoint",
+  },
+  guide_pit_t31_note: {
+    zh: "码数、前视违规与增量水位由 T31 的 GET /api/v1/pit/status 提供，届时接上；本轮照实标注不可用，不猜数字。",
+    en: "Codes, look-ahead violations and the incremental watermark come from T31's GET /api/v1/pit/status and will be wired then; this round reports them as unavailable instead of guessing.",
+  },
+  guide_pit_coverage_entry: { zh: "覆盖率入口：打开「数据健康」的 PIT 基本面面板小节", en: "Coverage entry: open the PIT fundamentals block in Data Health" },
+  guide_pit_missing_semantics_title: { zh: "缺数据时的语义（不是缺陷）", en: "What missing data means (not a defect)" },
+  guide_pit_missing_semantics: {
+    zh: "源表缺字段 → 该指标值为 NaN（不补 0、不猜）；某期覆盖不足 → 默认 lenient 保留 NaN、覆盖率只作诊断，strict 才剔期；整张源表没有公告 → 派生报错，不会出现静默空面板。",
+    en: "A missing source column → that indicator is NaN (never filled with 0 or guessed); a low-coverage period → lenient by default keeps the NaN and treats coverage as diagnostics only, strict drops the period; a source table with no filings at all → derivation raises an error, never a silently empty panel.",
+  },
+  guide_pit_maint_title: { zh: "维护命令示例（可复制；当前未接调度）", en: "Maintenance command examples (copyable; not yet scheduled)" },
+  guide_pit_maint_note: {
+    zh: "当前只有手动全量重建脚本（约 65 分钟，单进程）；每日增量与周日校验是 T33/T34 的内容，下面的计划命令此刻还不能执行。",
+    en: "Today only the manual full rebuild script exists (~65 minutes, single process); daily increments and the Sunday check are T33/T34, so the planned commands below do not run yet.",
+  },
+  guide_pit_rebuild_now_title: { zh: "现在实际可用的重建入口", en: "What actually exists for rebuilding today" },
+  guide_pit_load_failed: { zh: "读取数据健康接口失败：%REASON%", en: "Failed to read the data-health endpoint: %REASON%" },
+  guide_pit_unavailable: { zh: "PIT 面板不可用", en: "PIT panel unavailable" },
 
   // ─── T11 因子库：分类、浏览、搜索、新建、管理、报告关联 ───
   cat_all: { zh: "全部", en: "All" },

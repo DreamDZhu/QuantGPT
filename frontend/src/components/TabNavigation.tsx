@@ -1,7 +1,7 @@
-import { FlaskConical, Layers, BarChart3, LayoutDashboard, Activity, Library } from "lucide-react";
+import { FlaskConical, Layers, BarChart3, LayoutDashboard, Activity, Library, BookOpen } from "lucide-react";
 import { useLang } from "../contexts/LangContext";
 
-export type MainTab = "backtest" | "composite" | "comparison" | "factors" | "dashboard" | "health";
+export type MainTab = "backtest" | "composite" | "comparison" | "factors" | "dashboard" | "health" | "guide";
 
 export const TABS: { id: MainTab; label: string; icon: typeof FlaskConical; color: string }[] = [
   { id: "dashboard", label: "研究总览", icon: LayoutDashboard, color: "amber" },
@@ -11,6 +11,8 @@ export const TABS: { id: MainTab; label: string; icon: typeof FlaskConical; colo
   // T11: 因子库 Tab —— 固定在「因子对比」之后、「数据健康」之前
   { id: "factors", label: "因子库", icon: Library, color: "teal" },
   { id: "health", label: "数据健康", icon: Activity, color: "rose" },
+  // T30: 使用指南 Tab —— 固定在「数据健康」之后，现有 6 个 Tab 的顺序不变
+  { id: "guide", label: "使用指南", icon: BookOpen, color: "indigo" },
 ];
 
 interface Props {
@@ -24,7 +26,8 @@ export default function TabNavigation({ activeTab, onTabChange, isDark }: Props)
   return (
     <div className={`border-b ${isDark ? "border-gray-800 bg-gray-900" : "border-gray-200 bg-white"}`}>
       <div className="mx-auto max-w-7xl px-6">
-        <nav className="flex items-center gap-1 -mb-px">
+        {/* T30 起 7 个 Tab：窄屏时横向滚动，不撑破容器 */}
+        <nav className="flex items-center gap-1 -mb-px overflow-x-auto">
           {/* Tab buttons */}
           {TABS.map((tab) => {
             const Icon = tab.icon;
@@ -33,7 +36,7 @@ export default function TabNavigation({ activeTab, onTabChange, isDark }: Props)
               <button
                 key={tab.id}
                 onClick={() => onTabChange(tab.id)}
-                className={`flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-3 text-sm font-medium border-b-2 transition-colors md:gap-2 md:px-4 ${
                   isActive
                     ? isDark
                       ? "border-blue-400 text-blue-400"

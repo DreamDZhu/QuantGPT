@@ -14,6 +14,7 @@ import FactorComparison from "./components/FactorComparison";
 import ResearchDashboard from "./components/ResearchDashboard";
 import FactorLibraryPage from "./components/FactorLibraryPage";
 import DataHealth from "./components/DataHealth";
+import GuidePage from "./components/GuidePage";
 import TabNavigation, { TABS } from "./components/TabNavigation";
 import type { MainTab } from "./components/TabNavigation";
 import AppSidebar from "./components/AppSidebar";
@@ -22,10 +23,11 @@ import { submitCompositeBacktest } from "./api/composite";
 import { useLang } from "./contexts/LangContext";
 import type { CompositeBacktestPayload } from "./api/composite";
 
+// hash 形状：#<tab> 或 #<tab>/<子页>（T30 使用指南页有两个子页，子页由 GuidePage 自己维护）
 function getTabFromHash(): MainTab {
-  const hash = window.location.hash.replace("#", "");
-  const validIds = TABS.map((t) => t.id);
-  if (validIds.includes(hash as MainTab)) return hash as MainTab;
+  const head = window.location.hash.replace(/^#/, "").split("/")[0];
+  const validIds = TABS.map((tab) => tab.id);
+  if (validIds.includes(head as MainTab)) return head as MainTab;
   return "dashboard";
 }
 
@@ -37,9 +39,10 @@ export default function App() {
   const [saving, setSaving] = useState(false);
   const [savedExpressions, setSavedExpressions] = useState<Set<string>>(new Set());
 
-  // Sync activeTab with URL hash
+  // Sync activeTab with URL hash（同一 Tab 内的子页标记 #guide/pit 由 GuidePage 维护，这里不覆写）
   useEffect(() => {
-    window.location.hash = activeTab;
+    const head = window.location.hash.replace(/^#/, "").split("/")[0];
+    if (head !== activeTab) window.location.hash = activeTab;
   }, [activeTab]);
 
   useEffect(() => {
@@ -253,6 +256,10 @@ export default function App() {
 
           {activeTab === "health" && (
             <DataHealth />
+          )}
+
+          {activeTab === "guide" && (
+            <GuidePage />
           )}
 
         </main>
