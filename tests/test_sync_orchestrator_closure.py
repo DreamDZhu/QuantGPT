@@ -363,3 +363,114 @@ def test_defaults_are_poll30_budget1800(sandbox, monkeypatch):
     assert sum(seen) == pytest.approx(1800.0)  # 1800s 预算 / 30s = 60 次等待
 
 
+# ─── D3（编排侧）：returncode / stderr 尾部进 record ───────────────
+
+def test_60m_nonzero_returncode_is_recorded(sandbox):
+    """xingyao_sync 退出码 2（chunk 失败）：record 必须带 returncode 与 stderr 尾部。"""
+    runner = FakeRunner(hooks=success_hooks(sandbox),
+                        retcodes={"xingyao_60m": (2, "分块 0-100 失败: RuntimeError: boom\n"
+                                                  "chunk_errors=3")})
+    out = run(sandbox, runner=runner)
+    step = out["steps"]["xingyao_60m"]
+    assert step["status"] == "failed"
+    assert step["returncode"] == 2
+    assert "chunk_errors=3" in step["error"]
+    assert step["stderr_tail"] and "chunk_errors=3" in step["stderr_tail"]
+    assert out["failed_steps"] == ["xingyao_60m"]
+
+
+def test_mirror_nonzero_returncode_is_recorded(sandbox):
+    runner = FakeRunner(hooks=success_hooks(sandbox),
+                        retcodes={"mirror": (1, "Traceback ... MemoryError")})
+    out = run(sandbox, runner=runner)
+    step = out["steps"]["mirror"]
+    assert step["status"] == "failed"
+    assert step["returncode"] == 1
+    assert "MemoryError" in step["stderr_tail"]
+
+
+# ─── D3（脚本侧）：退出码 2/3 与 --catchup ─────────────────────────
+
+def _load_xy():
+    if not (_MD / "xingyao_sync.py").exists():
+        pytest.skip(f"缺少 {_MD / 'xingyao_sync.py'}")
+    sys.path.insert(0, str(_MD))
+    import xingyao_sync as xy
+    return xy
+
+
+def _xy_env(tmp_path, monkeypatch, *, meta_last: str | None, calendar: list[int] | None):
+    xy = _load_xy()
+    root = tmp_path / "xingyao"
+    (root / "60m").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(xy, "OUT", root)
+    monkeypatch.setattr(xy, "DAILY_DIR", root / "60m")
+    monkeypatch.setattr(xy, "STATE", root / "state.json")
+    monkeypatch.setattr(xy, "META", root / "meta.json")
+    monkeypatch.setattr(xy, "ADJ_EVENTS", tmp_path / "no_adj.parquet")
+    if meta_last is not None:
+        _write_json(root / "meta.json", {"built_at": "x", "files": 2, "rows": 8,
+                                         "first": "2014-01-02 10:30:00", "last": meta_last})
+    monkeypatch.setattr(xy, "get_codes", lambda: ["600000", "000001"])
+    monkeypatch.setattr(xy, "calendar_days", lambda: calendar)
+    seen: list[tuple[str, str]] = []
+    return xy, seen
+
+
+def _rows_for(day: str) -> list[dict]:
+    d = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    return [{"code": "600000", "date": f"{d} 14:00", "open": 10.0, "high": 10.5,
+             "low": 9.9, "close": 10.2, "volume": 100, "amount": 1020.0, "is_final": True}]
+
+
+def test_60m_chunk_errors_exit_2(tmp_path, monkeypatch, capsys):
+    """分块失败（>3 块）→ 进程退出码 2，且只打印前 3 条错误。"""
+    xy, seen = _xy_env(tmp_path, monkeypatch, meta_last="2026-12-04 15:00:00",
+                       calendar=[20261207])
+    monkeypatch.setattr(xy, "get_codes",
+                        lambda: [f"60{i:04d}" for i in range(350)])  # 4 个 100 码分块
+
+    def boom(codes, start, end, period="min60", retries=5):
+        seen.append((start, end))
+        raise RuntimeError("HTTP 500")
+
+    monkeypatch.setattr(xy, "fetch_kline", boom)
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261207"])
+    with pytest.raises(SystemExit) as exc:
+        xy.main()
+    assert exc.value.code == 2
+    printed = capsys.readouterr().out
+    summary = printed.split("[daily-60m] 失败：", 1)[1]   # main() 的汇总只打印前 3 条
+    for prefix in ("0-100", "100-200", "200-300"):
+        assert prefix in summary
+    assert "300-350" not in summary                        # 第 4 条只计数不打印
+
+
+def test_60m_zero_rows_trading_day_exit_3(tmp_path, monkeypatch):
+    xy, _ = _xy_env(tmp_path, monkeypatch, meta_last="2026-12-04 15:00:00",
+                    calendar=[20261207])
+    monkeypatch.setattr(xy, "fetch_kline", lambda *a, **k: [])
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261207"])
+    with pytest.raises(SystemExit) as exc:
+        xy.main()
+    assert exc.value.code == 3
+
+
+def test_60m_zero_rows_non_trading_day_exit_0(tmp_path, monkeypatch):
+    xy, _ = _xy_env(tmp_path, monkeypatch, meta_last="2026-12-04 15:00:00",
+                    calendar=[20261204])  # 20261205(周六) 不在日历 → 0 行正常
+    monkeypatch.setattr(xy, "fetch_kline", lambda *a, **k: [])
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261205"])
+    xy.main()  # 不得 SystemExit（退出码 0）
+
+
+def test_60m_rows_ok_keeps_exit_0(tmp_path, monkeypatch):
+    """交易日且当天有行 → 正常退出（不 SystemExit）。"""
+    xy, _ = _xy_env(tmp_path, monkeypatch, meta_last="2026-12-04 15:00:00",
+                    calendar=[20261207])
+    monkeypatch.setattr(xy, "fetch_kline",
+                        lambda codes, start, end, **k: _rows_for(start))
+    monkeypatch.setattr(sys, "argv", ["xingyao_sync.py", "daily-60m", "--date", "20261207"])
+    xy.main()  # 不得 SystemExit（退出码 0）
+
+

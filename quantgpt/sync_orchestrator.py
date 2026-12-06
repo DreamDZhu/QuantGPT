@@ -538,8 +538,9 @@ def _step_mirror(ctx: "Ctx") -> dict:
     record["returncode"] = _as_int(getattr(result, "returncode", 0))
     record["rows_new"] = _mirror_rows_new(before, _read_json(_mirror_meta_path()))
     if record["returncode"] not in (0, None):
+        record["stderr_tail"] = str(getattr(result, "stderr", ""))[-400:]  # T20-D3：失败原因进 record
         raise StepError(record, f"build_mirror 返回码 {record['returncode']}: "
-                                f"{str(getattr(result, 'stderr', ''))[-400:]}")
+                                f"{record['stderr_tail']}")
     record["status"] = STATUS_OK
     record["reason"] = "镜像增量构建完成"
     return record
@@ -606,8 +607,10 @@ def _step_xingyao_60m(ctx: "Ctx") -> dict:
     record["returncode"] = _as_int(getattr(result, "returncode", 0))
     record["rows_new"] = _xy_rows_new(before, _read_xy_meta())
     if record["returncode"] not in (0, None):
-        raise StepError(record, f"xingyao_sync 返回码 {record['returncode']}: "
-                                f"{str(getattr(result, 'stderr', ''))[-400:]}")
+        record["stderr_tail"] = str(getattr(result, "stderr", ""))[-400:]  # T20-D3：失败原因进 record
+        legend = {2: "2=分块失败(chunk_errors)", 3: "3=交易日但当日 0 行"}.get(record["returncode"], "")
+        raise StepError(record, f"xingyao_sync 返回码 {record['returncode']}"
+                                + (f"（{legend}）" if legend else "") + f": {record['stderr_tail']}")
     record["status"] = STATUS_OK
     record["reason"] = "星耀 60 分钟线当日增量完成"
     return record
