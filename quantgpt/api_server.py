@@ -246,6 +246,7 @@ from .routes.factor_library import task_router as factor_task_router
 from .routes.factor_values import router as factor_values_router
 from .routes.feedback import router as feedback_router
 from .routes.iteration_routes import router as iteration_router
+from .routes.pit import router as pit_router
 from .routes.sessions import router as sessions_router
 from .routes.wq_brain import router as wq_brain_router
 from .routes.wq_brain_batch import router as wq_brain_batch_router
@@ -262,6 +263,7 @@ app.include_router(backtest_tasks_router)
 app.include_router(iteration_router)
 app.include_router(feedback_router)
 app.include_router(data_health_router)
+app.include_router(pit_router)                   # T31: /api/v1/pit/{status,catalog}
 app.include_router(eval_profiles_router)      # T22(P2): /api/v1/eval-profiles
 app.include_router(factor_values_router)
 app.include_router(wq_brain_router)
