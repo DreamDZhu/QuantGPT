@@ -25,7 +25,11 @@ from ..benchmark_policy import SOURCE_EXPLICIT, resolve_benchmark
 from ..db import get_db
 from ..eval_profile import frozen_snapshot
 from ..expression_parser import parse_expression
-from ..fundamental_data import FundamentalDataUnavailable
+from ..fundamental_data import (
+    FundamentalDataUnavailable,
+    fundamental_plan_task_meta,
+    preflight_fundamental_fields,
+)
 from ..iteration import compute_factor_score
 from ..llm_service import (
     call_deepseek as _call_deepseek,
@@ -828,6 +832,14 @@ async def auto_backtest(
         logger.info("task %s 基准 %s → %s（来源=%s）", task_id, req.benchmark, benchmark_name, benchmark_source)
     req.benchmark = benchmark_name
 
+    # T28 阶段 A：取源预检（计划_PIT字段补齐_v1 §1）——提交前就算清楚哪些字段本地可派生、
+    # 哪些走本地 PIT、哪些还要备用源 baostock；三分组写进日志与任务 params。
+    # 严格模式（QUANTGPT_FUNDAMENTALS_SOURCE=pit）有缺口 → 422（中英双语、点名字段），
+    # 不进 50 分钟慢跑。自然语言 prompt 会被 LLM 改写，不能拿原话判定缺口，所以只记录不拒绝。
+    fundamentals_plan = preflight_fundamental_fields(
+        req.prompt, task_id=task_id, strict=_looks_like_factor_expression(req.prompt),
+    )
+
     with tasks_lock:
         tasks[task_id] = {
             "task_id": task_id,
@@ -839,7 +851,9 @@ async def auto_backtest(
             "params": {**req.model_dump(exclude={"session_id"}),
                        "benchmark": benchmark_name,
                        "benchmark_source": benchmark_source,
-                       "eval_profile": frozen_snapshot(eval_profile)},
+                       "eval_profile": frozen_snapshot(eval_profile),
+                       # T28 阶段 A：取源三分组（本地派生 / 本地 PIT / 仍需备用源）留痕
+                       "fundamentals_plan": fundamental_plan_task_meta(fundamentals_plan)},
             "created_at": time.time(),
             "is_guest": is_guest,
         }
