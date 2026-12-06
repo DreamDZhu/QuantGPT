@@ -9,7 +9,8 @@ Provides tools for Agent-driven backtest workflow:
 - diagnose_factor: Diagnose factor issues and suggest mutations
 - run_anti_overfit: Run anti-overfit detection
 - run_rolling_validation: Walk-forward rolling validation
-- run_batch: 串行跑一批表达式（预检 → 逐条回测 → 逐条错误 → 可选 ledger/summary，T29）
+- run_batch: 串行跑一批表达式（预检 → 逐条回测 → 逐条错误 → 可选 ledger/summary，T29；
+  报告默认**异步**生成 async_report=true，完成后任务里出现 report_url/report_status=ready，T35）
 
 所有工具的错误返回统一走 :mod:`quantgpt.mcp_errors`：`{"error", "error_code", "retryable",
 "stage", "details"}`（`error` 保持旧文案，老客户端不受影响）。
@@ -21,15 +22,21 @@ import hashlib
 import json
 import logging
 import math
+import os
+import shutil
 import sys
+import tempfile
+import threading
 import time
 import traceback
+from pathlib import Path
 
 import pandas as pd
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from .benchmark_policy import AUTO, resolve_benchmark
+from .auth import _DEV_USER_ID
 from .eval_profile import DEFAULT_PROFILE
 from .expression_parser import __doc__ as _expr_module_doc
 from .expression_parser import parse_expression
@@ -44,9 +51,11 @@ from .mcp_errors import (
     is_transient,
 )
 from .mcp_task_helper import complete_mcp_task, start_mcp_task
-from .report import compute_report_metrics, generate_report
+from .report import compute_report_metrics, generate_report, render_report_html
+from .report_i18n import normalize_lang, report_title
 from .schemas import VALID_UNIVERSES, date_range_error
 from .task_executor import _run_backtest_in_process, get_executor
+from .task_store import persist_task_to_db, persist_task_to_db_async, tasks
 from .wq_brain_service import (
     run_batch_simulation,
     run_check_alphas,
@@ -148,6 +157,7 @@ async def _execute_backtest_core(
     include_report: bool = False,
     run_anti_overfit: bool = False,
     cost_rate: float | None = None,
+    user_id: str | None = None,
 ) -> dict:
     """跑完整一条因子回测，返回结构化中间结果（**不**管任务生命周期，也**不**吞异常）。
 
@@ -155,6 +165,10 @@ async def _execute_backtest_core(
     （可选）QuantStats HTML 报告。`include_report=False` 时只算指标、不渲染 HTML：
     这是 score_factor / run_batch 与 run_backtest 唯一的区别，指标数值口径完全相同
     （`generate_report` 内部调的就是 `compute_report_metrics`）。
+
+    返回值里的 `_report_inputs` 是**私有字段**（pandas 对象）：只给 `_schedule_mcp_report`
+    后台渲染用，调用方在持久化 / JSON 之前必须用 :func:`_public_core` 去掉它。
+    `user_id` 决定同步报告的落盘目录（`reports/<user_id>`，即 `/api/v1/reports/` 服务的目录）。
 
     失败一律抛异常，由调用方用 :func:`quantgpt.mcp_errors.error_json` 包装成统一错误形状。
     """
@@ -204,6 +218,7 @@ async def _execute_backtest_core(
             title=f"Factor: {expression}",
             ls_series=result.get("ls_series"),
             benchmark_nav=result.get("benchmark_nav"),
+            output_dir=str(_mcp_report_dir(user_id)),
         )
         metrics = report_result["metrics"]
         report_path = report_result["report_path"]
@@ -227,6 +242,14 @@ async def _execute_backtest_core(
         "report_path": report_path,
         "report_status": report_status,
         "anti_overfit": anti_overfit_result,
+        # 私有字段（下划线开头）：只在进程内给报告渲染用，**不进任务 JSON、不落库**；
+        # 调用方持久化/序列化前用 `_public_core` 去掉它，`_schedule_mcp_report` 是唯一的读取方。
+        "_report_inputs": {
+            "ls_returns": result.get("ls_returns"),
+            "benchmark_returns": bm_returns,
+            "ls_series": result.get("ls_series"),
+            "benchmark_nav": result.get("benchmark_nav"),
+        },
         "params": {
             "expression": expression,
             "universe": universe,
@@ -252,6 +275,193 @@ def _score_core(core: dict) -> dict:
         report_metrics=core["metrics"],
         profile=DEFAULT_PROFILE,
     )
+
+
+def _rating_payload(scoring: dict) -> dict:
+    """评级只有一处构造：`interpretation.rating = scoring.grade`。
+
+    UI（ResearchDashboard）与列表过滤（task_filters）都读 `interpretation.rating`，
+    MCP 路径以前只写 `scoring.grade`，评级列因此是空白（T35）。
+    """
+    grade = scoring.get("grade")
+    payload = {"rating": grade}
+    score = scoring.get("score")
+    if score is not None:
+        payload["rating_reason"] = f"综合评分 {score}/100"
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# MCP 侧的 HTML 报告（T35）：与 REST 的 _start_report_thread 同一语义，但不改 REST 那条路径
+# ---------------------------------------------------------------------------
+
+MCP_REPORT_TITLE_KIND = "long_short"          # MCP 报告渲染的是多空序列
+DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0        # 与 REST 同一默认值
+PRIVATE_CORE_FIELDS = ("_report_inputs",)     # 私有字段：pandas 对象，不进任务 JSON
+_MCP_USER_ID = str(_DEV_USER_ID)              # MCP 任务一律挂在本地 dev 用户下（mcp_task_helper）
+
+
+def _report_timeout_seconds() -> float:
+    """报告渲染超时（秒）：`QUANTGPT_REPORT_TIMEOUT` 覆盖，非法值回退默认。"""
+    raw = os.environ.get("QUANTGPT_REPORT_TIMEOUT", "")
+    try:
+        value = float(raw) if raw else DEFAULT_REPORT_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_REPORT_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_REPORT_TIMEOUT_SECONDS
+
+
+def _mcp_report_dir(user_id: str | None) -> Path:
+    """报告落盘目录 `reports/<user_id>`：`/api/v1/reports/<filename>` 只服务这个目录。
+
+    以前 MCP 用 `generate_report` 的默认目录（仓库 `reports/` 根），文件在盘上但 URL 取不到，
+    所以任务里只有 `report_path`、没有可用的 `report_url`。
+    """
+    return Path(__file__).resolve().parent.parent / "reports" / str(user_id or _MCP_USER_ID)
+
+
+def _report_url_for(report_path: str | None) -> str | None:
+    """把落盘路径映射成 HTTP 地址（只取文件名，目录由报告路由决定）。"""
+    if not report_path:
+        return None
+    return f"/api/v1/reports/{Path(str(report_path)).name}"
+
+
+def _stamp_report_path(report_path: str | None, task_id: str) -> str | None:
+    """给已落盘的文件名补 task_id：报告文件名只精确到秒，同秒生成的两条会互相覆盖。
+
+    改名后仍满足报告路由的 `SAFE_FILENAME_RE`（`backtest_report_\\w+\\.html`），路由不用改。
+    源文件不在（测试桩、并发对手已挪走）就原样返回，不炸主流程。
+    """
+    if not report_path:
+        return None
+    produced = Path(str(report_path))
+    if not produced.is_file():
+        logger.warning("报告文件不存在，沿用原路径：%s", produced)
+        return report_path  # 原样交回调用方给的字符串（不改写、不炸主流程）
+    target = produced.with_name(f"{produced.stem}_{task_id}{produced.suffix}")
+    if target != produced:
+        os.replace(produced, target)
+    return str(target)
+
+
+def _move_report_to_user_dir(produced_path: str, user_id: str, task_id: str) -> str:
+    """把「渲染在私有临时目录里」的报告搬到 `reports/<user_id>/`，文件名带上 task_id。
+
+    异步渲染是并发的：两条任务在同秒渲染时会撞同一个文件名（task_id 后缀 + 各自临时目录
+    让这个竞态不存在）。返回落盘后的最终路径。
+    """
+    produced = Path(str(produced_path))
+    target_dir = _mcp_report_dir(user_id)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{produced.stem}_{task_id}{produced.suffix}"
+    if produced.resolve() != target.resolve():
+        shutil.move(str(produced), str(target))
+    return str(target)
+
+
+def _public_core(core: dict) -> dict:
+    """去掉 core 里的私有字段（`_report_inputs` 等 pandas 对象不能被 JSON 序列化/持久化）。"""
+    return {key: value for key, value in core.items() if key not in PRIVATE_CORE_FIELDS}
+
+
+async def _schedule_mcp_report(task_id: str, core: dict, lang: str | None = None) -> threading.Thread | None:
+    """为已经 completed 的 MCP 任务后台渲染 HTML 报告（异步报告，T35）。
+
+    先把 `result.report_status="generating"`（`report_url=None`）写进内存任务并持久化，再起后台线程：
+    渲染成功 → `report_url="/api/v1/reports/<文件名>"` + `report_status="ready"`，再次持久化（带文件名）；
+    抛错或超过 `QUANTGPT_REPORT_TIMEOUT` → `report_status="failed"` + `report_error`。
+    任何情况都只改 `report_status`：任务仍是 completed，指标与评分不丢。
+
+    返回后台线程（测试 join 用）；任务已不在内存时返回 None。
+    """
+    task = tasks.get(task_id)
+    if task is None:
+        logger.warning(f"[{task_id}] 任务不在内存，跳过异步报告")
+        return None
+
+    user_id = str(task.get("user_id") or _MCP_USER_ID)
+    result = dict(task.get("result") or {})
+    report_inputs = dict((core.get("_report_inputs") or {}))
+    ls_returns = report_inputs.get("ls_returns")
+
+    if ls_returns is None:
+        result["report_url"] = None
+        result["report_status"] = "failed"
+        result["report_error"] = "报告渲染缺少输入（回测未返回多空收益序列）"
+        task["result"] = result
+        try:
+            await persist_task_to_db_async(task_id, user_id, task)
+        except Exception as exc:  # noqa: BLE001 - 持久化失败不影响已完成的指标
+            logger.error(f"[{task_id}] 报告状态持久化失败: {exc}")
+        return None
+
+    result["report_url"] = None
+    result["report_status"] = "generating"
+    result["report_error"] = None
+    task["result"] = result
+    try:
+        await persist_task_to_db_async(task_id, user_id, task)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"[{task_id}] 报告 generating 持久化失败: {exc}")
+
+    report_lang = normalize_lang(lang)
+    title_text = report_title(MCP_REPORT_TITLE_KIND, report_lang)
+    benchmark_returns = report_inputs.get("benchmark_returns")
+    # 渲染先写进这条任务私有的临时目录：并发渲染在同秒会撞同一个文件名（render 的命名只到秒），
+    # 完成后才带 task_id 挪进 reports/<user_id>/，所以互不覆盖。
+    render_dir = Path(tempfile.mkdtemp(prefix=f"quantgpt_report_{task_id}_"))
+
+    def _bg_report():
+        box: dict = {}
+
+        def _render():
+            try:
+                box["path"] = render_report_html(
+                    ls_returns,
+                    benchmark_returns=benchmark_returns,
+                    title=title_text,
+                    output_dir=str(render_dir),
+                    periods_per_year=DEFAULT_PROFILE.report_metrics.periods_per_year,
+                    lang=report_lang,
+                    title_kind=MCP_REPORT_TITLE_KIND,
+                )
+            except BaseException as exc:  # 渲染线程里的任何异常只反映到 report_status
+                box["error"] = exc
+
+        worker = threading.Thread(target=_render, daemon=True)
+        worker.start()
+        timeout = _report_timeout_seconds()
+        worker.join(timeout)
+
+        report_filename = None
+        try:
+            current = dict(task.get("result") or {})
+            if worker.is_alive():
+                current["report_status"] = "failed"
+                current["report_error"] = f"报告生成超时（>{timeout:.0f}s）"
+                logger.warning(f"[{task_id}] 报告渲染超时 {timeout:.0f}s，指标结果不受影响")
+            elif "error" in box:
+                current["report_status"] = "failed"
+                current["report_error"] = str(box["error"]) or type(box["error"]).__name__
+                logger.warning(f"[{task_id}] 报告渲染失败: {box['error']}")
+            else:
+                final_path = _move_report_to_user_dir(box["path"], user_id, task_id)
+                report_filename = Path(final_path).name
+                current["report_url"] = _report_url_for(final_path)
+                current["report_status"] = "ready"
+                current["report_error"] = None
+                logger.info(f"[{task_id}] 报告后台渲染完成: {report_filename}")
+            task["result"] = current
+            persist_task_to_db(task_id, user_id, task, report_filename)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[{task_id}] 报告后台线程异常: {exc}")
+        finally:
+            shutil.rmtree(render_dir, ignore_errors=True)
+
+    thread = threading.Thread(target=_bg_report, daemon=True)
+    thread.start()
+    return thread
 
 
 @mcp.tool()
@@ -341,7 +551,10 @@ async def run_backtest(
         neutralize_cap: 市值中性化(默认开启)
 
     Returns:
-        JSON string with report_path, metrics, group_returns, anti_overfit.
+        JSON string with report_path, report_url, report_status, metrics, scoring/interpretation.rating,
+        backtest_summary, group_returns, anti_overfit.
+        报告在这里是**同步**渲染的（run_backtest 的语义），所以 completed 时 report_status=ready、
+        report_url 可直接取；要异步/批量请用 run_batch（async_report 默认 true）。
     """
     benchmark_name, benchmark_source = resolve_benchmark(universe, benchmark)
     task_id = await start_mcp_task("backtest", expression, {
@@ -361,11 +574,23 @@ async def run_backtest(
             neutralize_industry=neutralize_industry, neutralize_cap=neutralize_cap,
             include_report=True,
             run_anti_overfit=True,
+            user_id=_MCP_USER_ID,
         )
 
+        scoring = _score_core(core)
+        report_path = _stamp_report_path(core.get("report_path"), task_id)
+        core = {**_public_core(core), "report_path": report_path}
+        report_url = _report_url_for(report_path)
+
         _result = {
-            "report_path": core["report_path"],
+            # T35：报告落盘在 reports/<user_id>/，所以 report_path 可以直接映射成可访问的 URL
+            "report_path": report_path,
+            "report_url": report_url,
+            "report_status": "ready" if report_url else (core.get("report_status") or "skipped"),
+            "report_error": None,
             "metrics": core["metrics"],
+            "scoring": scoring,
+            "interpretation": _rating_payload(scoring),
             "backtest_summary": core["backtest_summary"],
             "wq_brain": core["backtest"].get("wq_brain", {}),
             "anti_overfit": core["anti_overfit"],
@@ -1343,7 +1568,7 @@ def _write_batch_summary(summary_path: str, items: list[dict]) -> None:
     columns = [
         "index", "expression", "status", "task_id", "attempts", "ic", "ic_ir", "ls_sharpe",
         "monotonicity", "sharpe", "max_drawdown", "score", "grade", "report_path",
-        "error_code", "retryable", "error",
+        "report_status", "report_url", "error_code", "retryable", "error",
     ]
     path = Path(summary_path)
     if path.parent and str(path.parent) not in ("", "."):
@@ -1382,17 +1607,30 @@ def _batch_item_base(entry: dict) -> dict:
         "score": None,
         "grade": None,
         "report_path": None,
+        # T35：逐条也带报告状态（generating 期间 report_url 仍是 null，之后任务里会变 ready）
+        "report_status": None,
+        "report_url": None,
         "error": None,
         "error_code": None,
         "retryable": False,
     }
 
 
-async def _run_single_batch_item(entry: dict, *, include_report: bool, retry_transient: int) -> dict:
+async def _run_single_batch_item(
+    entry: dict,
+    *,
+    include_report: bool,
+    retry_transient: int,
+    async_report: bool = True,
+    lang: str = "zh",
+) -> dict:
     """跑批里的**一条**：直连抽出的回测核心 `_execute_backtest_core`（不递归调 run_backtest 工具）。
 
     每条一个任务记录（与 HTTP 面同一张任务表）；瞬态错误按 `retry_transient` 重试，
     validation / data_unavailable 立刻返回（重试只是白烧一次进程池）。
+
+    报告三态（T35）：`include_report=true` 同步渲染并写 `report_url`；否则 `async_report=true`
+    走后台渲染（任务先 completed、`report_status="generating"`），`async_report=false` 才是 skipped。
     """
     from .benchmark_policy import resolve_benchmark
 
@@ -1402,7 +1640,7 @@ async def _run_single_batch_item(entry: dict, *, include_report: bool, retry_tra
         "universe": entry["universe"], "start_date": entry["start_date"], "end_date": entry["end_date"],
         "n_groups": entry["n_groups"], "holding_period": entry["holding_period"],
         "benchmark": benchmark_name, "benchmark_source": benchmark_source,
-        "batch": True, "batch_key": entry["key"],
+        "batch": True, "batch_key": entry["key"], "lang": normalize_lang(lang),
     })
     item["task_id"] = task_id
 
@@ -1416,10 +1654,19 @@ async def _run_single_batch_item(entry: dict, *, include_report: bool, retry_tra
                 n_groups=entry["n_groups"], holding_period=entry["holding_period"],
                 benchmark_name=benchmark_name, benchmark_source=benchmark_source,
                 include_report=include_report,
+                user_id=_MCP_USER_ID,
             )
             scoring = _score_core(core)
             summary = core["backtest_summary"]
             metrics = core["metrics"]
+            report_path = _stamp_report_path(core.get("report_path"), task_id)
+            report_url = _report_url_for(report_path)
+            if report_url:
+                report_status = "ready"
+            elif async_report:
+                report_status = "generating"
+            else:
+                report_status = core.get("report_status") or "skipped"
 
             item.update({
                 "status": "completed",
@@ -1433,7 +1680,9 @@ async def _run_single_batch_item(entry: dict, *, include_report: bool, retry_tra
                 "max_drawdown": _jsonable(metrics.get("max_drawdown")),
                 "score": _jsonable(scoring.get("score")),
                 "grade": scoring.get("grade"),
-                "report_path": core.get("report_path"),
+                "report_path": report_path,
+                "report_status": report_status,
+                "report_url": report_url,
                 "benchmark": benchmark_name,
                 "benchmark_source": benchmark_source,
             })
@@ -1441,8 +1690,15 @@ async def _run_single_batch_item(entry: dict, *, include_report: bool, retry_tra
                 "backtest_summary": summary,
                 "metrics": metrics,
                 "scoring": scoring,
+                # T35：评级只有这一处来源，UI 与列表过滤读的都是 interpretation.rating
+                "interpretation": _rating_payload(scoring),
+                "report_url": report_url,
+                "report_status": report_status,
+                "report_error": None,
                 "params": core["params"],
             }, None, entry["expression"])
+            if report_status == "generating":
+                await _schedule_mcp_report(task_id, core, lang)
             return item
 
         except Exception as exc:
@@ -1471,6 +1727,8 @@ async def run_batch(
     holding_period: int | None = None,
     max_items: int = BATCH_MAX_ITEMS,
     include_report: bool = False,
+    async_report: bool = True,
+    lang: str = "zh",
     ledger_path: str | None = None,
     summary_path: str | None = None,
     retry_transient: int = 1,
@@ -1489,21 +1747,32 @@ async def run_batch(
         universe/benchmark/start_date/end_date/n_groups/holding_period: 全局参数（不传 = 默认口径，
             benchmark 默认 auto = 随股票池配对）
         max_items: 单次最多几条（默认 50，硬上限 500）；超限整批不跑
-        include_report: true 时每条额外渲染 QuantStats HTML（慢，默认 false）
+        include_report: true 时每条**同步**渲染 QuantStats HTML（慢，任务 completed 前完成）
+        async_report: include_report=false 时是否**后台**渲染报告（默认 true：任务先 completed、
+            result.report_status="generating"，渲染完成后变 "ready" 并写 result.report_url）。
+            false 才是完全跳过（report_status="skipped"），只要指标不要报告时用这条。
+        lang: 报告语言 zh（默认）/ en
         ledger_path: 可选 JSONL 台账；已存在的 completed 条目下次调用直接跳过（断点续跑）
         summary_path: 可选 CSV 汇总（每条一行）
         retry_transient: 每条瞬态错误的重试次数（默认 1；0 = 不重试）
 
     Returns:
         JSON: {ok, total, completed, failed, invalid, resumed, items:[{index, expression, status, task_id,
-        ic, ls_sharpe, score, grade, error, error_code, retryable, attempts}], ledger_path?, summary_path?,
-        error?, error_code?, retryable?, stage?, details?}
+        ic, ls_sharpe, score, grade, report_status, report_url, error, error_code, retryable, attempts}],
+        ledger_path?, summary_path?, error?, error_code?, retryable?, stage?, details?}
         ok=true 只在整个计划全部完成时成立；有条目失败时 ok=false，但这一批已经跑完。
+        每条的 report_status 在异步渲染期间可能仍是 "generating"：最终状态读任务详情
+        （GET /api/v1/tasks/{task_id}），那里会在渲染完成时变成 ready。
     """
     overrides = {
         "universe": universe, "benchmark": benchmark, "start_date": start_date, "end_date": end_date,
         "n_groups": n_groups, "holding_period": holding_period,
     }
+
+    try:
+        report_lang = normalize_lang(lang)
+    except ValueError as exc:
+        return _batch_envelope_error(error_payload(exc, "validate_args"))
 
     try:
         limit = int(max_items)
@@ -1533,6 +1802,7 @@ async def run_batch(
         "count": len(entries), "universe": universe, "start_date": start_date, "end_date": end_date,
         "benchmark": benchmark, "n_groups": n_groups, "holding_period": holding_period,
         "max_items": limit, "include_report": include_report,
+        "async_report": async_report, "lang": report_lang,
         "ledger_path": ledger_path, "summary_path": summary_path, "retry_transient": retry_transient,
     })
 
@@ -1558,6 +1828,8 @@ async def run_batch(
                     "ls_sharpe": _jsonable(previous.get("ls_sharpe")),
                     "score": _jsonable(previous.get("score")),
                     "grade": previous.get("grade"),
+                    "report_status": previous.get("report_status"),
+                    "report_url": previous.get("report_url"),
                 })
                 items.append(item)
                 completed += 1
@@ -1577,7 +1849,13 @@ async def run_batch(
                 # 写进去只会让每次续跑都多出一行同样的记录（summary CSV 已经留了完整记录）。
                 continue
 
-            item = await _run_single_batch_item(entry, include_report=include_report, retry_transient=retry_transient)
+            item = await _run_single_batch_item(
+                entry,
+                include_report=include_report,
+                retry_transient=retry_transient,
+                async_report=async_report,
+                lang=report_lang,
+            )
             items.append(item)
             if item["status"] == "completed":
                 completed += 1
@@ -1599,6 +1877,10 @@ async def run_batch(
             "invalid": invalid,
             "resumed": resumed,
             "items": items,
+            # 本次批次的报告策略：items[].report_status 只是投递交付那一刻的状态，
+            # async 模式下最终状态要读任务详情（GET /api/v1/tasks/{task_id}）
+            "report_mode": "sync" if include_report else ("async" if async_report else "skipped"),
+            "report_lang": report_lang,
         }
         if failure_codes:
             result["failure_codes"] = failure_codes

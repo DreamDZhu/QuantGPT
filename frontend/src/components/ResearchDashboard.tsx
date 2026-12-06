@@ -265,7 +265,17 @@ export default function ResearchDashboard() {
   const getExpression = (task: Task) => task.expression || task.result?.params?.expression || (task.params as unknown as Record<string, unknown>)?.expression as string || "—";
   const getPrompt = (task: Task) => (task.params as unknown as Record<string, unknown>)?.prompt as string || task.result?.llm?.prompt || "—";
   const getTag = (task: Task) => (task.params as unknown as Record<string, unknown>)?.tag as string || "";
-  const getRating = (task: Task) => task.result?.interpretation?.rating || (task.result?.backtest_summary as unknown as Record<string, unknown>)?.wq_rating as string || "";
+  // T35：评级回退链与后端 task_filters 同一条顺序：interpretation.rating → scoring.grade
+  // → 任务摘要 grade → backtest_summary.wq_rating。MCP 跑出来的任务只有 scoring.grade，
+  // 以前这里只读 interpretation.rating / wq_rating，评级列因此整列空白。
+  const getRating = (task: Task): string => {
+    const wqFallback = (task.result?.backtest_summary as unknown as Record<string, unknown>)?.wq_rating;
+    const rating = task.result?.interpretation?.rating
+      || task.result?.scoring?.grade
+      || task.grade
+      || (typeof wqFallback === "string" ? wqFallback : "");
+    return typeof rating === "string" ? rating : "";
+  };
   // T12：列表里的报告指标。null 一律显示 —（不显示 0，避免把「没有指标」读成「指标为 0」）
   const metricText = (value: string | null) => value === null
     ? <span className={textMuted}>—</span>
@@ -647,7 +657,10 @@ export default function ResearchDashboard() {
                 />
               )}
 
-              {selectedTask.result?.interpretation && (
+              {/* 只有真有 AI 文案时才开这张卡：MCP 任务的 interpretation 只带评级，空卡没有意义 */}
+              {(selectedTask.result?.interpretation?.conclusion
+                || selectedTask.result?.interpretation?.logic
+                || selectedTask.result?.interpretation?.guidance) && (
                 <div>
                   <div className={`flex items-center gap-1.5 mb-2.5 ${textMuted}`}>
                     <IconBrain />
