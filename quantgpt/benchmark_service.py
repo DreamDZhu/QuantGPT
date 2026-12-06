@@ -34,17 +34,6 @@ baostock 已被拉黑冻结、rqdatac 多数部署没有许可，基准收益序
    选择才生效，不再是任何入口的缺省）与 ``sz50``（上证50）已纳入并各自
    独占一份缓存（``sh000001.parquet`` / ``sz50.parquet``）。未纳入的基准（``csi2000``）
    直接抛错 ⇒ 调用方走旧链路，旧行为不变。
-6. **中证全指（T26/P6）**：``full_market`` → ``000985.SH``，别名 ``csi_all`` 同指，共用同一份
-   缓存 ``full_market.parquet``。**实测覆盖只有 2013-01-04..2016-06-13**：``source="sdk"`` 对
-   000985 从 2016-06-14 起一律返回 ``missing=["000985"]``（day/week/month 三种 period 一致），
-   ``source="db"`` 则把它**解析成 000985.SZ 个股**（实测 close 14~24）。所以这条基准目前只能
-   支撑 2013–2016 的窗口；``full_market`` 股票池尚未存在（配对见 ``benchmark_policy``，
-   待 universe 支持）。
-7. **点位下界校验（防裸码串指）**：星耀日K 的 ``code`` 只有 6 位裸码，而
-   ``000985.SH``（中证全指）与 ``000985.SZ``（南京熊猫）、``000001.SH``（上证指数）与
-   ``000001.SZ``（平安银行）裸码相同 —— 实测 ``source="db"`` 对 ``000001.SH`` 直接返回平安银行
-   （2024-01 收盘 9.21）。因此除了**请求码与返回码一致**，还要校验收盘点位量级
-   （:data:`MIN_PLAUSIBLE_INDEX_CLOSE`）：过半行低于下界 ⇒ 判定取到的是同名个股，抛错不落盘。
 
 用法::
 
@@ -72,7 +61,6 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "INDEX_CODES",
     "MAX_WINDOW_DAYS",
-    "MIN_PLAUSIBLE_INDEX_CLOSE",
     "BenchmarkServiceError",
     "base_url",
     "cache_dir",
@@ -100,12 +88,6 @@ INDEX_CODES: dict[str, str] = {
     "csi1000": "000852.SH",
     "sh000001": "000001.SH",
     "sz50": "000016.SH",
-    # T26(P6)：中证全指 = 全市场基准。别名 csi_all 同指、共用同一份缓存。
-    # ⚠ 裸码冲突：000985.SH（指数）与 000985.SZ（南京熊猫，个股）去掉后缀都是 000985，
-    #   星耀 code_list 里确有 000985.SZ ⇒ 请求必须带 .SH，并且落盘前还要点位量级校验
-    #   （见 :data:`MIN_PLAUSIBLE_INDEX_CLOSE` 与模块 docstring 第 7 条）。
-    "full_market": "000985.SH",
-    "csi_all": "000985.SH",
 }
 
 #: 别名 → 缓存文件名（同一指数只留一份缓存）。
@@ -116,18 +98,10 @@ _CANONICAL_BY_NAME: dict[str, str] = {
     "csi1000": "csi1000",
     "sh000001": "sh000001",
     "sz50": "sz50",
-    "full_market": "full_market",
-    "csi_all": "full_market",
 }
 
 #: 缓存 parquet 的固定列。
 CACHE_COLUMNS: tuple[str, ...] = ("trade_date", "close", "ret")
-
-#: 已纳入指数的**收盘点位下界**（防裸码串到同名个股，模块 docstring 第 7 条）。
-#: 实测各指数在缓存区间内的最低收盘：sz50 1407、sh000001 1952、hs300 2087、zz500 3219、
-#: csi1000 4149、full_market(000985) 2531；而同名个股的价格量级只有几元到几十元
-#: （000001.SZ 平安银行 9.21、000985.SZ 南京熊猫 10~18）⇒ 500 这条下界只可能由「取错标的」触发。
-MIN_PLAUSIBLE_INDEX_CLOSE = 500.0
 
 #: 单次 kline 请求的最大自然日跨度（服务端硬上限 366，这里保守取 360）。
 MAX_WINDOW_DAYS = 360
@@ -357,22 +331,6 @@ def _normalize_rows(rows: Iterable[Any], index_code: str, name: str) -> list[dic
 
     if dropped:
         logger.warning("[xingyao] %s(%s) 日K 行归一丢弃: %s 行（缺日期/close 非正）", name, index_code, dropped)
-
-    # 防裸码串指（docstring 第 7 条）：返回码与请求码一致只保证「不是另一个代码」，
-    # 不保证「不是同一个裸码的个股」。点位量级是个独立判据。
-    low = [rec for rec in records if rec["close"] < MIN_PLAUSIBLE_INDEX_CLOSE]
-    if records and len(low) * 2 >= len(records):
-        raise BenchmarkServiceError(
-            f"{name}({index_code}) 收盘价低于指数点位下界 {MIN_PLAUSIBLE_INDEX_CLOSE}: "
-            f"{len(low)}/{len(records)} 行（疑似串到同名个股，如 000985.SZ / 000001.SZ），拒绝落盘"
-        )
-    if low:
-        logger.warning(
-            "[xingyao] %s(%s) 丢弃 %s/%s 行低于指数点位下界 %s（个别异常行，不判为串数据）",
-            name, index_code, len(low), len(records), MIN_PLAUSIBLE_INDEX_CLOSE,
-        )
-        records = [rec for rec in records if rec["close"] >= MIN_PLAUSIBLE_INDEX_CLOSE]
-
     records.sort(key=lambda rec: rec["trade_date"])
     return records
 
@@ -445,8 +403,7 @@ def get_benchmark(
 
     参数:
         name: ``sh000001``(上证指数) / ``sz50``(上证50) / ``hs300`` /
-              ``zz500`` / ``csi500``(=zz500) / ``csi1000`` /
-              ``full_market``(中证全指 000985.SH) / ``csi_all``(=full_market)。
+              ``zz500`` / ``csi500``(=zz500) / ``csi1000``。
         start / end: 'YYYY-MM-DD' 或 'YYYYMMDD'；缺省 = 最近 :data:`DEFAULT_LOOKBACK_DAYS` 天。
         client: 注入的 XingYao 客户端（测试注入假客户端）；缺省按 ``XINGYAO_BASE_URL`` 新建。
 

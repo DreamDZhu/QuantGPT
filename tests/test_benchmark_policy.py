@@ -108,7 +108,7 @@ def test_explicit_name_tolerates_surrounding_whitespace() -> None:
 
 
 def test_allowed_benchmarks_is_pairing_plus_reference() -> None:
-    assert allowed_benchmarks() == {"hs300", "zz500", "csi1000", "sz50", "full_market", "sh000001"}
+    assert allowed_benchmarks() == {"hs300", "zz500", "csi1000", "sz50", "sh000001"}
 
 
 def test_non_string_requested_is_a_clear_error() -> None:
@@ -149,41 +149,6 @@ def test_request_schema_accepts_auto_and_null_only_for_benchmark() -> None:
     assert schemas.validate_benchmark_value(None, "sh000001") == "sh000001"
     with pytest.raises(ValueError, match="auto"):
         schemas.validate_benchmark_value(None, "not-an-index")
-
-
-# ------------------------------------------------------------------ T26(P6) full_market 配对（待 universe 支持）
-
-
-def test_full_market_pool_pairs_to_the_full_market_benchmark() -> None:
-    """计划 §9 T26：pairing 里有 full_market → full_market（中证全指 000985.SH）。"""
-    for requested in (None, AUTO, "", "  "):
-        assert resolve_benchmark("full_market", requested) == ("full_market", SOURCE_PAIRED)
-    # 它不在 reference_only 里（不是「只有显式才生效」的对照基准），也不是回退基准
-    assert "full_market" not in DEFAULT_PROFILE.benchmark_policy.reference_only
-    assert DEFAULT_PROFILE.benchmark_policy.fallback_when_unpaired != "full_market"
-
-
-def test_full_market_can_still_be_chosen_explicitly() -> None:
-    assert resolve_benchmark("hs300", "full_market") == ("full_market", SOURCE_EXPLICIT)
-    assert resolve_benchmark("csi2000", " full_market ") == ("full_market", SOURCE_EXPLICIT)
-
-
-def test_full_market_pairing_is_declared_but_the_pool_does_not_exist_yet() -> None:
-    """**待 universe 支持**（计划 §9 T26 与本任务书：不新增超大 universe）。
-
-    这条测试锁的是「不可达」这个事实，不是配对本身：full_market 不在任何股票池清单里
-    （schemas / market_data.UNIVERSES / universe_service），所以界面上选不到它。
-    将来真要加全市场池，必须同时改：schemas.VALID_UNIVERSES、universe_service.INDEX_CODES、
-    请求层 VALID_BENCHMARKS，以及这条断言。
-    """
-    from quantgpt import market_data, universe_service
-
-    assert "full_market" in DEFAULT_PROFILE.benchmark_policy.pairing
-    assert "full_market" not in schemas.VALID_UNIVERSES
-    assert "full_market" not in market_data.UNIVERSES
-    assert "full_market" not in universe_service.INDEX_CODES
-    # 请求层的基准白名单也没放开：池不存在时它无处可用（显式请求直接 422，不是 500）
-    assert "full_market" not in schemas.VALID_BENCHMARKS
 
 
 # ------------------------------------------------------------------ 三个入口都接上了
@@ -313,21 +278,6 @@ async def test_route_rejects_an_unknown_benchmark_name(client, stub_runner) -> N
         "start_date": "2024-01-01", "end_date": "2024-03-31"})
     assert resp.status_code == 422
     assert stub_runner == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("payload", "expect"), [
-    ({"universe": "full_market"}, "universe"),      # 全市场池还不存在
-    ({"universe": "hs300", "benchmark": "full_market"}, "benchmark"),  # 请求层白名单未开放
-])
-async def test_full_market_is_a_clear_422_not_a_500(client, stub_runner, payload, expect) -> None:
-    """T26 真机验收口径：full_market 池未支持时给**可读的 422**，不静默换池/换基准，也不 500。"""
-    body = {"prompt": "rank(close)", "start_date": "2023-01-01", "end_date": "2023-03-31", **payload}
-    resp = await client.post("/api/v1/auto_backtest", json=body)
-    assert resp.status_code == 422, resp.text
-    text = resp.text
-    assert expect in text and "full_market" in text, text
-    assert stub_runner == []  # 没进队列，也没有真的去取基准
 
 
 @pytest.mark.parametrize("universe", ["small_scale", "csi2000"])

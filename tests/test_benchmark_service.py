@@ -1,10 +1,9 @@
 """T3 基准指数服务单测（假 HTTP / 合成日线，不触网）。
 
-覆盖: INDEX_CODES 映射与别名(csi500→zz500 共用缓存、T26 的 full_market/csi_all→000985.SH) /
-日K 分段（≤360 天窗口、区间必须连续覆盖）/ 缓存列与原子写 / 增量合并去重（新值覆盖旧值）/
-缓存命中不再联网 / ret = close.pct_change（首行 NaN 只在"整条序列真正的第一根"保留）/
-未知指数不发请求 / 星耀异常·truncated·行数不符·串数据·**点位量级不像指数** → BenchmarkServiceError /
-market_data 优先与回退。
+覆盖: INDEX_CODES 映射与别名(csi500→zz500 共用缓存) / 日K 分段（≤360 天窗口、
+区间必须连续覆盖）/ 缓存列与原子写 / 增量合并去重（新值覆盖旧值）/ 缓存命中不再联网 /
+ret = close.pct_change（首行 NaN 只在"整条序列真正的第一根"保留）/ 未知指数不发请求 /
+星耀异常·truncated·行数不符·串数据 → BenchmarkServiceError / market_data 优先与回退。
 
 真实探针在文件末尾，标 @pytest.mark.integration，默认 skip（XY_INTEGRATION=1 才跑）。
 """
@@ -41,7 +40,6 @@ BASE_CLOSE = {
     "000852": 6000.0,
     "000001": 2500.0,  # 上证指数
     "000016": 2800.0,  # 上证50
-    "000985": 2150.0,  # 中证全指（T26 合成基准；真实 2013-01-04 收盘是 2745.9952，这里只为与其它基准量级分明）
 }
 
 
@@ -161,7 +159,7 @@ def call_windows(fake: FakeXingYao) -> list[tuple[date, date]]:
 
 def test_index_codes_maps_the_benchmarks_including_sse_composite() -> None:
     """T10 的映射 + T23 的口径：基准表必须含 sz50 与 sh000001（后者是**对照基准**，
-    只有显式选择才生效，不再当默认）；T26 起还含中证全指 full_market/csi_all。"""
+    只有显式选择才生效，不再当默认）。"""
     assert INDEX_CODES == {
         "hs300": "000300.SH",
         "zz500": "000905.SH",
@@ -169,8 +167,6 @@ def test_index_codes_maps_the_benchmarks_including_sse_composite() -> None:
         "csi1000": "000852.SH",
         "sh000001": "000001.SH",
         "sz50": "000016.SH",
-        "full_market": "000985.SH",
-        "csi_all": "000985.SH",
     }
     assert "csi2000" not in INDEX_CODES
 
@@ -246,112 +242,6 @@ def test_alias_csi500_and_zz500_share_the_same_index_and_cache(tmp_path) -> None
     again = get_benchmark("zz500", "2024-01-01", "2024-03-29", client=second)
     assert second.calls == []
     assert again.equals(df)
-
-
-# ------------------------------------------------------------------ T26(P6) 中证全指 full_market
-
-
-def test_full_market_and_csi_all_map_to_000985_and_share_one_cache_file(tmp_path) -> None:
-    """T26：full_market → 000985.SH，别名 csi_all 同指 ⇒ 只有一份缓存 full_market.parquet。"""
-    from quantgpt.benchmark_service import canonical_name, index_code
-
-    assert index_code("full_market") == "000985.SH"
-    assert index_code("csi_all") == "000985.SH"
-    assert canonical_name("full_market") == "full_market"
-    assert canonical_name("csi_all") == "full_market"
-    assert canonical_name("  CSI_ALL ") == "full_market"  # 既有口径：大小写/空白容错
-
-    assert cache_path("full_market") == tmp_path / "full_market.parquet"
-    assert cache_path("csi_all") == cache_path("full_market")
-    assert cache_path("full_market") != cache_path("hs300")
-
-
-def test_full_market_requests_the_suffixed_index_and_the_alias_reuses_the_cache(tmp_path) -> None:
-    """请求侧必须带 .SH（裸码 000985 也是个股 000985.SZ）；别名读到同一份缓存不再联网。"""
-    fake = FakeXingYao()
-    df = get_benchmark("full_market", "2015-01-01", "2015-03-31", client=fake)
-    assert [c["codes"] for c in fake.calls] == [["000985.SH"]]
-    assert all(c["source"] == "sdk" for c in fake.calls)  # db 会把 000985 解析成个股，禁止用
-    assert cache_path("full_market").exists()
-    assert len(df) > 50
-    assert (df["close"] > 1000).all()  # 指数点位量级
-
-    second = FakeXingYao()
-    again = get_benchmark("csi_all", "2015-01-01", "2015-03-31", client=second)
-    assert second.calls == []
-    assert again.equals(df)
-
-
-def test_full_market_is_a_sixth_distinct_series_from_the_existing_benchmarks(tmp_path) -> None:
-    """T26 验收：full_market 与五个既有基准互不相同（不串数据），且是指数量级。"""
-    names = ("full_market", "sh000001", "sz50", "hs300", "zz500", "csi1000")
-    frames = {name: get_benchmark(name, "2015-01-01", "2015-03-31", client=FakeXingYao()) for name in names}
-    last = {name: float(df["close"].iloc[-1]) for name, df in frames.items()}
-
-    assert all(len(df) > 50 for df in frames.values())
-    assert all(list(df.columns) == ["trade_date", "close", "ret"] for df in frames.values())
-    assert all(df["close"].gt(1000).all() for df in frames.values())
-    assert len(set(last.values())) == len(names)
-    for a in names:
-        for b in names:
-            if a != b:
-                assert abs(last[a] - last[b]) > 100, (a, b, last[a], last[b])
-
-
-def test_full_market_contaminated_with_stock_000985_sz_is_rejected_before_writing(tmp_path) -> None:
-    """防裸码串指（实测）：source=db 对 000985.SH 返回的是 000985.SZ（南京熊猫，close 14~24）。
-    返回码与请求码一致但点位量级不对 ⇒ 判定取到个股，抛错且不落盘。"""
-    def stock_rows(codes, start, end):
-        rows = synth_rows(codes[0], start, end)
-        for offset, row in enumerate(rows):  # 个股价格量级（十几元）
-            row["close"] = round(12.0 + offset * 0.01, 4)
-        return rows
-
-    fake = FakeXingYao(rows_for=stock_rows)
-    with pytest.raises(BenchmarkServiceError, match="下界|个股"):
-        get_benchmark("full_market", "2015-01-01", "2015-03-31", client=fake)
-    assert [c["codes"] for c in fake.calls] == [["000985.SH"]]
-    assert not cache_path("full_market").exists()
-
-
-def test_a_single_stray_low_close_row_is_dropped_not_treated_as_contamination(tmp_path, caplog) -> None:
-    """过半判据：一条异常低价行只丢弃并告警，不把整条指数判成串数据。"""
-    target = "2015-01-15"
-
-    def rows(codes, start, end):
-        out = synth_rows(codes[0], start, end)
-        for row in out:
-            if row["date"] == target:
-                row["close"] = 12.5
-        return out
-
-    with caplog.at_level(logging.WARNING, logger="quantgpt.benchmark_service"):
-        df = get_benchmark("full_market", "2015-01-01", "2015-03-31", client=FakeXingYao(rows_for=rows))
-
-    assert target not in {d.date().isoformat() for d in df["trade_date"]}
-    assert len(df) > 50
-    assert (df["close"] > 1000).all()
-    assert any("点位下界" in rec.message for rec in caplog.records), caplog.text
-    cached = load_cache("full_market")
-    assert cached is not None and target not in {d.date().isoformat() for d in cached["trade_date"]}
-
-
-def test_full_market_maps_to_the_csi_all_display_name(monkeypatch, tmp_path) -> None:
-    """T26：Series 的显示名必须是「中证全指」，别名 full_market/csi_all 同值（否则结果页会错标）。"""
-    frame = synthetic_frame()
-
-    def fake_get_benchmark(name, start=None, end=None, client=None):
-        return frame
-
-    monkeypatch.setattr(market_data, "CACHE_ONLY", False)
-    monkeypatch.delenv("QUANTGPT_OFFLINE", raising=False)
-    monkeypatch.setattr(benchmark_service, "get_benchmark", fake_get_benchmark)
-
-    for name in ("full_market", "csi_all"):
-        out = market_data.fetch_benchmark_returns(name, "2015-01-01", "2015-03-31", cache_dir=str(tmp_path / "legacy"))
-        assert out is not None and len(out) > 0
-        assert out.name == "中证全指" == market_data.BENCHMARK_CODES[name]["name"]
-        assert market_data.BENCHMARK_CODES["csi_all"] == market_data.BENCHMARK_CODES["full_market"]
 
 
 # ------------------------------------------------------------------ 分段（窗口）
@@ -903,49 +793,3 @@ def test_integration_four_benchmarks_are_distinct_real_series(monkeypatch, tmp_p
     assert closes["sh000001"] > 1000
 
     logger.info("[PROBE] 五基准 2026-12-04 收盘=%s", closes)
-
-
-@pytest.mark.integration
-@pytest.mark.skipif(not _INTEGRATION, reason="需要已回补的真实基准缓存；XY_INTEGRATION=1 才跑")
-def test_integration_full_market_000985_cache_is_real_and_distinct(monkeypatch) -> None:
-    """T26 真实缓存探针：读**真实数据根**的 full_market.parquet（000985.SH 中证全指）。
-
-    断言：非空、点位是指数量级（不是 000985.SZ 南京熊猫那种十几元）、与 hs300/zz500 在
-    同一交易日互不相同。这里**故意不重定向缓存目录** —— 探针验的就是回补产物本身。
-    实测覆盖上限：星耀对 000985 只给 2013-01-04..2016-06-13（之后 missing），
-    所以对照窗口取 2013-01-01..2016-06-13，而不是其它探针用的 2026 年。
-    """
-    from quantgpt.benchmark_service import cache_dir
-
-    monkeypatch.delenv("QUANTGPT_BENCHMARK_XINGYAO_DIR", raising=False)
-    assert str(cache_dir()).replace("\\", "/") == "G:/ptrade/data/benchmark_xingyao"
-
-    fm = load_cache("full_market")
-    hs = load_cache("hs300")
-    zz = load_cache("zz500")
-    ci = load_cache("csi1000")
-    assert fm is not None and hs is not None and zz is not None and ci is not None
-    frames = {"full_market": fm, "hs300": hs, "zz500": zz, "csi1000": ci}
-
-    assert fm is not None
-    assert len(fm) >= 800, f"full_market 缓存行数 {len(fm)}（应覆盖 2013-01-04..2016-06-13 ≈ 830 根）"
-    assert fm["trade_date"].min() <= pd.Timestamp("2013-01-05")
-    assert (fm["close"] > 1000).all(), "中证全指点位必须是指数量级（个股 000985.SZ 只有十几元）"
-    assert fm[fm["close"] < 100].empty
-    assert list(fm.columns) == ["trade_date", "close", "ret"]
-    assert fm["ret"].iloc[1:].notna().all()
-
-    common = pd.concat([frame[["trade_date", "close"]].assign(name=n) for n, frame in frames.items()])
-    pivot = common.pivot_table(index="trade_date", columns="name", values="close")
-    pivot = pivot.dropna()
-    assert len(pivot) > 200, "四个基准的公共交易日太少，无法判互异性"
-
-    diffs = (pivot["full_market"] - pivot.drop(columns=["full_market"]).abs().max(axis=1)).abs()
-    assert diffs.min() > 100, f"full_market 与现有基准在某天几乎重合: {diffs.idxmin()} {float(diffs.min())}"
-    assert pivot["full_market"].nunique() > 200  # 不是一条常数/占位序列
-
-    logger.info(
-        "[PROBE] full_market rows=%s %s..%s 收盘区间=%.2f..%.2f | 与 hs300/zz500/csi1000 同日最小差=%.2f",
-        len(fm), fm["trade_date"].min().date(), fm["trade_date"].max().date(),
-        fm["close"].min(), fm["close"].max(), float(diffs.min()),
-    )

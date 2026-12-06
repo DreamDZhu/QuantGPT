@@ -63,11 +63,6 @@ INDEX_CODES: dict[str, str] = {
     "csi500": "000905.SH",
     "csi1000": "000852.SH",
     "sz50": "000016.SH",
-    # T26(P6) 明确**不加** full_market（中证全指 000985.SH）：本任务不新增超大股票池，
-    # 且 index_constituent 对 000985 的成分口径未实测（星耀对 000985 的日K 只到 2016-06-13）。
-    # benchmark_policy.pairing 里已声明 full_market→full_market（基准侧已就绪，见 benchmark_service），
-    # 池真正支持时要同时改：本表、schemas.VALID_UNIVERSES、schemas.VALID_BENCHMARKS，
-    # 以及 tests/test_benchmark_policy.py::test_full_market_pairing_is_declared_but_the_pool_does_not_exist_yet。
 }
 
 #: 缓存 parquet 的固定列（stock6=6 位裸码，indate/outdate=yyyymmdd 整数，outdate 可为空）。
