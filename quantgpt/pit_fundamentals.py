@@ -81,8 +81,18 @@ PANEL_COLUMNS: tuple[str, ...] = ("code", "trade_date", "indicator", "value", "a
 
 _CODE6_RE = re.compile(r"\d{6}")
 
+#: 每日估值/规模类字段（T28 阶段 A，计划_PIT字段补齐_v1 §1）：**不是 PIT 口径**，
+#: 由 ``fundamental_data.derive_valuation_fields`` 在合并层用 stockdb 镜像列
+#: （``pe_ttm``/``pb``/``total_mv``/``float_mv``/``raw_close``）+ PIT 的 ``dps_ttm`` 派生。
+#: 它们因此不进 PIT 请求、不进 PIT missing，也不触发 baostock 慢链路。
+LOCALLY_DERIVED_FIELDS: frozenset[str] = frozenset(
+    {"pe", "pb", "total_share", "float_share", "dividend_yield"}
+)
+
 #: 引擎字段名 → 面板指标名候选（按优先级）。空元组 = 明确「面板不提供这个口径」，
 #: 不做近似换算（roeAvg≠roe_ttm、权益乘数≠1/(1-负债率) 这类猜测一律不做）。
+#: 阶段 A 的 5 个估值/规模字段已从这里移除（改为 :data:`LOCALLY_DERIVED_FIELDS` 标记），
+#: 阶段 B/C 的字段（``revenue``/``net_profit``/``ps``/``nav``/杜邦/同比类）仍保持显式空元组。
 PIT_INDICATOR_ALIASES: dict[str, tuple[str, ...]] = {
     "roe": ("roe_ttm",),
     "roa": ("roa_ttm",),
@@ -100,22 +110,23 @@ PIT_INDICATOR_ALIASES: dict[str, tuple[str, ...]] = {
     # 以下口径面板里没有（要股本/净利润绝对额或杜邦分解），显式标空而不是硬凑一个：
     "net_profit": (),
     "revenue": (),
-    "total_share": (),
-    "float_share": (),
     "yoy_equity": (),
     "yoy_asset": (),
     "equity_multiplier": (),
     "dupont_roe": (),
     "dupont_asset_turn": (),
-    "dividend_yield": (),
-    "pe": (),
-    "pb": (),
     "ps": (),
     "nav": (),
 }
 
 _REASON_TEXT: dict[str, tuple[str, str]] = {
     "no_mapping": ("引擎字段不在 PIT 字段映射表里", "engine field has no PIT mapping entry"),
+    "local_derived": (
+        "这个字段由合并层本地派生（stockdb 面板的 pe_ttm/pb/total_mv/float_mv/raw_close 与 PIT 的 dps_ttm），"
+        "PIT 面板不供这个口径",
+        "field is derived locally in the merge layer (from the stockdb panel pe_ttm/pb/total_mv/float_mv/raw_close "
+        "and the PIT dps_ttm); the PIT panel does not serve it",
+    ),
     "no_pit_indicator": ("PIT 指标清单里没有这个口径", "no matching indicator in the PIT indicator registry"),
     "indicator_absent": ("面板里没有这个指标的任何记录（该口径没有落库）", "panel has no rows for this indicator"),
     "no_rows_in_window": ("请求窗口内没有该字段的公告记录", "no records for this field inside the requested window"),
@@ -433,6 +444,10 @@ def resolve_indicator(field: str) -> dict[str, Any]:
     result: dict[str, Any] = {"field": name, "indicator": None, "reason_code": "", "reason": "", "reason_en": ""}
     if name in INDICATORS:
         result.update({"indicator": name, "reason_code": "direct"})
+        return result
+    if name in LOCALLY_DERIVED_FIELDS:
+        # 阶段 A：这些字段由合并层派生，不向面板要口径，也不算「缺失」
+        result.update(_reason("local_derived"))
         return result
     candidates = PIT_INDICATOR_ALIASES.get(name)
     if candidates is None:

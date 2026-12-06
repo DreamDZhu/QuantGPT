@@ -8,14 +8,16 @@ import logging
 import os
 import re
 from pathlib import Path
+from typing import Any, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
 
 # T15：基本面不可用的异常类型只有一处定义（pit_fundamentals）；这里 re-export 让
 # 路由/调用方可以 `from quantgpt.fundamental_data import FundamentalDataUnavailable`。
+# T28 阶段 A：哪些字段属于「本地派生」也只有一处定义（LOCALLY_DERIVED_FIELDS）。
 from .fundamental_history import INDICATORS
-from .pit_fundamentals import FundamentalDataUnavailable  # noqa: F401
+from .pit_fundamentals import FundamentalDataUnavailable, LOCALLY_DERIVED_FIELDS  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -963,6 +965,364 @@ def enrich_with_fundamentals_rq(
     return merged
 
 
+# ─── T28 阶段 A：本地派生的估值/规模字段（不取数）──────────────────
+#
+# 计划：``G:/ptrade/reports/计划_PIT字段补齐_v1.md`` §1 阶段 A。这些字段以前在
+# ``PIT_INDICATOR_ALIASES`` 里是空元组 ⇒ 整批静默回退 baostock（实测 1000 码约 50 分钟，
+# 日志 ``Fetching fundamentals: 100/1000``）。它们其实不需要任何取数：stockdb 镜像已经带
+# ``pe_ttm`` / ``pb`` / ``total_mv`` / ``float_mv`` / ``raw_close``，PIT 已经带 ``dps_ttm``。
+#
+# 口径纪律（写死，别改）：
+# - 估值一律用 **raw_close**（不复权）：用复权价会系统性低估 PE/PB；帧里没有 raw_close 就不派生。
+# - ``pe``/``pb`` 优先面板列，面板列没有才用绝对额公式（``net_profit_ttm``/``equity`` 是阶段 B 的列，
+#   只有帧里真的有这些列时才用）。
+# - 负净利 / 零权益 → NaN，不填 0、不猜均值。
+# - 派生结果在窗口内一个有效值都没有 ⇒ 不算「已供」，照旧交给备用源（不交付一条全 NaN 的因子）。
+
+#: 由合并层派生、不向任何数据源要数的字段（唯一定义在 :mod:`quantgpt.pit_fundamentals`）。
+LOCAL_DERIVED_FIELDS: frozenset[str] = LOCALLY_DERIVED_FIELDS
+
+#: 实测 baostock 逐码 6 张报表 ≈3 秒/只（1000 码约 50 分钟）——提交前的耗时预告用它。
+BAOSTOCK_SECONDS_PER_CODE: float = 3.0
+
+#: 面板列直供（优先级最高）。
+_PANEL_VALUE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "pe": ("pe_ttm",),
+    "pb": ("pb",),
+}
+
+#: 派生还要向 PIT 借的输入。阶段 A 只有 ``dps_ttm`` 真的存在；``net_profit_ttm``/``equity``
+#: 是阶段 B 的指标，落库后这里自动生效（不在面板指标清单里就不会去请求）。
+_PIT_DERIVATION_INPUTS: dict[str, tuple[str, ...]] = {
+    "pe": ("net_profit_ttm",),
+    "pb": ("equity",),
+    "dividend_yield": ("dps_ttm",),
+}
+
+#: 派生需要的行情侧列（raw_close 一律必须存在且 > 0）。
+_MARKET_DERIVATION_INPUTS: dict[str, tuple[str, ...]] = {
+    "pe": ("raw_close", "total_mv", "net_profit_ttm"),
+    "pb": ("raw_close", "total_mv", "equity"),
+    "total_share": ("raw_close", "total_mv"),
+    "float_share": ("raw_close", "float_mv"),
+    "dividend_yield": ("raw_close", "dps_ttm"),
+}
+
+
+def baostock_eta_seconds(n_codes: int | None) -> int | None:
+    """备用源的预计秒数（按实测 3 秒/只）。码数未知时返回 None，不编一个数。"""
+    if not n_codes or int(n_codes) <= 0:
+        return None
+    return int(round(int(n_codes) * BAOSTOCK_SECONDS_PER_CODE))
+
+
+def baostock_eta_text() -> str:
+    """预计耗时的中英双语文案（慢链路只有 baostock 一条）。"""
+    return (
+        f"预计约 {BAOSTOCK_SECONDS_PER_CODE:.0f} 秒/只（实测 1000 只约 50 分钟）"
+        f" [EN] estimated ~{BAOSTOCK_SECONDS_PER_CODE:.0f}s per stock (measured ~50 min for 1000 stocks)"
+    )
+
+
+def _numeric_series(df: pd.DataFrame, name: str) -> pd.Series | None:
+    """该列存在**且至少有一个有效值**时返回 float64 Series，否则 None（不猜口径也不填 0）。"""
+    if name not in df.columns:
+        return None
+    try:
+        values = pd.to_numeric(df[name], errors="coerce").astype("float64")
+    except Exception:
+        return None
+    return values if bool(values.notna().any()) else None
+
+
+def _raw_close_values(df: pd.DataFrame) -> pd.Series | None:
+    """不复权收盘价（估值分母）；没有 raw_close 列就返回 None——legacy 帧的价格口径不确定。"""
+    raw = _numeric_series(df, "raw_close")
+    if raw is None:
+        return None
+    return raw.where(raw > 0)
+
+
+def _ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series | None:
+    """逐值相除：分母 0/非有限 → NaN；整列都没有有效值时返回 None（交给调用方判「未派生」）。"""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        values = np.where(
+            (denominator != 0) & np.isfinite(denominator.to_numpy(dtype="float64")),
+            numerator.to_numpy(dtype="float64") / denominator.to_numpy(dtype="float64"),
+            np.nan,
+        )
+    series = pd.Series(values, index=numerator.index, dtype="float64")
+    return series if bool(series.notna().any()) else None
+
+
+def _positive(series: pd.Series) -> pd.Series:
+    """只保留严格为正的分母（负净利 / 零权益 → NaN，不填 0）。"""
+    return series.where(series > 0)
+
+
+def _derivation_gap_reason(field: str, missing: Iterable[str]) -> dict[str, str]:
+    cols = ", ".join(sorted({str(m) for m in missing})) or "未知列"
+    return _bi(
+        f"本地派生 {field} 缺少输入列（{cols}）：PIT 面板不供这个口径，行情帧里也没有这些列",
+        f"cannot derive {field} locally: missing inputs ({cols}) from the PIT panel / market frame",
+    )
+
+
+def derive_valuation_fields(
+    market_df: pd.DataFrame,
+    fields: Iterable[str],
+) -> tuple[pd.DataFrame, list[str], dict[str, dict[str, str]]]:
+    """阶段 A 的合并层派生（**只算不取数**）。返回 ``(增列后的帧, 已派生字段, 未派生字段→原因)``。
+
+    取值优先级见模块顶部的口径纪律；``raw_close`` 必须存在且 > 0。负净利/零权益 → NaN。
+    已派生出的列与 PIT 已供列一样受口径保护（回退源不许顶掉它们）。
+    """
+    wanted = sorted({str(f).strip().lower() for f in fields if str(f).strip()} & LOCAL_DERIVED_FIELDS)
+    out = market_df.copy()
+    unresolved: dict[str, dict[str, str]] = {}
+    if not wanted:
+        return out, [], unresolved
+
+    raw_close = _raw_close_values(out)
+    total_share = float_share = None
+    derived: list[str] = []
+
+    def _missing(field: str) -> dict[str, str]:
+        return _derivation_gap_reason(field, [
+            c for c in _MARKET_DERIVATION_INPUTS.get(field, ())
+            if _numeric_series(out, c) is None
+        ])
+
+    # 总股数先算：它既是一个可请求字段，也是 pe/pb 回退公式的输入（没请求也要有）
+    total_mv = _numeric_series(out, "total_mv")
+    if total_mv is not None and raw_close is not None:
+        total_share = _ratio(total_mv, raw_close)
+
+    if "total_share" in wanted:
+        if total_share is None:  # 上游直接给了这一列时才用它（不猜别的口径）
+            total_share = _numeric_series(out, "total_share")
+        if total_share is None:
+            unresolved["total_share"] = _missing("total_share")
+        else:
+            out["total_share"] = total_share
+            derived.append("total_share")
+
+    if "float_share" in wanted:
+        float_mv = _numeric_series(out, "float_mv")
+        if float_mv is not None and raw_close is not None:
+            float_share = _ratio(float_mv, raw_close)
+        if float_share is None:
+            float_share = _numeric_series(out, "float_share")
+        if float_share is None:
+            unresolved["float_share"] = _missing("float_share")
+        else:
+            out["float_share"] = float_share
+            derived.append("float_share")
+
+    # 2) 估值：面板列优先，缺了才用绝对额公式
+    for field, pit_input in (("pe", "net_profit_ttm"), ("pb", "equity")):
+        if field not in wanted:
+            continue
+        values: pd.Series | None = None
+        for column in _PANEL_VALUE_COLUMNS[field]:
+            values = _numeric_series(out, column)
+            if values is not None:
+                break
+        if values is None and total_share is not None and raw_close is not None:
+            absolutes = _numeric_series(out, pit_input)
+            if absolutes is not None:
+                values = _ratio(raw_close * total_share, _positive(absolutes))
+        if values is None:
+            unresolved[field] = _missing(field)
+        else:
+            out[field] = values
+            derived.append(field)
+
+    # 3) 股息率：PIT 的 dps_ttm / raw_close
+    if "dividend_yield" in wanted:
+        dps = _numeric_series(out, "dps_ttm")
+        values = _ratio(dps, raw_close) if (dps is not None and raw_close is not None) else None
+        if values is None:
+            unresolved["dividend_yield"] = _missing("dividend_yield")
+        else:
+            out["dividend_yield"] = values
+            derived.append("dividend_yield")
+
+    if derived:
+        logger.info(
+            "[fundamental] 本地派生（不取数）：%s（raw_close=%s 总股数=%s）",
+            derived,
+            "有" if raw_close is not None else "无",
+            "有" if total_share is not None else "无",
+        )
+    return out, sorted(derived), unresolved
+
+
+def _pit_can_supply(field: str) -> bool:
+    """这个字段能不能只靠本地 PIT 面板口径取到（只看指标清单，不看窗口覆盖率）。"""
+    from . import pit_fundamentals as _pf
+
+    return _pf.resolve_indicator(str(field).strip().lower()).get("indicator") is not None
+
+
+def _mirror_valuation_columns_available() -> bool:
+    """提交前（还没有行情帧）按配置判断：``QUANTGPT_DATA_SOURCE=mirror`` 的行情帧一定带
+    ``raw_close`` / ``pe_ttm`` / ``pb`` / ``total_mv`` / ``float_mv``（stockdb 镜像列）。"""
+    return (os.environ.get("QUANTGPT_DATA_SOURCE") or "legacy").strip().lower() == "mirror"
+
+
+def _derivable_locally(field: str, market_df: pd.DataFrame | None) -> bool:
+    """能不能只靠「已有列」派生这个字段（不取数）。没有帧时按镜像配置判定。"""
+    if market_df is None:
+        return _mirror_valuation_columns_available()
+    if any(c in market_df.columns for c in _PANEL_VALUE_COLUMNS.get(field, ())):
+        return True
+    if field in market_df.columns:
+        return True
+    return all(
+        (c in market_df.columns) or _pit_can_supply(c)
+        for c in _MARKET_DERIVATION_INPUTS.get(field, ())
+    )
+
+
+def plan_fundamental_fields(
+    fund_vars: Iterable[str],
+    *,
+    market_df: pd.DataFrame | None = None,
+    source: str | None = None,
+    n_codes: int | None = None,
+) -> dict[str, Any]:
+    """把请求字段分成三组：本地可派生 / 走本地 PIT / 仍需备用源 baostock。
+
+    提交前的预检与 ``enrich_market_data`` 用**同一份判定**，避免「预检说没问题、跑起来仍慢跑」。
+    ``market_df=None``（提交前还没有行情帧）时按 ``QUANTGPT_DATA_SOURCE`` 判断镜像列是否可得。
+    """
+    from typing import Any  # 局部 import：本函数的返回形状是给日志/任务 meta 用的纯数据
+
+    src = source or _fundamentals_source()
+    requested = sorted({str(f).strip().lower() for f in fund_vars if str(f).strip()})
+    plan: dict[str, Any] = {
+        "source": src,
+        "fields_local_derived": [],
+        "fields_pit": [],
+        "fields_baostock": [],
+        "pit_inputs": [],
+        "field_reasons": {},
+        "strict_gap_fields": [],
+        "estimated_baostock_seconds": None,
+        "estimated_baostock_seconds_per_code": BAOSTOCK_SECONDS_PER_CODE,
+    }
+    if not requested:
+        return plan
+    if src == "baostock":
+        # 显式对照模式：一切走原链路（不派生、不读 PIT），与改造前逐值一致
+        plan["fields_baostock"] = requested
+        plan["estimated_baostock_seconds"] = baostock_eta_seconds(n_codes)
+        return plan
+
+    local: list[str] = []
+    pit: list[str] = []
+    slow: list[str] = []
+    pit_inputs: set[str] = set()
+    for field in requested:
+        if field in LOCAL_DERIVED_FIELDS and _derivable_locally(field, market_df):
+            local.append(field)
+            pit_inputs |= {i for i in _PIT_DERIVATION_INPUTS.get(field, ()) if _pit_can_supply(i)}
+            continue
+        if _pit_can_supply(field):
+            pit.append(field)
+            continue
+        slow.append(field)
+        plan["field_reasons"][field] = _bi(
+            f"本地没有这个口径（PIT 面板不供，行情帧里也不能派生），需要备用源 baostock：{field}",
+            f"no local source for {field} (neither the PIT panel nor the market frame can produce it); "
+            "the baostock fallback would be required",
+        )
+
+    plan["fields_local_derived"] = sorted(local)
+    plan["fields_pit"] = sorted(pit)
+    plan["fields_baostock"] = sorted(slow)
+    plan["pit_inputs"] = sorted(pit_inputs)
+    plan["estimated_baostock_seconds"] = baostock_eta_seconds(n_codes)
+    if src == "pit":
+        # 严格模式：任何只能靠 baostock 的字段都是缺口，绝不进慢跑
+        plan["strict_gap_fields"] = sorted(slow)
+    return plan
+
+
+def fundamental_plan_task_meta(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """取源计划 → 可进任务 params 的纯数据（JSON 安全，不含 DataFrame/原因长文本）。"""
+    return {
+        "source": str(plan.get("source") or ""),
+        "fields_local_derived": list(plan.get("fields_local_derived") or []),
+        "fields_pit": list(plan.get("fields_pit") or []),
+        "fields_baostock": list(plan.get("fields_baostock") or []),
+        "pit_inputs": list(plan.get("pit_inputs") or []),
+        "strict_gap_fields": list(plan.get("strict_gap_fields") or []),
+        "estimated_baostock_seconds": plan.get("estimated_baostock_seconds"),
+        "estimated_baostock_seconds_per_code": plan.get("estimated_baostock_seconds_per_code"),
+    }
+
+
+def log_fundamental_field_plan(plan: Mapping[str, Any], *, task_id: str | None = None) -> None:
+    """把三分组写进日志：以前只有一行 ``Fetching fundamentals: 100/1000``，看不出为什么要慢跑。"""
+    prefix = f"[fundamental] 取源预检{(' ' + str(task_id)) if task_id else ''}"
+    logger.info(
+        "%s: source=%s fields_local_derived=%s fields_pit=%s fields_baostock=%s pit_inputs=%s",
+        prefix, plan.get("source"), list(plan.get("fields_local_derived") or []),
+        list(plan.get("fields_pit") or []), list(plan.get("fields_baostock") or []),
+        list(plan.get("pit_inputs") or []),
+    )
+    slow = list(plan.get("fields_baostock") or [])
+    if slow and str(plan.get("source")) != "pit":
+        eta = plan.get("estimated_baostock_seconds")
+        eta_text = f"预计约 {eta} 秒" if eta else baostock_eta_text()
+        logger.warning(
+            "%s: 仍需备用源 baostock 的字段 %s，%s；本地派生 %s 与 PIT 供 %s 不会触发慢链路",
+            prefix, slow, eta_text,
+            list(plan.get("fields_local_derived") or []), list(plan.get("fields_pit") or []),
+        )
+
+
+def preflight_fundamental_fields(
+    expression: str,
+    *,
+    task_id: str | None = None,
+    strict: bool = True,
+    n_codes: int | None = None,
+) -> dict[str, Any]:
+    """提交任务前的取源预检：记录三分组，必要时警告，``QUANTGPT_FUNDAMENTALS_SOURCE=pit`` 有缺口直接抛错。
+
+    抛的是 :class:`FundamentalDataUnavailable`（中英双语、点名字段）——同步路由面它就是 422。
+    ``strict=False`` 只记录不拒绝（自然语言 prompt 会被 LLM 改写，不能拿原话判定缺口）。
+    """
+    from . import pit_fundamentals as _pf
+
+    plan = plan_fundamental_fields(detect_fundamental_vars(str(expression or "")), n_codes=n_codes)
+    log_fundamental_field_plan(plan, task_id=task_id)
+    gap = list(plan.get("strict_gap_fields") or [])
+    if gap and strict:
+        message = _pf.unavailable_message(
+            gap,
+            pit=_bi(
+                "QUANTGPT_FUNDAMENTALS_SOURCE=pit 严格模式：只用本地 PIT 面板与本地派生，不联网取数",
+                "QUANTGPT_FUNDAMENTALS_SOURCE=pit strict mode: only the local PIT panel and local "
+                "derivation are used, no network fetch",
+            ),
+            field_reasons=plan.get("field_reasons"),
+        )
+        raise FundamentalDataUnavailable(
+            message,
+            fields=gap,
+            details={
+                "kind": "pit_strict_field_gap",
+                "field_reasons": dict(plan.get("field_reasons") or {}),
+                "fundamentals_plan": fundamental_plan_task_meta(plan),
+            },
+        )
+    return plan
+
+
 def enrich_market_data(
     market_df: pd.DataFrame,
     fund_vars: set[str],
@@ -974,8 +1334,13 @@ def enrich_market_data(
 
     口径纪律：
 
+    - **T28 阶段 A（先分源，再取数）**：``pe``/``pb``/``total_share``/``float_share``/
+      ``dividend_yield`` 由 :func:`derive_valuation_fields` 用行情帧自带的 stockdb 镜像列
+      （``pe_ttm``/``pb``/``total_mv``/``float_mv``/``raw_close``）与 PIT 的 ``dps_ttm`` 派生，
+      **不取数**：既不进 PIT 请求，也不触发 baostock 慢链路。取源三分组写进日志
+      （``fields_local_derived`` / ``fields_pit`` / ``fields_baostock``）。
     - PIT 面板给的是 TTM / 公告时点口径，baostock 给的是报告期口径（roeAvg 等）。混合请求
-      （PIT 供 roe、baostock 补 pb）时，PIT 已供字段不会被 baostock 的值覆盖。
+      （PIT 供 roe、baostock 补 pb）时，PIT 已供字段与本地派生字段不会被 baostock 的值覆盖。
     - 字段取不到不会被吞成「内部错误」：源被拒（PIT 面板未就绪、baostock 被本地守卫冻结）
       一律抛 ``FundamentalDataUnavailable``（中英双语、点名字段与原因）。源已经试过、只是
       这只票本来没有数据，则沿用原语义（不补列，因子值为 NaN）。
@@ -1003,72 +1368,102 @@ def enrich_market_data(
             return xy_result
         logger.warning("[fundamental] 星耀缓存无可用数据，回退 rqdatac/baostock 原链路")
 
-    remaining: set[str] = set(fund_vars)
-    pit_block: dict[str, str] | None = None
-    field_reasons: dict[str, dict[str, str]] = {}
-    pit_supplied: list[str] = []
-    pit_supply: pd.DataFrame | None = None
+    # T28 阶段 A：先把请求字段分源。本地可派生的（pe/pb/total_share/float_share/dividend_yield）
+    # 既不向 PIT 要口径、也不触发 baostock；剩下的才是要向源要数的字段。
+    plan = plan_fundamental_fields(
+        {str(f).strip().lower() for f in fund_vars if str(f).strip()},
+        market_df=market_df, source=source,
+    )
+    log_fundamental_field_plan(plan)
 
+    remaining: set[str] = set(plan["fields_baostock"])
+    pit_block: dict[str, str] | None = None
+    field_reasons: dict[str, dict[str, str]] = dict(plan["field_reasons"])
+    supplied_pit: list[str] = []
+    pit_missing: set[str] = set()
+
+    # ── 1) 本地 PIT：直供字段 + 派生要借的输入（dps_ttm 这类），一次取回
     if source in ("auto", "pit"):
-        try:
-            market_df, missing = pit_fundamentals.enrich_market_data_pit(
-                market_df, remaining, stock_codes, start_date, end_date
-            )
-        except pit_fundamentals.FundamentalDataUnavailable as exc:
-            status = exc.details.get("pit_status") or {}
-            pit_block = _bi(str(status.get("reason") or exc), str(status.get("reason_en") or ""))
-            if source == "pit":
-                raise
-            logger.info("[fundamental] 本地 PIT 面板不可用（%s）→ 回退 rqdatac/baostock", pit_block["reason"])
-        else:
-            missing_fields = {str(m["field"]) for m in missing}
-            pit_supplied = sorted(remaining - missing_fields)
-            field_reasons = {
+        pit_ask = sorted(set(plan["fields_pit"]) | set(plan["pit_inputs"]))
+        if pit_ask:
+            try:
+                market_df, missing = pit_fundamentals.enrich_market_data_pit(
+                    market_df, pit_ask, stock_codes, start_date, end_date
+                )
+            except pit_fundamentals.FundamentalDataUnavailable as exc:
+                status = exc.details.get("pit_status") or {}
+                pit_block = _bi(str(status.get("reason") or exc), str(status.get("reason_en") or ""))
+                if source == "pit":
+                    raise
+                logger.info("[fundamental] 本地 PIT 面板不可用（%s）→ 回退 rqdatac/baostock", pit_block["reason"])
+                missing = [
+                    {"field": field, "reason": pit_block["reason"], "reason_en": pit_block["reason_en"]}
+                    for field in pit_ask
+                ]
+            pit_missing = {str(m["field"]) for m in missing}
+            supplied_pit = sorted(set(plan["fields_pit"]) - pit_missing)
+            field_reasons.update({
                 str(m["field"]): {"reason": str(m["reason"]), "reason_en": str(m.get("reason_en") or "")}
                 for m in missing
-            }
-            if pit_supplied:
-                # 记住 PIT 口径的值：后面若还要用 baostock 补别的字段，不能让它顶掉 TTM 口径
-                pit_supply = market_df[["stock_code", "trade_date", *pit_supplied]].copy()
-            remaining = missing_fields
-            if not remaining:
-                return market_df
-            if source == "pit":
-                raise pit_fundamentals.FundamentalDataUnavailable(
-                    pit_fundamentals.unavailable_message(
-                        remaining,
-                        pit=_bi("本地 PIT 面板没有这些字段的口径", "the local PIT panel has no counterpart for these fields"),
-                        field_reasons=field_reasons,
-                    ),
-                    fields=remaining,
-                    details={"field_reasons": field_reasons, "pit_supplied": pit_supplied, "kind": "pit_field_gap"},
-                )
+            })
+            remaining |= pit_missing & set(plan["fields_pit"])
 
-    if source == "baostock":
-        remaining = set(fund_vars)
+    # ── 2) 阶段 A 本地派生（只算不取数）：面板列优先，缺了才用绝对额公式
+    market_df, derived_supplied, derive_unresolved = derive_valuation_fields(
+        market_df, plan["fields_local_derived"]
+    )
+    for field, reason in derive_unresolved.items():
+        field_reasons.setdefault(field, reason)
+    remaining |= set(derive_unresolved)
 
-    # 回退源不许改 PIT 已供列的口径：先把这些列摘掉（值已存在 pit_supply 里），
-    # 回退链只补 remaining 的字段，最后由 _keep_pit_caliber 贴回 PIT 口径。
+    if not remaining:
+        # 全部字段都由本地派生 / 本地 PIT 供给：绝不进慢链路
+        return market_df
+    if source == "pit":
+        raise pit_fundamentals.FundamentalDataUnavailable(
+            pit_fundamentals.unavailable_message(
+                remaining,
+                pit=pit_block or _bi(
+                    "本地 PIT 面板没有这些字段的口径",
+                    "the local PIT panel has no counterpart for these fields",
+                ),
+                field_reasons=field_reasons,
+            ),
+            fields=remaining,
+            details={
+                "field_reasons": field_reasons,
+                "pit_supplied": supplied_pit,
+                "locally_derived": derived_supplied,
+                "kind": "pit_field_gap",
+            },
+        )
+
+    # 回退源不许改口径：PIT 已供列与本地派生列先摘掉（值存在 supply_frame 里），
+    # 回退链只补 remaining 的字段，最后由 _keep_pit_caliber 贴回去。
+    pit_supplied = sorted(set(supplied_pit) | set(derived_supplied))
+    pit_supply: pd.DataFrame | None = None
     legacy_market_df = market_df
     if pit_supplied:
         dropped = [c for c in pit_supplied if c in legacy_market_df.columns]
         if dropped:
+            pit_supply = market_df[["stock_code", "trade_date", *dropped]].copy()
             legacy_market_df = legacy_market_df.drop(columns=dropped)
 
     def _keep_pit_caliber(frame: pd.DataFrame) -> pd.DataFrame:
-        """按 (stock_code, trade_date) 把 PIT 已供字段贴回去：回退源不许改这些列的口径。"""
+        """按 (stock_code, trade_date) 把 PIT 已供字段与本地派生字段贴回去：回退源不许改这些列。"""
         if pit_supply is None or not pit_supplied:
             return frame
         base = frame.copy()
         base["trade_date"] = pd.to_datetime(base["trade_date"]).astype("datetime64[ns]")
         supply = pit_supply.copy()
         supply["trade_date"] = pd.to_datetime(supply["trade_date"]).astype("datetime64[ns]")
+        supply = supply.drop_duplicates(subset=["stock_code", "trade_date"], keep="last")
         for column in pit_supplied:
             if column in base.columns:
                 base = base.drop(columns=[column])
         merged = base.merge(supply, on=["stock_code", "trade_date"], how="left")
         if len(merged) != len(base):
-            logger.warning("[fundamental] PIT 口径回填时 (stock_code, trade_date) 不唯一，跳过口径保护")
+            logger.warning("[fundamental] 口径回填时 (stock_code, trade_date) 不唯一，跳过口径保护")
             return frame
         return merged
 

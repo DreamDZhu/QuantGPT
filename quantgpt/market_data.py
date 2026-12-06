@@ -671,6 +671,9 @@ class MarketDataFetcher:
                 "volume": df["volume"],
                 "amount": df["amount"],
                 "pct_change": df["pct_chg"],
+                # 不复权收盘价：估值派生（pe/pb/total_share/float_share/dividend_yield）的分母
+                # 必须是原始价（复权价会系统性低估 PE/PB）。见 fundamental_data.derive_valuation_fields。
+                "raw_close": df["close"],
             })
             for extra in ("turnover", "float_mv", "total_mv", "pe_ttm", "pb", "is_st"):
                 if extra in df.columns:
