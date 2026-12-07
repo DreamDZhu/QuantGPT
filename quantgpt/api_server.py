@@ -99,6 +99,7 @@ async def lifespan(app: FastAPI):
     logger.info("Database initialized")
 
     from .db import _get_session_factory as _sf
+    from .task_analysis import fail_interrupted_analyses
     async with _sf()() as session:
         result = await session.execute(
             update(TaskModel)
@@ -108,6 +109,8 @@ async def lifespan(app: FastAPI):
         if result.rowcount:
             await session.commit()
             logger.info(f"Cleaned up {result.rowcount} stale running tasks")
+        if interrupted := await fail_interrupted_analyses(session):
+            logger.info("Marked %s interrupted AI analyses as retryable", interrupted)
 
     from .auth import _DEV_USER_ID
     from .db import _get_session_factory

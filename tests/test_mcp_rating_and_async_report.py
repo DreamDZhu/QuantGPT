@@ -598,6 +598,7 @@ async def test_mcp_batch_instruction_is_inherited_and_overridden(monkeypatch, pe
 @pytest.mark.asyncio
 async def test_completion_recovers_mcp_provenance_from_storage(monkeypatch, persist_calls):
     from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
     from types import SimpleNamespace
 
     from quantgpt import db
@@ -609,7 +610,8 @@ async def test_completion_recovers_mcp_provenance_from_storage(monkeypatch, pers
         async def get(self, model, task_id):
             assert task_id == "evicted"
             return SimpleNamespace(params=params, task_type="backtest", expression="rank(open)",
-                                   created_at=None, session_id=None, user_id=mcp_task_helper._DEV_USER_ID_STR)
+                                   created_at=datetime(2026, 12, 7, 12), session_id=None,
+                                   user_id=mcp_task_helper._DEV_USER_ID_STR)
 
     @asynccontextmanager
     async def session():
@@ -619,3 +621,4 @@ async def test_completion_recovers_mcp_provenance_from_storage(monkeypatch, pers
     await mcp_task_helper.complete_mcp_task("evicted", {"metrics": {"sharpe": 1.0}})
     assert tasks["evicted"]["params"] == params
     assert tasks["evicted"]["task_type"] == "backtest"
+    assert tasks["evicted"]["created_at"] == datetime(2026, 12, 7, 12, tzinfo=timezone.utc).timestamp()

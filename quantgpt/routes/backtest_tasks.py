@@ -10,7 +10,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures.process import BrokenProcessPool
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -87,6 +87,7 @@ from ..task_store import (
     check_rate_limit,
     cleanup_reports,
     cleanup_tasks,
+    ensure_utc as _ensure_utc,
     persist_task_to_db,
     sanitize_task_response,
     tasks,
@@ -96,13 +97,6 @@ from ..task_store import (
 from .eval_profiles import profile_from_task, resolve_active_profile
 
 logger = logging.getLogger(__name__)
-
-
-def _ensure_utc(dt: datetime) -> datetime:
-    """Attach UTC timezone to naive datetimes (SQLite drops tzinfo)."""
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
 
 
 router = APIRouter()
@@ -855,6 +849,7 @@ async def auto_backtest(
             # 快照形状与 T21 一致：{fingerprint, payload}，追加在请求参数之后
             "params": {**req.model_dump(exclude={"session_id"}),
                        "source": "web_api",
+                       "input_kind": "expression" if _looks_like_factor_expression(req.prompt.strip()) else "instruction",
                        "analysis_enabled": True,
                        "benchmark": benchmark_name,
                        "benchmark_source": benchmark_source,
@@ -1026,7 +1021,9 @@ async def list_tasks(
         params = task.get("params") or {}
         result = task.get("result") or {}
         if sort_by == "instruction":
-            value = params.get("research_instruction") or params.get("prompt") or (result.get("llm") or {}).get("prompt")
+            value = params.get("research_instruction")
+            if not value and params.get("input_kind") != "expression":
+                value = params.get("prompt") or (result.get("llm") or {}).get("prompt")
         elif sort_by == "tag":
             value = params.get("tag")
         elif sort_by == "task_id":
@@ -1038,7 +1035,10 @@ async def list_tasks(
         else:
             value = extract_report_summary(task).get(sort_by)
         if sort_by == "created_at" and isinstance(value, str):
-            return _ensure_utc(datetime.fromisoformat(value)).timestamp()
+            try:
+                return _ensure_utc(datetime.fromisoformat(value)).timestamp()
+            except ValueError:
+                return None
         if sort_by == "grade":
             return {"A": 4, "B": 3, "C": 2, "D": 1}.get(value)
         if isinstance(value, str):
@@ -1115,7 +1115,7 @@ async def retry_task_analysis(
             "task_id": row.id, "user_id": str(row.user_id), "status": row.status,
             "task_type": row.task_type, "session_id": row.session_id, "expression": row.expression,
             "params": row.params, "result": row.result, "error": row.error,
-            "created_at": row.created_at.timestamp(), "completed_at": row.updated_at.timestamp(),
+            "created_at": _ensure_utc(row.created_at).timestamp(), "completed_at": _ensure_utc(row.updated_at).timestamp(),
         }
         with tasks_lock:
             task = tasks.setdefault(task_id, candidate)

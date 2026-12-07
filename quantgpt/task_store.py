@@ -133,7 +133,26 @@ REPORT_DIR = Path(__file__).resolve().parent.parent / "reports"
 SAFE_FILENAME_RE = re.compile(r"^backtest_report_[\w]+\.html$")
 
 
+def ensure_utc(value: datetime) -> datetime:
+    """SQLite returns naive UTC values."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+_task_write_locks = tuple(threading.Lock() for _ in range(32))
+
+
 async def _persist_task_impl(task_id: str, user_id: str, task_data: dict, report_filename: str | None = None):
+    # Report and model threads may publish to the same task; snapshot after the previous commit.
+    lock = _task_write_locks[hash(task_id) % len(_task_write_locks)]
+    while not lock.acquire(blocking=False):
+        await asyncio.sleep(0.01)
+    try:
+        await _persist_task_unlocked(task_id, user_id, task_data, report_filename)
+    finally:
+        lock.release()
+
+
+async def _persist_task_unlocked(task_id: str, user_id: str, task_data: dict, report_filename: str | None = None):
     """Core async implementation of task persistence."""
     from .db import _get_session_factory
 

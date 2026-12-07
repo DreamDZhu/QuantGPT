@@ -11,3 +11,7 @@ test("distinguishes an expression-only submission from missing history", () => {
   assert.equal(researchInstruction({ params: { source: "mcp", expression_original: "rank(close)" } }), "task_instruction_expression_only");
   assert.equal(researchInstruction({ expression: "rank(close)" }), "task_instruction_unrecorded");
 });
+
+test("an explicit web expression is not displayed as a research instruction", () => {
+  assert.equal(researchInstruction({ params: { input_kind: "expression", prompt: "rank(close)" } }), "task_instruction_expression_only");
+});

@@ -4,7 +4,11 @@ import logging
 import os
 import threading
 
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from .llm_service import call_interpret_factor, get_llm_api_key
+from .models import Task as TaskModel
 from .task_store import persist_task_to_db, tasks_lock
 
 logger = logging.getLogger(__name__)
@@ -60,13 +64,32 @@ def start_task_analysis(task: dict, *, retry: bool = False) -> bool:
             )
             text = {key: response[key] for key in _TEXT_FIELDS
                     if isinstance(response.get(key), str) and response[key].strip()}
-            if text:
-                result["interpretation"] = {**rating, **text}
-            result["analysis_status"] = "completed" if text else "failed"
+            with tasks_lock:
+                current = task.setdefault("result", {})
+                if text:
+                    current["interpretation"] = {**rating, **text}
+                current["analysis_status"] = "completed" if text else "failed"
         except Exception:
             logger.exception("[%s] Analysis failed", task["task_id"])
-            result["analysis_status"] = "failed"
+            with tasks_lock:
+                task.setdefault("result", {})["analysis_status"] = "failed"
         persist()
 
     threading.Thread(target=run, daemon=True, name="factor-analysis").start()
     return True
+
+
+async def fail_interrupted_analyses(session: AsyncSession) -> int:
+    """Called on startup of the single API worker; history without an analysis marker is untouched."""
+    rows = (await session.execute(select(TaskModel).where(
+        TaskModel.status == "completed",
+        TaskModel.params["analysis_enabled"].as_boolean().is_(True),
+        TaskModel.result["analysis_status"].as_string().in_(("pending", "running")),
+    ))).scalars().all()
+    for row in rows:
+        await session.execute(update(TaskModel).where(TaskModel.id == row.id).values(
+            result={**row.result, "analysis_status": "failed"}, updated_at=row.updated_at,
+        ))
+    if rows:
+        await session.commit()
+    return len(rows)

@@ -16,7 +16,7 @@ import uuid as uuid_mod
 
 from .auth import _DEV_USER_ID
 from .task_analysis import prepare_task_analysis, start_task_analysis
-from .task_store import persist_task_to_db_async, tasks, tasks_lock
+from .task_store import ensure_utc, persist_task_to_db_async, tasks, tasks_lock
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ async def complete_mcp_task(
             "cancelled": False,
             "params": saved.params if saved else {"source": "mcp", "note": "reconstructed after memory eviction"},
             "expression": expression or (saved.expression if saved else None),
-            "created_at": saved.created_at.timestamp() if saved and saved.created_at else time.time(),
+            "created_at": ensure_utc(saved.created_at).timestamp() if saved and saved.created_at else time.time(),
             "completed_at": time.time(),
         }
         if error:

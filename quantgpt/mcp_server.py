@@ -59,7 +59,7 @@ from .report import compute_report_metrics, generate_report, render_report_html
 from .report_i18n import normalize_lang, report_title
 from .schemas import FACTOR_RESEARCH_MIN_DATE, VALID_UNIVERSES, date_range_error, default_end_date
 from .task_executor import _run_backtest_in_process, get_executor
-from .task_store import persist_task_to_db, persist_task_to_db_async, tasks
+from .task_store import persist_task_to_db, persist_task_to_db_async, tasks, tasks_lock
 from .wq_brain_service import (
     run_batch_simulation,
     run_check_alphas,
@@ -435,7 +435,6 @@ async def _schedule_mcp_report(task_id: str, core: dict, lang: str | None = None
         return None
 
     user_id = str(task.get("user_id") or _MCP_USER_ID)
-    result = dict(task.get("result") or {})
     report_inputs = dict((core.get("_report_inputs") or {}))
     # 报告主序列 = Top 组多头；旧调用没有 strategy_returns 时回退 ls_returns（兼容历史测试/旧任务）。
     strategy_returns = report_inputs.get("strategy_returns")
@@ -443,20 +442,17 @@ async def _schedule_mcp_report(task_id: str, core: dict, lang: str | None = None
         strategy_returns = report_inputs.get("ls_returns")
 
     if strategy_returns is None:
-        result["report_url"] = None
-        result["report_status"] = "failed"
-        result["report_error"] = "报告渲染缺少输入（回测未返回策略收益序列）"
-        task["result"] = result
+        with tasks_lock:
+            task.setdefault("result", {}).update(report_url=None, report_status="failed",
+                                                report_error="报告渲染缺少输入（回测未返回策略收益序列）")
         try:
             await persist_task_to_db_async(task_id, user_id, task)
         except Exception as exc:  # noqa: BLE001 - 持久化失败不影响已完成的指标
             logger.error(f"[{task_id}] 报告状态持久化失败: {exc}")
         return None
 
-    result["report_url"] = None
-    result["report_status"] = "generating"
-    result["report_error"] = None
-    task["result"] = result
+    with tasks_lock:
+        task.setdefault("result", {}).update(report_url=None, report_status="generating", report_error=None)
     try:
         await persist_task_to_db_async(task_id, user_id, task)
     except Exception as exc:  # noqa: BLE001
@@ -494,23 +490,22 @@ async def _schedule_mcp_report(task_id: str, core: dict, lang: str | None = None
 
         report_filename = None
         try:
-            current = dict(task.get("result") or {})
+            report_update = {}
             if worker.is_alive():
-                current["report_status"] = "failed"
-                current["report_error"] = f"报告生成超时（>{timeout:.0f}s）"
+                report_update["report_status"] = "failed"
+                report_update["report_error"] = f"报告生成超时（>{timeout:.0f}s）"
                 logger.warning(f"[{task_id}] 报告渲染超时 {timeout:.0f}s，指标结果不受影响")
             elif "error" in box:
-                current["report_status"] = "failed"
-                current["report_error"] = str(box["error"]) or type(box["error"]).__name__
+                report_update["report_status"] = "failed"
+                report_update["report_error"] = str(box["error"]) or type(box["error"]).__name__
                 logger.warning(f"[{task_id}] 报告渲染失败: {box['error']}")
             else:
                 final_path = _move_report_to_user_dir(box["path"], user_id, task_id)
                 report_filename = Path(final_path).name
-                current["report_url"] = _report_url_for(final_path)
-                current["report_status"] = "ready"
-                current["report_error"] = None
+                report_update.update(report_url=_report_url_for(final_path), report_status="ready", report_error=None)
                 logger.info(f"[{task_id}] 报告后台渲染完成: {report_filename}")
-            task["result"] = current
+            with tasks_lock:
+                task.setdefault("result", {}).update(report_update)
             persist_task_to_db(task_id, user_id, task, report_filename)
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[{task_id}] 报告后台线程异常: {exc}")
@@ -608,6 +603,7 @@ async def run_backtest(
             sz50→sz50）；只有显式写 sh000001 才用上证指数作对照基准
         neutralize_industry: 行业中性化(默认开启)
         neutralize_cap: 市值中性化(默认开启)
+        research_instruction: 可选的原始研究指令，仅用于任务留档。
 
     Returns:
         JSON string with report_path, report_url, report_status, metrics, scoring/interpretation.rating,

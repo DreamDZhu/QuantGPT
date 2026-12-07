@@ -2,6 +2,8 @@
 
 import threading
 
+import pytest
+
 
 def _task(grade="A", *, new=True):
     return {
@@ -69,3 +71,60 @@ def test_no_model_config_is_visible_without_changing_backtest_status(monkeypatch
     assert not task_analysis.start_task_analysis(task)
     assert task["result"]["analysis_status"] == "unavailable"
     assert task["status"] == "completed"
+
+def test_analysis_survives_a_report_worker_replacing_the_result(monkeypatch):
+    from quantgpt import task_analysis
+
+    monkeypatch.delenv("QUANTGPT_LLM_INTERPRET", raising=False)
+    monkeypatch.setattr(task_analysis, "get_llm_api_key", lambda: "test")
+    task = _task()
+    written = threading.Event()
+
+    def interpret(**_kwargs):
+        task["result"] = {**task["result"], "report_status": "ready", "report_url": "/report.html"}
+        return {"guidance": "Analysis survives"}
+
+    def persist(*_args):
+        if task["result"]["report_status"] == "ready":
+            written.set()
+
+    task["result"]["report_status"] = "generating"
+    monkeypatch.setattr(task_analysis, "call_interpret_factor", interpret)
+    monkeypatch.setattr(task_analysis, "persist_task_to_db", persist)
+    assert task_analysis.start_task_analysis(task)
+    assert written.wait(timeout=3)
+    assert task["result"]["analysis_status"] == "completed"
+    assert task["result"]["report_url"] == "/report.html"
+    assert task["result"]["interpretation"]["guidance"] == "Analysis survives"
+
+
+async def _insert_analysis_rows(db):
+    from quantgpt.auth import _DEV_USER_ID
+    from quantgpt.models import Task
+
+    for task_id, params, analysis_status in (
+        ("orphan", {"analysis_enabled": True}, "running"),
+        ("pending", {"analysis_enabled": True}, "pending"),
+        ("historic", {}, "running"),
+        ("finished", {"analysis_enabled": True}, "completed"),
+    ):
+        db.add(Task(id=task_id, user_id=_DEV_USER_ID, status="completed", params=params,
+                    result={"analysis_status": analysis_status, "report_url": "/report.html"}))
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_restart_only_unlocks_orphaned_new_analysis(db_session):
+    from quantgpt.models import Task
+    from quantgpt.task_analysis import fail_interrupted_analyses
+
+    async def exercise():
+        await _insert_analysis_rows(db_session)
+        assert await fail_interrupted_analyses(db_session) == 2
+        assert await fail_interrupted_analyses(db_session) == 0
+        for task_id, state in (("orphan","failed"),("pending","failed"),("historic","running"),("finished","completed")):
+            task = await db_session.get(Task, task_id)
+            assert task.status == "completed"
+            assert task.result == {"analysis_status": state, "report_url": "/report.html"}
+
+    await exercise()
