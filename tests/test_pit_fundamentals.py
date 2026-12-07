@@ -494,17 +494,23 @@ def test_task_error_text_is_readable_not_internal_error(xy_root, monkeypatch) ->
     不是「回测过程中发生内部错误」——这就是 9e8b221f0b1b 用户实际看到的那句话。"""
     import time as _time
 
+    from quantgpt import market_data
     from quantgpt.routes import backtest_tasks as bt
     from quantgpt.task_store import tasks
 
-    class _FakeFetcher:
-        def fetch_stocks(self, codes, start_date, end_date):
-            return _fake_market(start_date, end_date)
+    def reject_live_market(*args, **kwargs):
+        pytest.fail("PIT error-path test must not query live market data")
+
+    monkeypatch.setattr(market_data, "get_universe", reject_live_market)
+    monkeypatch.setattr(market_data.MarketDataFetcher, "fetch_stocks", reject_live_market)
+
+    def fake_market(universe, start_date, end_date, *, rolling):
+        assert (universe, rolling) == ("hs300", True)
+        return _fake_market(start_date, end_date), ["sh.600000"]
 
     monkeypatch.setenv("QUANTGPT_LLM_INTERPRET", "off")
     monkeypatch.setattr(bt, "get_llm_api_key", lambda: None)
-    monkeypatch.setattr(bt, "get_universe", lambda universe, date=None: ["sh.600000"])
-    monkeypatch.setattr(bt, "MarketDataFetcher", _FakeFetcher)
+    monkeypatch.setattr(bt, "fetch_universe_market_data", fake_market)
     monkeypatch.setattr(bt, "persist_task_to_db", lambda *a, **k: None)
     stub_rq(monkeypatch)
     stub_baostock(monkeypatch, error=BaostockBlocked(
