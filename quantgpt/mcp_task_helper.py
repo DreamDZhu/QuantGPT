@@ -25,6 +25,8 @@ _DEV_USER_ID_STR = str(_DEV_USER_ID)
 async def start_mcp_task(task_type: str, expression: str | None, params: dict) -> str:
     task_id = uuid_mod.uuid4().hex[:12]
     params = {**params, "source": "mcp"}
+    if expression is not None:
+        params["expression_original"] = expression
     task = {
         "task_id": task_id,
         "user_id": _DEV_USER_ID_STR,
@@ -56,16 +58,27 @@ async def complete_mcp_task(
     task = tasks.get(task_id)
     if not task:
         logger.warning(f"[{task_id}] task evicted from memory, reconstructing for DB persist")
+        from .db import _get_session_factory
+        from .models import Task as TaskModel
+
+        saved = None
+        try:
+            async with _get_session_factory()() as session:
+                record = await session.get(TaskModel, task_id)
+                if record is not None and str(record.user_id) == _DEV_USER_ID_STR:
+                    saved = record
+        except Exception:
+            logger.exception("[%s] Could not reload original MCP task", task_id)
         task = {
             "task_id": task_id,
             "user_id": _DEV_USER_ID_STR,
-            "session_id": None,
+            "session_id": saved.session_id if saved else None,
             "status": "failed" if error else "completed",
-            "task_type": "mcp_unknown",
+            "task_type": saved.task_type if saved else "mcp_unknown",
             "cancelled": False,
-            "params": {"source": "mcp", "note": "reconstructed after memory eviction"},
-            "expression": expression,
-            "created_at": time.time(),
+            "params": saved.params if saved else {"source": "mcp", "note": "reconstructed after memory eviction"},
+            "expression": expression or (saved.expression if saved else None),
+            "created_at": saved.created_at.timestamp() if saved and saved.created_at else time.time(),
             "completed_at": time.time(),
         }
         if error:

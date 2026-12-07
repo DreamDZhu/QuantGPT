@@ -592,6 +592,7 @@ async def run_backtest(
     benchmark: str = AUTO,
     neutralize_industry: bool = True,
     neutralize_cap: bool = True,
+    research_instruction: str | None = None,
 ) -> str:
     """执行因子回测,生成 QuantStats HTML 报告。
 
@@ -616,6 +617,7 @@ async def run_backtest(
     start_date, end_date = _resolve_mcp_date_range(start_date, end_date)
     benchmark_name, benchmark_source = resolve_benchmark(universe, benchmark)
     task_id = await start_mcp_task("backtest", expression, {
+        "research_instruction": research_instruction,
         "universe": universe, "start_date": start_date, "end_date": end_date,
         "n_groups": n_groups, "holding_period": holding_period,
         "benchmark": benchmark_name, "benchmark_source": benchmark_source,
@@ -1494,7 +1496,7 @@ BATCH_DEFAULTS: dict = {
 }
 BATCH_MAX_ITEMS = 50            # run_batch 的默认上限
 BATCH_MAX_ITEMS_LIMIT = 500     # 单次调用允许显式抬到的上限
-BATCH_PARAM_FIELDS = ("universe", "benchmark", "start_date", "end_date", "n_groups", "holding_period", "tag")
+BATCH_PARAM_FIELDS = ("universe", "benchmark", "start_date", "end_date", "n_groups", "holding_period", "tag", "research_instruction")
 BATCH_KEY_FIELDS = ("expression", "universe", "benchmark", "start_date", "end_date", "n_groups", "holding_period")
 BATCH_RETRY_BACKOFF_SECONDS = 1.0
 BATCH_TRANSIENT_ORDER = ("worker_crash", "memory", "timeout")
@@ -2089,6 +2091,7 @@ async def _run_single_batch_item(
         "n_groups": entry["n_groups"], "holding_period": entry["holding_period"],
         "benchmark": benchmark_name, "benchmark_source": benchmark_source,
         "batch": True, "batch_key": entry["key"], "lang": normalize_lang(lang),
+        "research_instruction": entry.get("research_instruction"),
     })
     item["task_id"] = task_id
 
@@ -2182,6 +2185,7 @@ async def run_batch(
     ledger_path: str | None = None,
     summary_path: str | None = None,
     retry_transient: int = 1,
+    research_instruction: str | None = None,
 ) -> str:
     """串行跑一批因子表达式（批量研究的唯一入口）。
 
@@ -2217,6 +2221,7 @@ async def run_batch(
     overrides = {
         "universe": universe, "benchmark": benchmark, "start_date": start_date, "end_date": end_date,
         "n_groups": n_groups, "holding_period": holding_period,
+        "research_instruction": research_instruction,
     }
 
     try:
@@ -2249,7 +2254,7 @@ async def run_batch(
         ))
 
     batch_task_id = await start_mcp_task("batch", None, {
-        "count": len(entries), "universe": universe, "start_date": start_date, "end_date": end_date,
+        "count": len(entries), "research_instruction": research_instruction, "universe": universe, "start_date": start_date, "end_date": end_date,
         "benchmark": benchmark, "n_groups": n_groups, "holding_period": holding_period,
         "max_items": limit, "include_report": include_report,
         "async_report": async_report, "lang": report_lang,

@@ -886,6 +886,7 @@ async def auto_backtest(
             "cancelled": False,
             # 快照形状与 T21 一致：{fingerprint, payload}，追加在请求参数之后
             "params": {**req.model_dump(exclude={"session_id"}),
+                       "source": "web_api",
                        "benchmark": benchmark_name,
                        "benchmark_source": benchmark_source,
                        "eval_profile": frozen_snapshot(eval_profile),

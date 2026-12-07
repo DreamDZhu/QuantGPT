@@ -1,3 +1,4 @@
+import { researchInstruction } from "../utils/researchInstruction";
 import { useState, useEffect, useCallback } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, Star } from "lucide-react";
 import { useColorMode } from "../contexts/ColorModeContext";
@@ -263,7 +264,7 @@ export default function ResearchDashboard() {
     return "—";
   };
   const getExpression = (task: Task) => task.expression || task.result?.params?.expression || (task.params as unknown as Record<string, unknown>)?.expression as string || "—";
-  const getPrompt = (task: Task) => (task.params as unknown as Record<string, unknown>)?.prompt as string || task.result?.llm?.prompt || "—";
+  const getPrompt = (task: Task) => researchInstruction(task, t);
   const getTag = (task: Task) => (task.params as unknown as Record<string, unknown>)?.tag as string || "";
   // T35：评级回退链与后端 task_filters 同一条顺序：interpretation.rating → scoring.grade
   // → 任务摘要 grade → backtest_summary.wq_rating。MCP 跑出来的任务只有 scoring.grade，

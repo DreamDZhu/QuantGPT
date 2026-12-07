@@ -565,3 +565,55 @@ async def test_real_render_writes_downloadable_html_for_dev_user(monkeypatch, pe
     body = written.read_text(encoding="utf-8")
     assert "<html" in body.lower()
     assert report_title(mcp_server.MCP_REPORT_TITLE_KIND, "zh") in body
+
+@pytest.mark.asyncio
+async def test_mcp_research_instruction_and_original_expression_are_archived(monkeypatch, persist_calls):
+    _install_core(monkeypatch)
+    result = json.loads(await mcp_server.run_backtest(
+        "rank(close)", start_date="2024-01-01", end_date="2024-03-31",
+        research_instruction="检验横截面排序",
+    ))
+    assert "error" not in result
+    (task,) = tasks.values()
+    assert task["params"]["research_instruction"] == "检验横截面排序"
+    assert task["params"]["expression_original"] == "rank(close)"
+    assert task["params"]["source"] == "mcp"
+
+
+@pytest.mark.asyncio
+async def test_mcp_batch_instruction_is_inherited_and_overridden(monkeypatch, persist_calls):
+    _install_core(monkeypatch)
+    result = json.loads(await mcp_server.run_batch(
+        json.dumps(["rank(close)", {"expression": "rank(open)", "research_instruction": "单独验证开盘价"}]),
+        start_date="2024-01-01", end_date="2024-03-31", async_report=False,
+        research_instruction="批量比较价格因子",
+    ))
+    assert result["ok"]
+    assert [tasks[item["task_id"]]["params"]["research_instruction"] for item in result["items"]] == [
+        "批量比较价格因子", "单独验证开盘价",
+    ]
+
+@pytest.mark.asyncio
+async def test_completion_recovers_mcp_provenance_from_storage(monkeypatch, persist_calls):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from quantgpt import db
+
+    params = {"source": "mcp", "research_instruction": "Research the open",
+              "expression_original": "rank(open)"}
+
+    class Session:
+        async def get(self, model, task_id):
+            assert task_id == "evicted"
+            return SimpleNamespace(params=params, task_type="backtest", expression="rank(open)",
+                                   created_at=None, session_id=None, user_id=mcp_task_helper._DEV_USER_ID_STR)
+
+    @asynccontextmanager
+    async def session():
+        yield Session()
+
+    monkeypatch.setattr(db, "_get_session_factory", lambda: session)
+    await mcp_task_helper.complete_mcp_task("evicted", {"metrics": {"sharpe": 1.0}})
+    assert tasks["evicted"]["params"] == params
+    assert tasks["evicted"]["task_type"] == "backtest"

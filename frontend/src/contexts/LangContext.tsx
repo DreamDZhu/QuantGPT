@@ -37,6 +37,8 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   filter_status_all: { zh: "全部状态", en: "All statuses" },
   // 报告列表表格
   col_task_id: { zh: "任务 ID", en: "Task ID" },
+  task_instruction_expression_only: { zh: "仅提交表达式", en: "Expression only" },
+  task_instruction_unrecorded: { zh: "未留档", en: "Not recorded" },
   col_prompt: { zh: "研究指令", en: "Prompt" },
   col_expression: { zh: "因子表达式", en: "Expression" },
   col_tag: { zh: "标签", en: "Tag" },
