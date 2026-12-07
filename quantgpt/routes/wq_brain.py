@@ -1,5 +1,6 @@
 """WQ BRAIN API routes — submit expressions to WorldQuant BRAIN for real simulation."""
 
+import hashlib
 import logging
 import threading
 import time
@@ -7,11 +8,13 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import get_current_user
 from ..db import get_db
-from ..models import User
+from ..expression_parser import parse_expression
+from ..models import Task as TaskModel, User
 from ..task_store import (
     MAX_ACTIVE_TASKS,
     active_task_count,
@@ -181,6 +184,93 @@ async def wq_brain_submit(
     thread.start()
 
     return {"task_id": task_id, "status": "pending"}
+
+
+async def _research_simulation(task_id: str, user: User, db: AsyncSession):
+    parent = tasks.get(task_id)
+    if parent is None:
+        row = await db.get(TaskModel, task_id)
+        if row is not None:
+            parent = {"user_id": str(row.user_id), "status": row.status, "task_type": row.task_type,
+                      "expression": row.expression, "result": row.result}
+    if parent is None or parent.get("user_id") != str(user.id):
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    result = parent.get("result") or {}
+    grade = (result.get("interpretation") or {}).get("rating") or (result.get("scoring") or {}).get("grade")
+    reason = None
+    expression = parent.get("expression")
+    if parent.get("status") != "completed" or parent.get("task_type", "backtest") != "backtest" or grade != "A" or result.get("score_only"):
+        reason = "仅支持已完成的 A 级因子回测"
+    elif not expression:
+        reason = "原任务没有可模拟的因子表达式"
+    else:
+        try:
+            parse_expression(expression, mode="wq")
+        except ValueError as exc:
+            reason = str(exc)
+
+    # Use the existing supported WQ target, not a purported mapping of A-share pools.
+    request = WQBrainSubmitRequest(expression=expression or "", tag=f"research-{task_id}")
+    config = request.model_dump(exclude={"session_id", "tag"})
+    identity = request.model_dump_json(exclude={"session_id", "tag"})
+    simulation_id = hashlib.sha256(f"{user.id}:research:{task_id}:{identity}".encode()).hexdigest()[:12]
+    running = tasks.get(simulation_id)
+    row = None if running else await db.get(TaskModel, simulation_id)
+    recorded = running is not None or row is not None
+    code = 422
+    if reason is None and not recorded and not is_configured(request.account):
+        reason, code = "WQ BRAIN 未配置（primary）", 503
+    return {
+        "eligible": reason is None,
+        "reason": reason,
+        "region": request.region, "universe": request.universe,
+        "task_id": simulation_id if recorded else None,
+    }, request, simulation_id, config, code
+
+
+@router.get("/research/{task_id}")
+async def research_wq_status(
+    task_id: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    preview, *_ = await _research_simulation(task_id, user, db)
+    return preview
+
+
+@router.post("/research/{task_id}", status_code=202)
+async def research_wq_submit(
+    task_id: str, http_request: Request, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    preview, request, simulation_id, config, error_code = await _research_simulation(task_id, user, db)
+    if preview["task_id"]:
+        return {"task_id": simulation_id}
+    if not preview["eligible"]:
+        raise HTTPException(status_code=error_code, detail=preview["reason"])
+    if not check_rate_limit(http_request.client.host if http_request.client else "unknown"):
+        raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+    if active_task_count() >= MAX_ACTIVE_TASKS:
+        raise HTTPException(status_code=503, detail="当前任务已满，请稍后再试")
+
+    # Claim the idempotency key in storage before queuing remote work.
+    params = {**config, "tag": request.tag, "research_task_id": task_id}
+    db.add(TaskModel(id=simulation_id, user_id=user.id, status="pending",
+                     task_type="wq_brain_submit", expression=request.expression, params=params))
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        existing = await db.get(TaskModel, simulation_id)
+        if existing is None or existing.user_id != user.id or (existing.params or {}).get("research_task_id") != task_id:
+            raise
+        return {"task_id": simulation_id}
+    with tasks_lock:
+        tasks[simulation_id] = {
+            "task_id": simulation_id, "user_id": str(user.id), "session_id": None,
+            "status": "pending", "task_type": "wq_brain_submit", "params": params,
+            "expression": request.expression, "created_at": time.time(),
+        }
+    threading.Thread(target=_run_wq_brain_task, args=(simulation_id, request, str(user.id)), daemon=True).start()
+    return {"task_id": simulation_id}
 
 
 @router.get("/submitted-alphas", summary="查询已提交因子列表")

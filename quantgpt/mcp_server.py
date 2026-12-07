@@ -2141,6 +2141,7 @@ async def _run_single_batch_item(
             await complete_mcp_task(task_id, {
                 "backtest_summary": summary,
                 "metrics": metrics,
+                "wq_brain": (core.get("backtest") or {}).get("wq_brain"),
                 "scoring": scoring,
                 # T35：评级只有这一处来源，UI 与列表过滤读的都是 interpretation.rating
                 "interpretation": _rating_payload(scoring),

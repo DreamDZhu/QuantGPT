@@ -18,6 +18,7 @@ import {
 import type { ReportFilterKey, ReportFilterState } from "../api/taskFilters";
 import { categoryLabel } from "../utils/factorCategories";
 import RobustnessCard from "./RobustnessCard";
+import ResearchWQSimulation from "./ResearchWQSimulation";
 import type { Task } from "../types/backtest";
 
 interface Stats {
@@ -690,9 +691,9 @@ export default function ResearchDashboard() {
                 </div>
               )}
 
-              {selectedTask.result?.wq_brain && (
+              {selectedTask.result?.wq_brain && Object.keys(selectedTask.result.wq_brain).length > 0 ? (
                 <div>
-                  <p className={`text-xs font-medium uppercase tracking-wider mb-2.5 ${textMuted}`}>{t("wq_simulation")}</p>
+                  <p className={`text-xs font-medium uppercase tracking-wider mb-2.5 ${textMuted}`}>{t("wq_local_estimate")}</p>
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
                     {[
                       { label: t("m_wq_sharpe"), value: selectedTask.result.wq_brain.wq_sharpe?.toFixed(2) ?? "—" },
@@ -707,6 +708,8 @@ export default function ResearchDashboard() {
                     ))}
                   </div>
                 </div>
+              ) : selectedTask.result?.backtest_summary && (
+                <p className={`text-sm ${textMuted}`}>{t("wq_local_missing")}</p>
               )}
 
               {(selectedTask.result?.scoring || selectedTask.result?.anti_overfit || selectedTask.result?.adversarial) && (
@@ -715,6 +718,10 @@ export default function ResearchDashboard() {
                   antiOverfit={selectedTask.result.anti_overfit}
                   adversarial={selectedTask.result.adversarial}
                 />
+              )}
+
+              {getRating(selectedTask) === "A" && selectedTask.status === "completed" && !isScoreOnly(selectedTask) && (
+                <ResearchWQSimulation key={selectedTask.task_id} taskId={selectedTask.task_id} />
               )}
 
               {getRating(selectedTask) === "A" && !(

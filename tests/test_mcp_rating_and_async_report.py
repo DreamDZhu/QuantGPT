@@ -43,7 +43,7 @@ def _core_result(expression: str, *, report_path: str | None = None) -> dict:
     ls = _returns()
     return {
         "expression": expression,
-        "backtest": {"wq_brain": {}},
+        "backtest": {"wq_brain": {"wq_sharpe": 1.25}},
         "backtest_summary": {
             "long_short_sharpe": 1.23,
             "long_short_annual": 0.11,
@@ -290,6 +290,7 @@ async def test_batch_task_result_interpretation_rating_equals_scoring_grade(monk
         task_result = _task_result(item["task_id"])
         assert task_result["interpretation"]["rating"] == task_result["scoring"]["grade"]
         assert task_result["interpretation"]["rating"] == item["grade"]
+        assert task_result["wq_brain"]["wq_sharpe"] == 1.25
         assert task_result["interpretation"]["rating"] in {"A", "B", "C", "D"}
         # 列表过滤与 UI 读的是同一条链（task_filters 早已回退到 scoring.grade，UI 以前没有）
         summary = extract_report_summary({"task_id": item["task_id"], "status": "completed", "result": task_result})

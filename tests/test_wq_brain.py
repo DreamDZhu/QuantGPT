@@ -157,3 +157,58 @@ class TestSubmitAlphaEndpoint:
         with patch.dict(os.environ, {"WQ_BRAIN_EMAIL": "a@b.com", "WQ_BRAIN_PASSWORD": "pw"}, clear=False):
             resp = await client.post("/api/v1/wq-brain/nonexistent/submit-alpha")
             assert resp.status_code == 404
+
+async def test_research_wq_simulation_requires_manual_submission_and_deduplicates(client, db_session, monkeypatch):
+    import threading
+    from quantgpt.auth import _DEV_USER_ID
+    from quantgpt.models import Task, User
+    from quantgpt.routes import wq_brain
+
+    db_session.add(User(id=_DEV_USER_ID, email="dev@localhost"))
+    db_session.add(Task(id="wq-research", user_id=_DEV_USER_ID, status="completed",
+                        task_type="backtest", expression="rank(close)",
+                        result={"interpretation": {"rating": "A"}, "wq_brain": {"submittable": False}}))
+    await db_session.commit()
+    queued = []
+    fired = threading.Event()
+
+    def simulate(task_id, request, _owner):
+        queued.append((task_id, request.expression, request.region, request.universe, request.auto_submit))
+        fired.set()
+
+    monkeypatch.setattr(wq_brain, "is_configured", lambda _account: True)
+    monkeypatch.setattr(wq_brain, "_run_wq_brain_task", simulate)
+    monkeypatch.setattr(wq_brain, "check_rate_limit", lambda _ip: True)
+    url = "/api/v1/wq-brain/research/wq-research"
+    preview = await client.get(url)
+    assert preview.status_code == 200
+    assert preview.json()["eligible"] is True
+    assert not queued
+    first = await client.post(url, json={"auto_submit": True})
+    assert first.status_code == 202, first.text
+    assert fired.wait(timeout=3)
+    simulation_id = first.json()["task_id"]
+    second = await client.post(url)
+    assert second.status_code == 202
+    assert second.json()["task_id"] == simulation_id
+    assert len(queued) == 1 and queued[0] == (simulation_id, "rank(close)", "USA", "TOP3000", False)
+    wq_brain.tasks.pop(simulation_id)
+    assert (await client.get(url)).json()["task_id"] == simulation_id
+
+
+async def test_research_wq_refuses_local_only_expression_before_submission(client, db_session, monkeypatch):
+    from quantgpt.auth import _DEV_USER_ID
+    from quantgpt.models import Task
+    from quantgpt.routes import wq_brain
+
+    db_session.add(Task(id="wq-local", user_id=_DEV_USER_ID, status="completed",
+                        task_type="backtest", expression="rsi(close, 14)",
+                        result={"interpretation": {"rating": "A"}}))
+    await db_session.commit()
+    monkeypatch.setattr(wq_brain, "is_configured", lambda _account: True)
+    url = "/api/v1/wq-brain/research/wq-local"
+    preview = await client.get(url)
+    assert preview.status_code == 200
+    assert preview.json()["eligible"] is False
+    assert preview.json()["reason"]
+    assert (await client.post(url)).status_code == 422
