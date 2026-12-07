@@ -265,6 +265,7 @@ def test_execute_backtest_core_returns_private_inputs_and_renders_into_user_repo
     assert report_inputs["ls_series"] is not None
     assert captured["returns"] is strategy, "MCP 报告必须用 Top 组多头序列，不能再用多空序列"
     assert core["backtest_summary"]["strategy_sharpe"] == core["metrics"]["sharpe"]
+    assert core["backtest_summary"]["strategy_kind"] == "top_group"
     assert "benchmark_returns" in report_inputs and "benchmark_nav" in report_inputs
     # 同步报告的落盘目录必须是 /api/v1/reports/ 服务的那个目录，否则 URL 取不到文件
     assert captured["generate_report_kwargs"]["output_dir"] == str(tmp_path)

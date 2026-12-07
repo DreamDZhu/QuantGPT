@@ -70,6 +70,8 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   score_only_hint: { zh: "该任务只做快速评分（score_factor），没有完整报告；完整报告请用 run_backtest 或 run_batch(async_report=true)", en: "Score-only task (score_factor): metrics and scoring only, no report. Use run_backtest or run_batch(async_report=true) for the full report." },
   page: { zh: "第", en: "Page" },
   page_suffix: { zh: "页", en: "" },
+  m_top_sharpe: { zh: "Top 组多头夏普", en: "Top-group long-only Sharpe" },
+  m_top_annual: { zh: "Top 组多头年化", en: "Top-group long-only CAGR" },
   m_ls_sharpe: { zh: "多空夏普", en: "L/S Sharpe" },
   m_ls_annual: { zh: "多空年化", en: "L/S Annual" },
   m_rank_ic: { zh: "Rank IC", en: "Rank IC" },

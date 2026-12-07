@@ -61,6 +61,7 @@ export interface IterationCandidate {
   grade: "A" | "B" | "C" | "D";
   component_scores: Record<string, number>;
   backtest_summary: {
+    strategy_kind?: "top_group";
     long_short_sharpe: number;
     long_short_annual?: number;
     top_group_sharpe?: number;

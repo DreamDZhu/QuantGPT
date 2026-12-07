@@ -270,6 +270,7 @@ async def _execute_backtest_core(
         report_status = "skipped"
 
     backtest_summary = _backtest_summary_from_result(result)
+    backtest_summary["strategy_kind"] = MCP_REPORT_TITLE_KIND
     # 评分与报告必须用同一把 Sharpe 尺：报告 metrics 是按 profile.risk_free 算的，
     # strategy_sharpe 直接取它，不再使用无风险=0 的原始 top_group_sharpe。
     backtest_summary["strategy_sharpe"] = metrics.get(

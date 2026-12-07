@@ -1,3 +1,4 @@
+import { taskPerformance } from "../utils/taskPerformance";
 import { researchInstruction } from "../utils/researchInstruction";
 import { useState, useEffect, useCallback } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, Star } from "lucide-react";
@@ -264,6 +265,7 @@ export default function ResearchDashboard() {
     return "—";
   };
   const getExpression = (task: Task) => task.expression || task.result?.params?.expression || (task.params as unknown as Record<string, unknown>)?.expression as string || "—";
+  const performance = taskPerformance(selectedTask?.result);
   const getPrompt = (task: Task) => researchInstruction(task, t);
   const getTag = (task: Task) => (task.params as unknown as Record<string, unknown>)?.tag as string || "";
   // T35：评级回退链与后端 task_filters 同一条顺序：interpretation.rating → scoring.grade
@@ -640,8 +642,10 @@ export default function ResearchDashboard() {
                   <p className={`text-xs font-medium uppercase tracking-wider mb-2.5 ${textMuted}`}>{t("key_metrics")}</p>
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
                     {[
-                      { label: t("m_ls_sharpe"), value: selectedTask.result.backtest_summary.long_short_sharpe?.toFixed(2) },
-                      { label: t("m_ls_annual"), value: selectedTask.result.backtest_summary.long_short_annual != null ? `${(selectedTask.result.backtest_summary.long_short_annual * 100).toFixed(1)}%` : undefined },
+                      { label: t("m_top_sharpe"), value: performance.topSharpe?.toFixed(2) ?? "—" },
+                      { label: t("m_top_annual"), value: performance.topAnnual == null ? "—" : `${(performance.topAnnual * 100).toFixed(1)}%` },
+                      { label: t("m_ls_sharpe"), value: performance.longShortSharpe?.toFixed(2) ?? "—" },
+                      { label: t("m_ls_annual"), value: performance.longShortAnnual == null ? "—" : `${(performance.longShortAnnual * 100).toFixed(1)}%` },
                       { label: t("m_rank_ic"), value: (selectedTask.result.backtest_summary.rank_ic_mean as number | undefined)?.toFixed(4) },
                       { label: t("m_ic_ir"), value: (selectedTask.result.backtest_summary.ic_ir as number | undefined)?.toFixed(2) },
                       { label: t("m_turnover"), value: (selectedTask.result.backtest_summary.turnover as number | undefined)?.toFixed(3) },

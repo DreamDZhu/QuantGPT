@@ -626,6 +626,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             "report_error": None,
             "metrics": report_metrics,
             "backtest_summary": {
+                "strategy_kind": REPORT_TITLE_KIND,
                 "long_short_sharpe": result["long_short_sharpe"],
                 "long_short_annual": result.get("long_short_annual", 0),
                 "top_group_sharpe": result.get("top_group_sharpe", 0),
