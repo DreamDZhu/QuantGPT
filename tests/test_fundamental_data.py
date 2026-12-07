@@ -1,6 +1,7 @@
 """Tests for quantgpt.fundamental_data — variable registry, detection, and quarter logic."""
 
 import pandas as pd
+import pytest
 
 from quantgpt.fundamental_data import (
     ALL_FUNDAMENTAL_NAMES,
@@ -160,15 +161,30 @@ class TestEnrichMarketData:
         result = enrich_market_data(df, set(), ["sh.600519"], "2024-01-01", "2024-12-31")
         assert result is df
 
-    def test_missing_column_graceful(self):
+    def test_missing_column_graceful(self, monkeypatch):
+        from quantgpt import fundamental_data, market_data
+
+        def reject_login():
+            pytest.fail("Missing-field unit test must not log in to Baostock")
+
+        monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "baostock")
+        monkeypatch.setattr(fundamental_data, "enrich_with_fundamentals_rq", lambda *a, **k: None)
+        calls = []
+
+        def no_fundamentals(self, codes, start, end, needed_vars):
+            calls.append((codes, start, end, needed_vars))
+            return None
+
+        monkeypatch.setattr(market_data, "_baostock_login", reject_login)
+        monkeypatch.setattr(FundamentalDataFetcher, "fetch_fundamentals", no_fundamentals)
         df = pd.DataFrame({
             "trade_date": pd.to_datetime(["2024-01-02"]),
             "stock_code": ["sh.600519"],
             "close": [1800.0],
         })
         result = enrich_market_data(df, {"roe"}, ["sh.600519"], "2024-01-01", "2024-01-31")
-        assert result is not None
-        assert len(result) >= 0
+        assert calls == [(["sh.600519"], "2024-01-01", "2024-01-31", {"roe"})]
+        pd.testing.assert_frame_equal(result, df)
 
     def test_align_to_daily_handles_mixed_datetime_precision(self):
         market = pd.DataFrame({

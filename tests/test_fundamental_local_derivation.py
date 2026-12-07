@@ -529,7 +529,24 @@ def test_baostock_eta_is_the_measured_rate(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch):
+    from types import SimpleNamespace
+
+    from quantgpt.routes import backtest_tasks
     from quantgpt.task_store import tasks
+
+    real_worker = backtest_tasks._run_backtest_task
+
+    def checked_thread(*, target, args, daemon):
+        assert target is not real_worker, "Preflight unit test must not launch a real backtest"
+        return SimpleNamespace(start=lambda: target(*args))
+
+    queued = []
+
+    def record_worker(task_id, req, user_id):
+        queued.append(task_id)
+
+    monkeypatch.setattr(backtest_tasks, "threading", SimpleNamespace(Thread=checked_thread))
+    monkeypatch.setattr(backtest_tasks, "_run_backtest_task", record_worker)
 
     monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "pit")
     monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")  # 帧里没有 raw_close/pe_ttm：pe 是真缺口
@@ -543,6 +560,7 @@ async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch
     assert body["fields"] == ["pe"]
     assert "基本面字段不可用" in body["message"] and "[EN]" in body["message"]
     assert tasks == {}, "严格模式缺口不创建任务，也不进慢跑"
+    assert queued == []
 
     # 镜像列 + 阶段 B/C 的口径：严格模式照常受理，且计划里一个备用源字段都没有
     monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "mirror")
@@ -568,6 +586,7 @@ async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch
     assert resp3.status_code == 202
     plan3 = tasks[resp3.json()["task_id"]]["params"]["fundamentals_plan"]
     assert plan3["fields_baostock"] == ["pe"]
+    assert queued == [resp2.json()["task_id"], resp3.json()["task_id"]]
     tasks.clear()
 
 
