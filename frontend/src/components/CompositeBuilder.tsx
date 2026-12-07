@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { Plus, Trash2, Play, Loader2, Shuffle, Star, Check } from "lucide-react";
 import { useColorMode } from "../contexts/ColorModeContext";
 import type { FactorItem, CompositeBacktestPayload } from "../api/composite";
@@ -7,6 +7,8 @@ import { fetchFactors } from "../api/factorLibrary";
 import FactorSearchInput from "./FactorSearchInput";
 import { matchesSavedFactor } from "../utils/factorSearch";
 import AttributionChart from "./AttributionChart";
+import AdvancedSettings, { type AdvancedSettingsValues } from "./AdvancedSettings";
+import { fetchDateDefaults } from "../api/dataHealth";
 
 interface Props {
   onSubmit: (payload: CompositeBacktestPayload) => void;
@@ -27,14 +29,31 @@ export default function CompositeBuilder({ onSubmit, isLoading, savedExpressions
     { expression: "", weight: 1.0 },
   ]);
   const [method, setMethod] = useState("weighted_rank");
-  const [settings, setSettings] = useState({
+  const [settings, setSettings] = useState<AdvancedSettingsValues>({
     universe: "hs300",
-    start_date: "2023-01-01",
-    end_date: "2025-12-31",
+    start_date: "2014-01-01",
+    end_date: new Date().toISOString().slice(0, 10),
     n_groups: 5,
     holding_period: 5,
-    benchmark: "hs300",
+    benchmark: "auto",
   });
+  const [minStartDate, setMinStartDate] = useState("2014-01-01");
+  const editedDates = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    void fetchDateDefaults().then((defaults) => {
+      if (!active) return;
+      setMinStartDate(defaults.minStartDate || defaults.start || "2014-01-01");
+      if (!editedDates.current) {
+        setSettings((current) => ({ ...current, start_date: defaults.start || current.start_date,
+          end_date: defaults.end || current.end_date }));
+      }
+    });
+    return () => { active = false; };
+  }, []);
+
+  const validDates = Boolean(settings.start_date && settings.end_date && settings.start_date < settings.end_date);
 
   // Factor library picker
   const [showPicker, setShowPicker] = useState(false);
@@ -306,41 +325,21 @@ export default function CompositeBuilder({ onSubmit, isLoading, savedExpressions
         ))}
       </div>
 
-      {/* Compact settings */}
-      <div className="grid grid-cols-3 gap-2">
-        <select
-          value={settings.universe}
-          onChange={(e) => setSettings((s) => ({ ...s, universe: e.target.value }))}
-          className={`rounded-lg border ${isDark ? "border-gray-700 bg-gray-800 text-gray-100" : "border-gray-200"} px-2 py-1.5 text-xs`}
-        >
-          <option value="small_scale">small_scale</option>
-          <option value="hs300">沪深300</option>
-          <option value="csi500">中证500</option>
-        </select>
-        <input
-          type="number"
-          min={2}
-          max={20}
-          value={settings.n_groups}
-          onChange={(e) => setSettings((s) => ({ ...s, n_groups: Number(e.target.value) }))}
-          className={`rounded-lg border ${isDark ? "border-gray-700 bg-gray-800 text-gray-100" : "border-gray-200"} px-2 py-1.5 text-xs`}
-          title="分组数"
-        />
-        <input
-          type="number"
-          min={1}
-          max={60}
-          value={settings.holding_period}
-          onChange={(e) => setSettings((s) => ({ ...s, holding_period: Number(e.target.value) }))}
-          className={`rounded-lg border ${isDark ? "border-gray-700 bg-gray-800 text-gray-100" : "border-gray-200"} px-2 py-1.5 text-xs`}
-          title="持仓周期"
-        />
-      </div>
+      <AdvancedSettings
+        values={settings}
+        onChange={(next) => {
+          if (next.start_date !== settings.start_date || next.end_date !== settings.end_date) editedDates.current = true;
+          setSettings(next);
+        }}
+        showNeutralization={false}
+        minStartDate={minStartDate}
+      />
+      {!validDates && <p role="alert" className="text-xs text-red-500">开始日期必须早于结束日期</p>}
 
       {/* Submit */}
       <button
         onClick={handleSubmit}
-        disabled={isLoading || factors.filter((f) => f.expression.trim()).length < 2}
+        disabled={isLoading || !validDates || factors.filter((f) => f.expression.trim()).length < 2}
         className={`w-full flex items-center justify-center gap-2 rounded-lg ${isDark ? "bg-amber-500 hover:bg-amber-600" : "bg-blue-600 hover:bg-blue-700"} px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors`}
       >
         {isLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
@@ -348,7 +347,7 @@ export default function CompositeBuilder({ onSubmit, isLoading, savedExpressions
       </button>
 
       {/* Attribution analysis — show when at least 2 valid factors */}
-      {factors.filter((f) => f.expression.trim()).length >= 2 && (
+      {validDates && factors.filter((f) => f.expression.trim()).length >= 2 && (
         <AttributionChart
           factors={factors.filter((f) => f.expression.trim()).map((f, i) => ({
             ...f,

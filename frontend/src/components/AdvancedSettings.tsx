@@ -10,8 +10,8 @@ export interface AdvancedSettingsValues {
   n_groups: number;
   holding_period: number;
   benchmark: string;
-  neutralize_industry: boolean;
-  neutralize_cap: boolean;
+  neutralize_industry?: boolean;
+  neutralize_cap?: boolean;
 }
 
 interface Props {
@@ -19,6 +19,7 @@ interface Props {
   onChange: (values: AdvancedSettingsValues) => void;
   /** 后端 data-health 给出的最早可研究日期（作为开始日期的 min）。 */
   minStartDate?: string;
+  showNeutralization?: boolean;
 }
 
 /**
@@ -60,8 +61,8 @@ function rangeYears(start: string, end: string): number | null {
   return years > 0 ? years : null;
 }
 
-export default function AdvancedSettings({ values, onChange, minStartDate }: Props) {
-  const [open, setOpen] = useState(false);
+export default function AdvancedSettings({ values, onChange, minStartDate, showNeutralization = true }: Props) {
+  const [open, setOpen] = useState(true);
   const { isDark } = useColorMode();
   const { t } = useLang();
 
@@ -85,6 +86,7 @@ export default function AdvancedSettings({ values, onChange, minStartDate }: Pro
       <button
         type="button"
         onClick={() => setOpen(!open)}
+        aria-expanded={open}
         className={`w-full px-4 py-3 flex items-center justify-between text-sm font-medium transition-colors ${
           isDark
             ? "text-gray-300 hover:bg-gray-800"
@@ -183,7 +185,7 @@ export default function AdvancedSettings({ values, onChange, minStartDate }: Pro
           </div>
 
           {/* Neutralization options */}
-          <div className={`border-t pt-3 ${isDark ? "border-gray-800" : "border-gray-100"}`}>
+          {showNeutralization && <div className={`border-t pt-3 ${isDark ? "border-gray-800" : "border-gray-100"}`}>
             <p className={`text-xs mb-2 ${isDark ? "text-gray-400" : "text-gray-500"}`}>
               {t("adv_neutralize_title")} <span className={`text-[10px] ${isDark ? "text-gray-600" : "text-gray-400"}`}>{t("adv_neutralize_default")}</span>
             </p>
@@ -210,7 +212,7 @@ export default function AdvancedSettings({ values, onChange, minStartDate }: Pro
             <p className={`text-[10px] mt-1 ${isDark ? "text-gray-600" : "text-gray-400"}`}>
               {t("adv_neutralize_hint")}
             </p>
-          </div>
+          </div>}
         </div>
       )}
     </div>

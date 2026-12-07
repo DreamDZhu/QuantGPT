@@ -7,13 +7,14 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ..admission import require_admission
 from ..auth import get_current_user
+from ..benchmark_policy import resolve_benchmark
 from ..models import User
 from ..report_i18n import normalize_lang, report_title
-from ..schemas import fetch_market_data, validate_date_format, validate_lang, validate_universe_value
+from ..schemas import date_range_error, fetch_market_data, validate_benchmark_value, validate_date_format, validate_lang, validate_universe_value
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,13 @@ class CompositeBacktestRequest(BaseModel):
     _validate_universe = field_validator("universe")(validate_universe_value)
     _validate_dates = field_validator("start_date", "end_date")(validate_date_format)
     _validate_lang = field_validator("lang", mode="before")(validate_lang)
+    _validate_benchmark = field_validator("benchmark")(validate_benchmark_value)
+
+    @model_validator(mode="after")
+    def validate_window(self):
+        if error := date_range_error(self.start_date, self.end_date):
+            raise ValueError(error)
+        return self
 
 
 class CorrelationRequest(BaseModel):
@@ -101,6 +109,8 @@ async def composite_backtest(
     task_id = uuid.uuid4().hex[:12]
     user_id = str(user.id)
     factors_list = [f.model_dump() for f in req.factors]
+    benchmark, benchmark_source = resolve_benchmark(req.universe, req.benchmark)
+    req = req.model_copy(update={"benchmark": benchmark})
 
     with _tasks_lock:
         _tasks[task_id] = {
@@ -118,6 +128,8 @@ async def composite_backtest(
                 "n_groups": req.n_groups,
                 "holding_period": req.holding_period,
                 "benchmark": req.benchmark,
+                "benchmark_source": benchmark_source,
+                "source": "web_api",
             },
             "created_at": time.time(),
         }
