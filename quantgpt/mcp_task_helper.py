@@ -15,6 +15,7 @@ import time
 import uuid as uuid_mod
 
 from .auth import _DEV_USER_ID
+from .task_analysis import prepare_task_analysis, start_task_analysis
 from .task_store import persist_task_to_db_async, tasks, tasks_lock
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,8 @@ _DEV_USER_ID_STR = str(_DEV_USER_ID)
 async def start_mcp_task(task_type: str, expression: str | None, params: dict) -> str:
     task_id = uuid_mod.uuid4().hex[:12]
     params = {**params, "source": "mcp"}
+    if task_type == "backtest":
+        params["analysis_enabled"] = True
     if expression is not None:
         params["expression_original"] = expression
     task = {
@@ -100,7 +103,9 @@ async def complete_mcp_task(
         if result:
             task["result"] = result
 
+    prepare_task_analysis(task)
     try:
         await persist_task_to_db_async(task_id, _DEV_USER_ID_STR, task)
     except Exception as e:
         logger.error(f"[{task_id}] MCP task persist error: {e}")
+    start_task_analysis(task)

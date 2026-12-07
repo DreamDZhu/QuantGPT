@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, Star } from "lucide-react";
 import { useColorMode } from "../contexts/ColorModeContext";
 import { useLang } from "../contexts/LangContext";
-import { authFetch } from "../api/client";
+import { authFetch, getTask, parseError } from "../api/client";
 import { getReportUrl } from "../api/client";
 import { ApiError, saveFactorFromTask } from "../api/factorLibrary";
 import {
@@ -110,6 +110,34 @@ export default function ResearchDashboard() {
   const [reportFilters, setReportFilters] = useState<ReportFilterState>({ ...EMPTY_REPORT_FILTERS });
   const [matchTotal, setMatchTotal] = useState<number | null>(null);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  const [analysisRetryError, setAnalysisRetryError] = useState("");
+  const selectedId = selectedTask?.task_id;
+
+  useEffect(() => {
+    setAnalysisRetryError("");
+    if (!selectedId) return;
+    let active = true;
+    const refresh = () => {
+      void getTask(selectedId).then((task) => {
+        if (active) setSelectedTask((current) => current?.task_id === selectedId ? { ...current, ...task } : current);
+      }).catch(() => {});
+    };
+    refresh();
+    const timer = setInterval(refresh, 3000);
+    return () => { active = false; clearInterval(timer); };
+  }, [selectedId]);
+
+  async function retryAnalysis(taskId: string) {
+    setAnalysisRetryError("");
+    try {
+      const response = await authFetch(`/api/v1/tasks/${taskId}/analysis/retry`, { method: "POST" });
+      if (!response.ok) throw new Error(await parseError(response));
+      const task = await getTask(taskId);
+      setSelectedTask((current) => current?.task_id === taskId ? { ...current, ...task } : current);
+    } catch (error) {
+      setAnalysisRetryError(String(error));
+    }
+  }
   // T11：任务详情里的「保存因子」按钮状态（成功 / 已存在 409 / 失败都要有提示）
   const [saveState, setSaveState] = useState<{ status: "idle" | "saving" | "ok" | "exists" | "err"; text: string }>({
     status: "idle",
@@ -689,7 +717,24 @@ export default function ResearchDashboard() {
                 />
               )}
 
-              {/* 只有真有 AI 文案时才开这张卡：MCP 任务的 interpretation 只带评级，空卡没有意义 */}
+              {getRating(selectedTask) === "A" && !(
+                selectedTask.result?.interpretation?.conclusion ||
+                selectedTask.result?.interpretation?.logic ||
+                selectedTask.result?.interpretation?.guidance
+              ) && (
+                <div className={`text-sm p-3 rounded-lg border ${border} ${surfaceAlt}`}>
+                  {t(selectedTask.result?.analysis_status === "running" ? "analysis_running"
+                    : selectedTask.result?.analysis_status === "pending" ? "analysis_pending"
+                    : selectedTask.result?.analysis_status === "failed" ? "analysis_failed"
+                    : selectedTask.result?.analysis_status === "unavailable" ? "analysis_unavailable" : "analysis_missing")}
+                  {["failed", "unavailable"].includes(selectedTask.result?.analysis_status ?? "") && (
+                    <button className="ml-3 underline" onClick={() => void retryAnalysis(selectedTask.task_id)}>
+                      {t("analysis_retry")}
+                    </button>
+                  )}
+                  {analysisRetryError && <p role="alert">{analysisRetryError}</p>}
+                </div>
+              )}
               {(selectedTask.result?.interpretation?.conclusion
                 || selectedTask.result?.interpretation?.logic
                 || selectedTask.result?.interpretation?.guidance) && (

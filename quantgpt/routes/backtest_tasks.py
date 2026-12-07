@@ -46,9 +46,6 @@ from ..llm_service import (
 from ..llm_service import (
     call_fix_expression as _call_fix_expression,
 )
-from ..llm_service import (
-    call_interpret_factor as _call_interpret_factor,
-)
 from ..llm_service import get_llm_api_key
 from ..llm_service import (
     looks_like_expression as _looks_like_expression,
@@ -70,6 +67,7 @@ from ..schemas import validate_date_format as _validate_date_fn
 from ..schemas import validate_factor_research_start as _validate_min_start_fn
 from ..schemas import validate_lang
 from ..schemas import validate_universe_value as _validate_univ_fn
+from ..task_analysis import prepare_task_analysis, start_task_analysis
 from ..task_executor import WorkerCrashError, _run_backtest_in_process, _run_backtest_from_file, describe_task_exception, describe_worker_crash, get_executor
 from ..task_filters import (
     apply_report_filters,
@@ -727,6 +725,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
     finally:
         if "completed_at" not in task:
             task["completed_at"] = time.time()
+        prepare_task_analysis(task)
         if not task.get("is_guest"):
             try:
                 persist_task_to_db(task_id, user_id, task, report_filename)
@@ -741,41 +740,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 report_state=report_state,
                 risk_free=profile.report_metrics.risk_free,
             )
-        # P3: AI 解读后台补写（不阻塞 completed；QUANTGPT_LLM_INTERPRET=off 可关闭）
-        if (task.get("status") == "completed" and task.get("result") is not None
-                and os.environ.get("QUANTGPT_LLM_INTERPRET", "background").lower() != "off"):
-            _res_snapshot = task.get("result") or {}
-            _rating = (_res_snapshot.get("interpretation") or {})
-
-            def _bg_interpret():
-                try:
-                    bs = _res_snapshot.get("backtest_summary") or {}
-                    interp = _call_interpret_factor(
-                        expression=task.get("expression") or "",
-                        prompt=(task.get("params") or {}).get("prompt", ""),
-                        metrics=_res_snapshot.get("metrics", {}),
-                        backtest_summary={
-                            "ic_mean": bs.get("ic_mean", 0),
-                            "rank_ic_mean": bs.get("rank_ic_mean", 0),
-                            "monotonicity_score": bs.get("monotonicity_score", 0),
-                            "turnover": bs.get("turnover", 0),
-                        },
-                    )
-                    if _rating:
-                        interp["rating"] = _rating.get("rating")
-                        interp["rating_reason"] = _rating.get("rating_reason")
-                    cur = task.get("result") or {}
-                    cur["interpretation"] = interp
-                    task["result"] = cur
-                    # 报告可能仍在后台渲染：拿当前已生成的文件名，没有就留空，
-                    # 由报告线程自己补第二次持久化。
-                    persist_task_to_db(task_id, user_id, task, report_state.get("filename"))
-                    logger.info(f"[{task_id}] interpretation 后台补写完成")
-                except Exception as e:
-                    logger.warning(f"[{task_id}] interpretation failed: {e}")
-
-            threading.Thread(target=_bg_interpret, daemon=True).start()
-
+        start_task_analysis(task)
 
 @router.get("/api/v1/health", summary="健康检查")
 def health():
@@ -888,6 +853,7 @@ async def auto_backtest(
             # 快照形状与 T21 一致：{fingerprint, payload}，追加在请求参数之后
             "params": {**req.model_dump(exclude={"session_id"}),
                        "source": "web_api",
+                       "analysis_enabled": True,
                        "benchmark": benchmark_name,
                        "benchmark_source": benchmark_source,
                        "eval_profile": frozen_snapshot(eval_profile),
@@ -1111,6 +1077,36 @@ async def get_task(
         resp["task_type"] = "iteration"
         resp["parent_task_id"] = db_task.result.get("parent_task_id")
     return sanitize_task_response(resp)
+
+
+@router.post("/api/v1/tasks/{task_id}/analysis/retry", status_code=202)
+async def retry_task_analysis(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    task = tasks.get(task_id)
+    if task is None:
+        row = (await db.execute(
+            select(TaskModel).where(TaskModel.id == task_id, TaskModel.user_id == user.id)
+        )).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if (row.result or {}).get("analysis_status") not in ("failed", "unavailable"):
+            raise HTTPException(status_code=409, detail="Analysis is not eligible for retry")
+        candidate = {
+            "task_id": row.id, "user_id": str(row.user_id), "status": row.status,
+            "task_type": row.task_type, "session_id": row.session_id, "expression": row.expression,
+            "params": row.params, "result": row.result, "error": row.error,
+            "created_at": row.created_at.timestamp(), "completed_at": row.updated_at.timestamp(),
+        }
+        with tasks_lock:
+            task = tasks.setdefault(task_id, candidate)
+    if task.get("user_id") != str(user.id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    if not start_task_analysis(task, retry=True):
+        raise HTTPException(status_code=409, detail="Analysis is not eligible for retry or model is not configured")
+    return {"status": "running"}
 
 
 @router.post("/api/v1/tasks/{task_id}/sse-ticket")

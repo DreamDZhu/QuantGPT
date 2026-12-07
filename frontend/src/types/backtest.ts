@@ -212,6 +212,7 @@ export interface BacktestResult {
     generated_expression: string;
   };
   interpretation?: FactorInterpretation;
+  analysis_status?: "pending" | "running" | "completed" | "failed" | "unavailable";
   stock_factor_data?: StockFactorData | null;
   nav_series?: { date: string; value: number }[];
 }
