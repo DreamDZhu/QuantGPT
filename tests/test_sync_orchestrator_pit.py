@@ -512,8 +512,6 @@ def _dh_client(sandbox, monkeypatch):
     monkeypatch.setattr(dh, "STATE_DIR", sandbox["state"])
     monkeypatch.setattr(dh, "MIRROR", sandbox["mirror"])
     monkeypatch.setattr(dh, "XINGYAO_DIR", sandbox["xingyao"])
-    for cache in (dh._summary_cache, dh._diff_cache, dh._sources_cache, dh._compare_cache):
-        cache.update(ts=0.0, data=None, key=None)
     return TestClient(api_server.app)
 
 
