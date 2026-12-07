@@ -184,8 +184,9 @@ def _install_runner_mocks(monkeypatch, tmp_path, generated: str) -> dict:
     monkeypatch.setattr(bt, "get_llm_api_key", lambda: "test-key")
     monkeypatch.setattr(bt, "_call_deepseek", _deepseek)
     monkeypatch.setattr(bt, "_call_fix_expression", lambda *a, **k: seen["fix"].append(a) or generated)
-    monkeypatch.setattr(bt, "get_universe", lambda universe, date=None: ["600000.SH"])
-    monkeypatch.setattr(bt, "MarketDataFetcher", _FakeFetcher)
+    monkeypatch.setattr(bt, "fetch_universe_market_data",
+                        lambda universe, start, end, *, rolling: (
+                            _FakeFetcher().fetch_stocks(["600000.SH"], start, end), ["600000.SH"]))
     monkeypatch.setattr(bt, "get_executor", lambda: _FakeExecutor())
     monkeypatch.setattr(bt, "fetch_benchmark_returns",
                        lambda benchmark, start, end: pd.Series([0.0005] * len(pd.bdate_range(start, end)),

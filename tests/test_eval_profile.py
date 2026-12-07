@@ -836,8 +836,9 @@ def _install_pipeline_mocks(monkeypatch, tmp_path):
     monkeypatch.setattr(bt, "expression_input_error", lambda s: None)
     monkeypatch.setattr(bt, "parse_expression", lambda expr: (lambda df: df["close"] / df["close"]))
     monkeypatch.setattr(bt, "get_llm_api_key", lambda: None)
-    monkeypatch.setattr(bt, "get_universe", lambda universe, date=None: ["600000.SH"])
-    monkeypatch.setattr(bt, "MarketDataFetcher", _FakeFetcher)
+    monkeypatch.setattr(bt, "fetch_universe_market_data",
+                        lambda universe, start, end, *, rolling: (
+                            _FakeFetcher().fetch_stocks(["600000.SH"], start, end), ["600000.SH"]))
     monkeypatch.setattr(bt, "get_executor", lambda: _FakeExecutor(_fake_backtest_result()))
     monkeypatch.setattr(bt, "fetch_benchmark_returns",
                         lambda benchmark, start, end: pd.Series([0.0005] * len(pd.bdate_range(start, end)),

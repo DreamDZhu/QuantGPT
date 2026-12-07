@@ -335,8 +335,10 @@ def test_task_error_carries_the_real_reason_not_a_generic_one(monkeypatch, tmp_p
                                  "volume": 1000, "amount": 1000.0})
 
     monkeypatch.setattr(bt, "get_executor", lambda: _CrashExecutor())
-    monkeypatch.setattr(bt, "get_universe", lambda universe, date=None: ["600000.SH"])
-    monkeypatch.setattr(bt, "MarketDataFetcher", _Fetcher)
+    monkeypatch.setattr(bt, "fetch_universe_market_data",
+                        lambda universe, start, end, *, rolling: (
+                            _Fetcher().fetch_stocks(["600000.SH"], start, end), ["600000.SH"]))
+    monkeypatch.setattr(bt, "fetch_benchmark_returns", lambda *args, **kwargs: None)
     monkeypatch.setattr(bt, "persist_task_to_db", lambda *a, **k: None)
     monkeypatch.setattr(bt, "_user_report_dir", lambda user_id: tmp_path)
 
