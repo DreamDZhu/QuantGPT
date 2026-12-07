@@ -389,8 +389,8 @@ export async function fetchDateDefaults(): Promise<DateDefaults> {
   }
 }
 
-export function fetchSummary(): Promise<Summary> {
-  return getJson("/summary");
+export function fetchSummary(refresh = false): Promise<Summary> {
+  return getJson(`/summary${refresh ? "?refresh=true" : ""}`);
 }
 
 export function fetchSources(refresh = false): Promise<SourcesResponse> {

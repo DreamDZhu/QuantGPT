@@ -35,8 +35,8 @@ CODES = [f"60000{i}" for i in range(5)]
 
 
 def _reset_caches() -> None:
-    for cache in (dh._summary_cache, dh._diff_cache, dh._sources_cache, dh._compare_cache):
-        cache.update(ts=0.0, data=None, key=None)
+    for cache in (dh._summary_cache, dh._sources_cache, dh._compare_cache):
+        cache.clear()
 
 
 def _write_json(path: Path, payload) -> None:
@@ -396,7 +396,7 @@ def test_sources_baostock_blocked(full):
         "blocked_events": [time.time()],
         "blocked_until": time.time() + 3600,
     })
-    dh._sources_cache.update(ts=0.0, data=None, key=None)
+    dh._sources_cache.clear()
     bs = client().get("/api/v1/data-health/sources").json()["sources"]["baostock"]
     assert bs["blocked_now"] is True and bs["blocked_until"]
     assert bs["year_blacklist_events"] == 1
@@ -508,7 +508,7 @@ def test_compare_bare_dir_no_500(bare):
     assert body["available"] is False and body["reason"]
 
 
-def test_compare_cache_10min(full):
+def test_compare_cache_24_hours(full):
     url = f"/api/v1/data-health/compare?date={COMPARE_DATE}&sample=5"
     c = client()
     first = c.get(url).json()
@@ -518,7 +518,7 @@ def test_compare_cache_10min(full):
     assert second["close"]["median"] == first["close"]["median"]
     c.get(url + "&refresh=1")
     assert FakeXingYao.kline_calls == 2          # refresh 强制重算
-    assert dh._compare_cache["ttl"] == 600
+    assert second["ttl_seconds"] == 86400
 
 
 # ─── /diff 兼容别名 ────────────────────────────────────────────────
@@ -622,13 +622,62 @@ def test_compare_excludes_funds_by_default(full, monkeypatch):
             return {"rows": rows}
 
     monkeypatch.setattr(dh, "_xy_client", lambda *a, **k: XY())
-    dh._compare_cache.update(ts=0.0, data=None, key=None)
+    dh._compare_cache.clear()
     b = client().get(f"/api/v1/data-health/compare?date={COMPARE_DATE}&sample=50").json()
     assert b["universe"] == "stocks" and b["codes_requested"] == 5
     assert all(w["code"] != "159915" for w in b["worst"])
 
-    dh._compare_cache.update(ts=0.0, data=None, key=None)
+    dh._compare_cache.clear()
     b2 = client().get(
         f"/api/v1/data-health/compare?date={COMPARE_DATE}&sample=50&include_all=true").json()
     assert b2["universe"] == "all" and b2["codes_requested"] == 6
     assert any(w["code"] == "159915" for w in b2["worst"])
+
+def test_sources_cache_lasts_day_and_isolated_by_date_and_successful_sync(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from quantgpt.routes import data_health as dh
+
+    now = [1000.0]
+    checks = []
+    monkeypatch.setattr(dh, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(dh, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(dh, "_sources_cache", {})
+    monkeypatch.setattr(dh, "_stockdb_section", lambda _p: {})
+    monkeypatch.setattr(dh, "_baostock_section", lambda: {})
+    monkeypatch.setattr(dh, "_qfq_section", lambda _p: {})
+
+    def source(date, _problems):
+        checks.append(date)
+        return {"date": date}
+
+    monkeypatch.setattr(dh, "_xingyao_section", source)
+    a, b = "20261204", "20261205"
+    assert dh.sources(a)["ttl_seconds"] == 86400
+    assert dh.sources(b)["sources"]["xingyao"]["date"] == int(b)
+    now[0] += 86399
+    assert dh.sources(a)["generated_at"] == 1000.0
+    assert checks == [int(a), int(b)]
+    now[0] += 1
+    assert dh.sources(a)["generated_at"] == now[0]
+    marker = tmp_path / "sync_status.json"
+    marker.write_text(json.dumps({"ok": True, "finished_at": "2026-12-07T18:01:00+08:00"}))
+    assert dh.sources(a)["cache_age_seconds"] is None
+    marker.write_text(json.dumps({"ok": False, "finished_at": "2026-12-08T18:01:00+08:00"}))
+    assert dh.sources(a)["cache_age_seconds"] == 0
+    assert dh.sources(a, refresh=True)["cache_age_seconds"] is None
+    assert checks == [int(a), int(b), int(a), int(a), int(a)]
+
+
+def test_compare_refresh_failure_keeps_previous_good_snapshot(monkeypatch, tmp_path):
+    from quantgpt.routes import data_health as dh
+
+    monkeypatch.setattr(dh, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(dh, "_compare_cache", {})
+    outcomes = iter([{"available": True, "generated_at": 10}, {"available": False, "error": "timeout"}])
+    monkeypatch.setattr(dh, "_compare_impl", lambda *a, **kw: next(outcomes))
+    assert dh.compare("20261204", 10, include_all=False)["available"]
+    assert dh.compare("20261204", 10, refresh=True, include_all=False)["error"] == "timeout"
+    cached = dh.compare("20261204", 10, include_all=False)
+    assert cached["cached"] and cached["generated_at"] == 10

@@ -206,9 +206,10 @@ export default function DataHealth() {
       setCompareError(null);
       try {
         const body = await fetchCompare(date.trim(), clampSample(String(sample)), refresh);
-        setCompare(body);
         if (body && body.available === false) {
           setCompareError(body.reason || body.error || t("dh_compare_unavailable"));
+        } else {
+          setCompare(body);
         }
       } catch (e) {
         setCompareError(String(e));
@@ -219,20 +220,20 @@ export default function DataHealth() {
     [t]
   );
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refreshLocal = false) => {
     setLoading(true);
     setError(null);
     const [sum, src, syncRes, anom] = await Promise.all([
-      fetchSummary().catch((e: unknown) => {
+      fetchSummary(refreshLocal).catch((e: unknown) => {
         setError(String(e));
         return null;
       }),
-      fetchSources().catch(() => null),
+      fetchSources(refreshLocal).catch((e: unknown) => { setError(String(e)); return null; }),
       fetchSyncStatus().catch(() => null),
       fetchAnomalies(50).catch(() => null),
     ]);
-    setSummary(sum);
-    setSources(src);
+    if (sum) setSummary(sum);
+    if (src) setSources(src);
     setSync(syncRes);
     setAnomalies(anom);
     if (sum && !dateRef.current) {
@@ -241,7 +242,7 @@ export default function DataHealth() {
       setCompareDate(d);
     }
     setLoading(false);
-    void runCompare(dateRef.current || todayYYYYMMDD(), sampleRef.current, false);
+    if (!refreshLocal) void runCompare(dateRef.current || todayYYYYMMDD(), sampleRef.current, false);
   }, [runCompare]);
 
   const runAudit = useCallback(async () => {
@@ -322,9 +323,9 @@ export default function DataHealth() {
             <span className={`text-xs ${th.textSecondary}`}>{fmtText(summary?.audit?.file)}</span>
           </div>
           <div className="flex items-center gap-2">
-            <button onClick={() => void load()} className={btn}>
+            <button onClick={() => void load(true)} disabled={loading} className={btn}>
               <RefreshCw className="h-4 w-4" />
-              {t("dh_reload")}
+              {t("dh_check_local")}
             </button>
             <button onClick={() => void runAudit()} disabled={auditing} className={btn}>
               <RefreshCw className={`h-4 w-4 ${auditing ? "animate-spin" : ""}`} />

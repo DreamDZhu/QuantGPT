@@ -39,8 +39,8 @@ def env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(dh, "MIRROR", mirror)
     monkeypatch.setattr(dh, "LOG_DIR", logs)
-    dh._summary_cache.update(ts=0.0, data=None)
-    dh._diff_cache.update(ts=0.0, data=None)
+    dh._summary_cache.clear()
+    dh._compare_cache.clear()
     return mirror
 
 

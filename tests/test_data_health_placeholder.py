@@ -42,7 +42,7 @@ def env(tmp_path, monkeypatch):
     (mirror / dh.PLACEHOLDER_STATS_NAME).write_text(json.dumps(STATS), encoding="utf-8")
     monkeypatch.setattr(dh, "MIRROR", mirror)
     monkeypatch.setattr(dh, "LOG_DIR", logs)
-    dh._summary_cache.update(ts=0.0, data=None)
+    dh._summary_cache.clear()
     return mirror
 
 
@@ -83,7 +83,7 @@ def test_anomalies_without_stats_file_is_unavailable_not_500(tmp_path, monkeypat
     (logs / "mirror_audit_20261205_210000.json").write_text(json.dumps(AUDIT), encoding="utf-8")
     monkeypatch.setattr(dh, "MIRROR", mirror)
     monkeypatch.setattr(dh, "LOG_DIR", logs)
-    dh._summary_cache.update(ts=0.0, data=None)
+    dh._summary_cache.clear()
 
     r = _client().get("/api/v1/data-health/anomalies")
     assert r.status_code == 200
@@ -105,7 +105,7 @@ def test_anomalies_falls_back_to_audit_placeholder_fields(tmp_path, monkeypatch)
     (logs / "mirror_audit_20261205_210001.json").write_text(json.dumps(audit), encoding="utf-8")
     monkeypatch.setattr(dh, "MIRROR", mirror)
     monkeypatch.setattr(dh, "LOG_DIR", logs)
-    dh._summary_cache.update(ts=0.0, data=None)
+    dh._summary_cache.clear()
 
     d = _client().get("/api/v1/data-health/anomalies").json()
     assert d["placeholder"]["available"] is True and d["placeholder_rows"] == 42

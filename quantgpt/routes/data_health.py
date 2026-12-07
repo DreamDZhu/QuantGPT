@@ -18,7 +18,7 @@
 端点:
   GET  /api/v1/data-health/sources      三源清单 + 每个数据集的明细/缺失项
   GET  /api/v1/data-health/sync-status  每日同步状态（编排文件 + 镜像/60m/冻结状态）
-  GET  /api/v1/data-health/compare      星耀日K vs 镜像 raw 抽样对账（缓存 10 分钟）
+  GET  /api/v1/data-health/compare      星耀日K vs 镜像 raw 抽样对账（缓存 24 小时）
   GET  /api/v1/data-health/diff         已废弃：/compare 的兼容别名（deprecated=true）
   GET  /api/v1/data-health/summary      镜像覆盖概览 + 回测默认日期口径（min/default_start/default_end，T10）
                                         + 停牌占位行统计（placeholder_rows / placeholder，方案A）
@@ -64,7 +64,7 @@ INDEX_NAMES: dict[str, str] = {"hs300": "000300.SH", "zz500": "000905.SH", "csi1
 #: healthz 的 HTTP 超时与请求侧硬截止：星耀卡住也不许把 /sources 拖慢。
 _XY_HEALTH_TIMEOUT = 2.0
 _XY_HEALTH_DEADLINE = 2.5
-#: 对账的日K 请求超时（对账结果缓存 10 分钟，不会每问一次打一次上游）。
+#: 对账的日K 请求超时（对账结果缓存 24 小时，不会每问一次打一次上游）。
 _XY_KLINE_TIMEOUT = 30.0
 
 SUMMARY_FILE_NAME = "sync_status.json"
@@ -87,14 +87,37 @@ PLACEHOLDER_KIND_LABELS = {
     "zero_volume_frozen": {"zh": "零成交冻结价", "en": "Zero-volume frozen price"},
 }
 
-_summary_cache: dict = {"ts": 0.0, "data": None, "key": None}
-_diff_cache: dict = {"ts": 0.0, "data": None, "key": None}
-_sources_cache: dict = {"ts": 0.0, "data": None, "key": None, "ttl": 60}
-_compare_cache: dict = {"ts": 0.0, "data": None, "key": None, "ttl": 600}
-_SUMMARY_TTL = 60
-_DIFF_TTL = 600
-_SOURCES_TTL = 60
-_COMPARE_TTL = 600
+_summary_cache: dict = {}
+_sources_cache: dict = {}
+_compare_cache: dict = {}
+_HEALTH_TTL = 24 * 60 * 60
+_MAX_CACHE_KEYS = 32
+_sync_generations: dict = {}
+_audit_generation = 0
+
+
+def _health_cache_key(*params):
+    state_path = STATE_DIR / SUMMARY_FILE_NAME
+    raw = _read_json(state_path)
+    if isinstance(raw, Mapping) and raw.get("ok") is True:
+        completed = raw.get("finished_at") or raw.get("ran_at")
+        if completed:
+            _sync_generations[state_path] = completed
+    return (MIRROR, XINGYAO_DIR, BENCHMARK_DIR, state_path, _sync_generations.get(state_path), *params)
+
+
+def _cached_snapshot(cache: dict, key: tuple, now: float):
+    entry = cache.get(key)
+    if entry is not None and 0 <= now - entry[0] < _HEALTH_TTL:
+        return entry
+    return None
+
+
+def _store_snapshot(cache: dict, key: tuple, now: float, data: dict) -> None:
+    cache.pop(key, None)
+    cache[key] = (now, data)
+    while len(cache) > _MAX_CACHE_KEYS:
+        cache.pop(next(iter(cache)), None)
 
 
 # ─── 通用读取助手（一律容错，不抛） ────────────────────────────────
@@ -771,14 +794,16 @@ def sources(as_of: str | None = Query(None, description="成分在册判定基�
     as_of_int = _compact_date(as_of) if as_of else int(_date.today().strftime("%Y%m%d"))
     if as_of_int is None:
         return {"available": False, "error": "as_of 需为 YYYYMMDD（8 位）", "reason": "参数校验失败"}
-    if not refresh and _sources_cache["data"] is not None and now - _sources_cache["ts"] < _SOURCES_TTL:
-        return {**_sources_cache["data"], "cache_age_seconds": round(now - _sources_cache["ts"], 1)}
+    key = _health_cache_key(_audit_generation, as_of_int)
+    cached = None if refresh else _cached_snapshot(_sources_cache, key, now)
+    if cached is not None:
+        return {**cached[1], "cache_age_seconds": round(now - cached[0], 1)}
 
     problems: list[str] = []
     data = {
         "available": True,
         "generated_at": now,
-        "ttl_seconds": _SOURCES_TTL,
+        "ttl_seconds": _HEALTH_TTL,
         "cache_age_seconds": None,
         "data_root": {"mirror": str(MIRROR), "xingyao": str(XINGYAO_DIR),
                       "benchmark_xingyao": str(BENCHMARK_DIR), "state": str(STATE_DIR)},
@@ -791,7 +816,7 @@ def sources(as_of: str | None = Query(None, description="成分在册判定基�
         "qfq": _qfq_section(problems),
         "problems": problems,
     }
-    _sources_cache.update(ts=now, data=data, key=None)
+    _store_snapshot(_sources_cache, key, now, data)
     return data
 
 
@@ -890,7 +915,7 @@ def _unavailable(reason: str, target: int | None = None, error: str | None = Non
         "skipped": {"no_xingyao_row": 0, "no_mirror_row": 0},
         "close": _stats([]), "volume": _stats([]), "amount": _stats([]),
         "worst": [], "worst_rank_basis": "max(close_rel, volume_rel, amount_rel)",
-        "flagged_over_1pct": 0, "ttl_seconds": _COMPARE_TTL, "cached": False,
+        "flagged_over_1pct": 0, "ttl_seconds": _HEALTH_TTL, "cached": False,
         "generated_at": time.time(),
     }
 
@@ -1023,7 +1048,7 @@ def _compare_impl(target: int | None, sample: int, include_all: bool = False) ->
         "universe": "all" if include_all else "stocks",
         "flagged_over_1pct": sum(1 for item in worst if item["max_rel"] > 0.01),
         "tolerance_note": "两侧都不复权，正常应≈0；>1% 需查（星耀日K 仅 source=sdk，深度约 2013 起）",
-        "ttl_seconds": _COMPARE_TTL, "cached": False, "generated_at": time.time(),
+        "ttl_seconds": _HEALTH_TTL, "cached": False, "generated_at": time.time(),
     }
 
 
@@ -1035,14 +1060,14 @@ def compare(date: str | None = Query(None, description="对账日 YYYYMMDD（默
         return _unavailable("date 需为 YYYYMMDD（8 位）", None, error="date 需为 YYYYMMDD（8 位）")
     target = _compact_date(date) if date else _mirror_latest_date()
     now = time.time()
-    key = f"{target}:{sample}:{int(include_all)}"
-    if not refresh and _compare_cache["data"] is not None and _compare_cache.get("key") == key \
-            and now - _compare_cache["ts"] < _COMPARE_TTL:
-        return {**_compare_cache["data"], "cached": True,
-                "cache_age_seconds": round(now - _compare_cache["ts"], 1)}
+    key = _health_cache_key(target, sample, include_all)
+    cached = None if refresh else _cached_snapshot(_compare_cache, key, now)
+    if cached is not None:
+        return {**cached[1], "cached": True, "cache_age_seconds": round(now - cached[0], 1)}
 
     data_out = _compare_impl(target, sample, include_all=include_all)
-    _compare_cache.update(ts=now, data=data_out, key=key)
+    if data_out.get("available"):
+        _store_snapshot(_compare_cache, key, now, data_out)
     return data_out
 
 
@@ -1088,10 +1113,12 @@ def diff(date: str | None = Query(None), sample: int = Query(120, ge=1, le=500),
 # ─── 保留的 P5 端点（行为不变） ────────────────────────────────────
 
 @router.get("/summary", summary="镜像覆盖概览")
-def summary():
+def summary(refresh: bool = False):
     now = time.time()
-    if _summary_cache["data"] is not None and now - _summary_cache["ts"] < _SUMMARY_TTL:
-        return _summary_cache["data"]
+    key = _health_cache_key(_audit_generation)
+    cached = None if refresh else _cached_snapshot(_summary_cache, key, now)
+    if cached is not None:
+        return cached[1]
 
     meta_path = MIRROR / "meta.json"
     if not meta_path.exists():
@@ -1159,7 +1186,7 @@ def summary():
         "placeholder": placeholder,
         "generated_at": now,
     }
-    _summary_cache.update(ts=now, data=data)
+    _store_snapshot(_summary_cache, key, now, data)
     return data
 
 
@@ -1187,6 +1214,7 @@ def anomalies(limit: int = Query(100, ge=1, le=1000)):
 
 @router.post("/audit", summary="重新运行全量审计")
 def run_audit(timeout: int = Query(300, ge=30, le=900)):
+    global _audit_generation
     if not BUILD_SCRIPT.exists():
         raise HTTPException(500, f"构建脚本不存在: {BUILD_SCRIPT}")
     t0 = time.time()
@@ -1199,6 +1227,8 @@ def run_audit(timeout: int = Query(300, ge=30, le=900)):
     if proc.returncode != 0:
         raise HTTPException(500, f"审计失败: {(proc.stderr or proc.stdout)[-500:]}")
     name, audit, mtime = _latest_audit()
-    _summary_cache.update(ts=0.0, data=None)
+    _audit_generation += 1
+    _summary_cache.clear()
+    _sources_cache.clear()
     return {"ok": True, "seconds": round(time.time() - t0, 1), "file": name,
             "mtime": mtime, "summary": audit}

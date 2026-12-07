@@ -56,8 +56,8 @@ AUDIT_PAYLOAD = {
 
 
 def _reset():
-    for cache in (dh._summary_cache, dh._diff_cache, dh._sources_cache, dh._compare_cache):
-        cache.update(ts=0.0, data=None, key=None)
+    for cache in (dh._summary_cache, dh._sources_cache, dh._compare_cache):
+        cache.clear()
 
 
 def _dirs(tmp_path) -> dict:

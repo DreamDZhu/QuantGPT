@@ -109,6 +109,7 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   dh_latest: { zh: "最新交易日", en: "Latest Date" },
   dh_anomaly_files: { zh: "异常文件", en: "Anomaly Files" },
   dh_missing: { zh: "快照缺失", en: "Missing vs Snapshot" },
+  dh_check_local: { zh: "检查本地数据", en: "Check local data" },
   dh_reload: { zh: "刷新", en: "Refresh" },
   dh_run_audit: { zh: "重新运行审计", en: "Re-run Audit" },
   dh_loading: { zh: "加载中…", en: "Loading…" },
