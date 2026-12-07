@@ -75,6 +75,18 @@ class TestComputeFactorScore:
         assert result["capped"] is True
         assert result["cap_reason"] == "negative_sharpe"
 
+    def test_strategy_sharpe_takes_precedence_over_long_short(self):
+        """新结果用 Top 组多头 Sharpe 评分；多空 Sharpe 只保留为诊断。"""
+        ls_only = self._base_summary(long_short_sharpe=3.0)
+        top_based = self._base_summary(
+            long_short_sharpe=3.0, top_group_sharpe=0.2, strategy_sharpe=0.2,
+        )
+        ls_result = compute_factor_score(ls_only, self._base_report())
+        top_result = compute_factor_score(top_based, self._base_report())
+        assert top_result["component_scores"]["stability"] < ls_result["component_scores"]["stability"]
+        assert top_result["component_scores"]["group_backtest"] < ls_result["component_scores"]["group_backtest"]
+        assert top_result["score"] < ls_result["score"]
+
     def test_anti_overfit_none_defaults_to_50(self):
         result = compute_factor_score(self._base_summary(), self._base_report(), anti_overfit_score=None)
         assert result["component_scores"]["anti_overfit"] == 50.0

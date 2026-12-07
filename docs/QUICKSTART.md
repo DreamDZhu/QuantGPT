@@ -42,7 +42,7 @@ curl http://localhost:8003/api/v1/health
 curl http://localhost:8003/api/v1/data-health/summary   # 数据覆盖 + 默认日期口径
 ```
 
-## 3. Agent 模式（推荐）：MCP 16 工具
+## 3. Agent 模式（推荐）：MCP 18 工具
 
 `.mcp.json`（stdio 最稳；`command` 必须用绝对路径，`cwd` 是项目根）：
 
@@ -65,11 +65,15 @@ curl http://localhost:8003/api/v1/data-health/summary   # 数据覆盖 + 默认�
 `wq_brain_list_alphas`、`wq_brain_check_alphas`、`wq_brain_finalize_submissions`。
 参数与返回字段见 [MCP_GUIDE.md](MCP_GUIDE.md)。
 
+**研究记忆前置检查（当前手工）**：在开跑前读
+`G:/ptrade/tools/QuantGPT/reports/knowledge/INDEX.md`，把相关 rules/findings/failures 写进 `00_environment.md` 的 `knowledge_loaded`；结束写回条目并更新索引，报告写 `knowledge_written`。当前 18 个工具里没有 `knowledge_search` / `knowledge_add`，不要调用不存在的工具；工具化计划见 `G:/ptrade/reports/计划_研究记忆与双模型评审_v1.md`。
+
 然后交给 Agent：
 
 ```text
-在沪深300上做一轮因子研究：先用 score_factor 初筛候选，再用 run_batch 跑候选批（保持 async_report 默认），
-最后给我 A/B 评级因子和报告链接。
+在沪深300上做一轮因子研究：先读 knowledge/INDEX.md 并记录 knowledge_loaded；
+先用 score_factor 初筛候选，再用 run_batch 跑候选批（保持 async_report 默认），
+最后给我 A/B 评级因子、报告链接，以及本轮 knowledge_written。
 ```
 
 ## 4. Expression 模式（不需要 LLM）
@@ -152,11 +156,11 @@ WQ_BRAIN_EMAIL=«redacted:...»
 WQ_BRAIN_PASSWORD=«redacted:...»
 ```
 
-改完 `.env` 重启服务。未配置时相关工具直接返回错误信封（`details.reason="wq_not_configured"`），不影响本地研究。
+DeepSeek 只是**第二模型评审**的凭据，不会自动让 QuantGPT 变成双模型：还需要在 Hermes 注册 `deepseek` MCP（`scripts/mcp_deepseek.py`）。未注册时研究照常跑，但报告必须写 `single_model=true` / `cross_review.status=unavailable`，不得声称“双模型一致”。WQ BRAIN 未配置时相关工具返回错误信封（`details.reason="wq_not_configured"`），不影响本地研究。改完 `.env` 重启服务。
 
 ## What's Next
 
-- [MCP_GUIDE.md](MCP_GUIDE.md) — 16 工具参数、`run_batch`、报告三态、错误码
+- [MCP_GUIDE.md](MCP_GUIDE.md) — 18 工具参数、`run_batch`、报告三态、错误码
 - [API_DOC.md](API_DOC.md) — REST 面、PIT 目录、评价口径、数据健康与每日同步
 - [FACTOR_MINING.md](FACTOR_MINING.md) — 六阶段自治研究循环与工具选择约束
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 系统结构

@@ -66,7 +66,7 @@ LLM Agent (Claude Code / Claude Desktop / Codex CLI)
     │   ├── 三源数据 (stockdb 镜像 / 星耀 / baostock 备用) + 每日 18:00 同步编排
     │   └── 统一错误语义 (error_code + retryable) 与报告三态
     │
-    └── Knowledge Base             ← 跨会话知识积累（由 Agent 按 FACTOR_MINING 读写）
+    └── Knowledge Base             ← 跨会话知识资产（canonical: reports/knowledge/）
         ├── rules/    (已验证规则)
         ├── findings/ (经验发现)
         └── failures/ (已证伪路径)
@@ -89,6 +89,7 @@ QuantGPT 的模式是：**人类定义目标 → Agent 自治研究 → 人类�
 | 批量研究 | MCP `run_batch`：逐条预检、逐条错误、瞬态重试、断点续跑、默认异步报告 |
 | 数据 | 三源（stockdb 镜像为权威源、星耀取基本面/成分、baostock 备用）；每日 18:00 同步编排 + 数据健康端点 |
 | 评价口径 | EvalProfile 档案（sha256 指纹）；任务提交时冻结快照，评分可追溯到同一把尺 |
+| 评分/报告口径 | **Top 组多头（long-only）**为主；`strategy_sharpe` 用于评分，多空 `long_short_sharpe` 仅作诊断；成本按多空两腿分别扣除，不把空头成本加回 |
 | 时点基本面 | PIT 面板 32 个指标（4 类，目录 36 项含 4 个日频派生），`ANN_DATE+1` 生效，缺失保留 NaN；目录见 `GET /api/v1/pit/catalog` |
 | 验证 | 5 维评分 + 4 项反过拟合检验 + Walk-Forward 滚动验证 + 三维回撤口径 |
 | WQ BRAIN | **可选**外部通路（需要自备账号）；本仓库的历史运行截图见 `example_factor/` |
@@ -140,9 +141,10 @@ QuantGPT 产出的因子先经过本地多维评分 + 反过拟合验证，高�
 
 > **This is QuantGPT's defining capability.**
 >
-> Agent 读知识库、设计假设、批量实验、分析结果、积累知识、自我迭代，每个结论经过双模型交叉验证。
+> Agent 读知识库（当前手工，工具待实现）、设计假设、批量实验、分析结果、积累知识、自我迭代。
+> 可执行结论在配置 DeepSeek 后做交叉评审；**未配置时是单模型 + 统计否证，必须明确标注，不得声称“双模型一致”**。
 >
-> 边界说明：**这一层是 Agent 的研究方法论，不是产品代码强制执行的流程。** 产品提供工具、校验与可复现口径（评分、评价口径档案、错误语义）；研究纪律、双模型评审、知识沉淀由 Agent 按 [FACTOR_MINING.md](docs/FACTOR_MINING.md) 的 6 阶段循环执行（双模型评审需要另外配置第二个模型）。
+> 边界说明：**这一层是 Agent 的研究方法论，不是产品代码强制执行的流程。** 产品提供工具、校验与可复现口径（评分、评价口径档案、错误语义）；研究纪律、交叉评审、知识沉淀由 Agent 按 [FACTOR_MINING.md](docs/FACTOR_MINING.md) 的 6 阶段循环执行（双模型评审需要另外配置第二个模型）。当前知识库已有 15 条条目（7 findings + 5 failures + 3 rules），但尚无 `knowledge_search` / `knowledge_add` MCP 工具，写入靠手工并需在报告中留证。
 
 ### Research Cycle
 
@@ -193,29 +195,27 @@ QuantGPT 产出的因子先经过本地多维评分 + 反过拟合验证，高�
 <tr>
 <td width="50%">
 
-**Dual-LLM Cross-Review**
+**Dual-LLM Cross-Review（设计机制，需先配置）**
 
-每个结论性判断（采用/不采用/关闭方向）必须经过第二个 LLM 独立评审。把事实数据和第一个模型的推理链一起发给 DeepSeek Reasoner，要求独立评估推理是否合理、是否有遗漏角度。
+目标：每个可执行结论（采用/不采用/关闭方向）由第二个 LLM 独立评审。把事实数据、指标和第一个模型的推理链一起发给 DeepSeek Reasoner，要求评估推理是否合理、是否有遗漏角度；分歧时采用更保守结论。
 
-共识 → 直接输出。分歧 → 呈现双方证据，采用更保守结论。
-
-这解决了单模型因子研究的核心问题：**confirmation bias**。
+前提：Hermes 必须注册 `deepseek` MCP（`scripts/mcp_deepseek.py`）。**当前默认未注册**，因此实际运行是单模型；报告必须写 `single_model=true` / `cross_review.status=unavailable`，不得声称“双模型一致”。
 
 </td>
 <td width="50%">
 
-**Persistent Knowledge Base**
+**Persistent Knowledge Base（目录已存在，工具待实现）**
 
 ```
-research_notes/knowledge/
+G:/ptrade/tools/QuantGPT/reports/knowledge/
 ├── rules/       ← 已验证的稳定规则（必须遵守）
 ├── findings/    ← 经验发现（参考）
 └── failures/    ← 已证伪路径（禁止重复）
 ```
 
-知识库跨会话积累。第 10 次研究会话可以直接利用前 9 次的所有发现，避免重复实验，遵守已验证规则，绕开已证伪路径。
+目标：跨会话积累，下一次研究直接复用已有发现、规则和失败路径。
 
-这不是 chat history——是**结构化的研究资产**。
+现状：目录已有 **15 条条目**（7 findings + 5 failures + 3 rules），但当前 18 个 MCP 工具**没有** `knowledge_search` / `knowledge_add`；Agent 必须手工读 `INDEX.md`、写条目并更新索引，在报告中留下 `knowledge_loaded` / `knowledge_written`。工具化计划见 [研究记忆与双模型评审计划](../../reports/计划_研究记忆与双模型评审_v1.md)。
 
 </td>
 </tr>
@@ -247,10 +247,15 @@ HTTP 面等价脚本：`scripts/factor_miner.py::batch_evaluate(server, expressi
 - 失败实验同样记录原因
 - 表达式 > 4 层嵌套需额外论证
 - 简单清晰 > 复杂精巧
+- 每轮结束写回知识库；无新增也要记录原因
 
 </td>
 </tr>
 </table>
+
+> **实现状态（2026-12-07）**：18 个 MCP 工具可用；`knowledge_search` / `knowledge_add` 与报告闸门尚未实现；
+> `deepseek` MCP 未注册。当前“知识库/双模型”是**流程约定**，不是系统自动能力；不要把它描述成已自动执行。
+> 完整设计与验收见 [计划文档](../../reports/计划_研究记忆与双模型评审_v1.md)。
 
 > **上面 Validated Results 中的因子就是这个流程的产出。** 多轮迭代产出。完整方法论见 [Factor Mining Guide](docs/FACTOR_MINING.md)。
 
@@ -266,7 +271,7 @@ HTTP 面等价脚本：`scripts/factor_miner.py::batch_evaluate(server, expressi
 │  Agent      │  ┌──────────────────────┐   │   Data Layer          │
 │  Interface  │  │  Expression Parser   │   │  ┌─────────────────┐  │
 │             │  │  76 operators        │   │  │ stockdb mirror   │  │
-│ MCP 16 tools│  │  local + wq modes    │   │  │ xingyao HTTP     │  │
+│ MCP 18 tools│  │  local + wq modes    │   │  │ xingyao HTTP     │  │
 │ REST API    │  └──────────┬───────────┘   │  │ baostock (bak)   │  │
 │ Web UI      │  ┌──────────▼───────────┐   │  │ read-only mirror │  │
 │ (monitor)   │  │  Backtest Engine     │   │  └─────────────────┘  │
@@ -300,7 +305,7 @@ HTTP 面等价脚本：`scripts/factor_miner.py::batch_evaluate(server, expressi
 | AI/LLM (optional) | Any OpenAI-compatible endpoint（常用 DeepSeek；密钥不写在仓库里） |
 | Market Data | stockdb 本地 parquet 镜像（权威源）+ 星耀 xingyao-test HTTP + baostock 备用 → 每日 18:00 同步编排 |
 | Frontend | React 18 + TypeScript + Tailwind CSS 4 (monitoring dashboard) |
-| MCP | FastMCP (stdio / SSE / streamable-http) — 16 tools |
+| MCP | FastMCP (stdio / SSE / streamable-http) — 18 tools |
 | Report | QuantStats HTML（同步 / 后台生成 / 明确跳过三态） |
 
 ---
@@ -378,8 +383,8 @@ TrajectoryAnalyzer → MetaEvolutionSelector → Strategy Execution
 |:-----------|:------:|:------:|:------:|:------:|
 | Research mode | Human writes code | Human writes code | Human prompts, tool executes | **Agent autonomously researches** |
 | Factor discovery | Manual | Manual | One-shot LLM | **Multi-round evolution + knowledge base** |
-| Anti-bias | Researcher judgment | None | None | **双模型交叉评审（Agent 侧方法论，需另配一个模型）+ 强制研究纪律** |
-| Knowledge accumulation | Personal notes | None | Lost between sessions | **Structured KB across sessions（Agent 按 FACTOR_MINING 读写 research_notes/）** |
+| Anti-bias | Researcher judgment | None | None | **交叉评审（Agent 侧方法论；需配 DeepSeek，未配则单模型 + 统计否证）+ 研究纪律** |
+| Knowledge accumulation | Personal notes | None | Lost between sessions | **Structured KB（15 条条目；当前手工读写，工具待实现）** |
 | Anti-overfit | -- | -- | -- | **4 statistical tests + walk-forward** |
 | Reproducible grading | -- | -- | -- | **EvalProfile 档案 + sha256 指纹（任务提交时冻结）** |
 | WQ BRAIN (optional) | -- | -- | -- | Operator-aligned + direct submission（自备账号） |
@@ -540,7 +545,7 @@ quantgpt/
 │   ├── fundamental_data.py / fundamentals_xingyao.py / fundamental_history.py  # 基本面口径与缓存
 │   ├── eval_profile.py          # 评价口径档案（评分/反过拟合/报告指标/基准配对）+ sha256 指纹
 │   ├── api_server.py            # FastAPI REST API + SSE + 排程
-│   ├── mcp_server.py            # FastMCP server（16 tools — Agent 工具箱真源）
+│   ├── mcp_server.py            # FastMCP server（18 tools — Agent 工具箱真源）
 │   ├── mcp_errors.py            # 统一错误信封（error_code / retryable / stage）
 │   ├── iteration.py             # 3-phase evolutionary iteration
 │   ├── mutation_engine.py       # 8 directed mutation strategies

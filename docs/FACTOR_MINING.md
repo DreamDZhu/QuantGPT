@@ -8,6 +8,8 @@ AI-driven autonomous factor research loop: read notes → design factors → bac
 
 QuantGPT includes a systematic factor mining framework that combines LLM-based factor design with rigorous statistical validation. The process is structured into 6 phases, with built-in research discipline and cross-review mechanisms.
 
+> **实现状态（2026-12-07）**：本文描述目标流程。当前 18 个 MCP 工具中**没有** `knowledge_search` / `knowledge_add`，也**没有**评审工具；知识库与双模型评审目前是**流程约定**。工具上线前，Agent 必须手工读写 canonical 知识库并留证；`deepseek` MCP 未配置时，只能写“单模型 + 统计否证”，不得声称双模型。工具化设计见 `G:/ptrade/reports/计划_研究记忆与双模型评审_v1.md`。
+
 **Batch research has one integrated surface: the MCP tool `run_batch`** (see [Tool Selection](#tool-selection工具选择) and [MCP_GUIDE.md](MCP_GUIDE.md)).
 [`scripts/factor_miner.py`](../scripts/factor_miner.py) is a stateless helper library that drives the HTTP face instead (submit + poll + parse); it is useful for scripts and CI, but anything a research round needs — per-item preflight, ledger resume, async reports, error codes — `run_batch` already does.
 
@@ -28,9 +30,10 @@ Three MCP tools cover the backtest step. They share the same metric pipeline, bu
 Hard rules:
 
 1. **`score_factor` is screening only.** It never renders a report (`report_status` is always `"skipped"`, there is no `report_url`) and its task result is flagged `score_only=true`. The research dashboard shows a "仅评分 / score-only" badge on those tasks so a screening run is never mistaken for a finished backtest.
-2. **Candidate and final batches must produce reports**: run `run_batch(plan_json=...)` with `async_report=true` (the default — do not pass `async_report=false`), or `run_backtest` for a single factor. Phase 3 analysis, the report viewer and anything a human has to review all read `result.report_url`; a batch without it cannot be reviewed.
-3. **Never set `async_report=false` for a batch that needs reports.** That is the only setting that turns a batch's reports off (`report_status="skipped"`) and it is a deliberate speed trade-off for throwaway runs — the metrics and scores are still complete, but there is nothing to read.
-4. Report state is exactly three-valued for `run_batch`: `include_report=true` → synchronous (`ready` at delivery); `async_report=true` (default) → `generating` at delivery, then `ready` in the task record (or `failed`, which never changes the task status); `async_report=false` → `skipped`. Field semantics and the full return schema are in [MCP_GUIDE.md](./MCP_GUIDE.md).
+2. **Strategy/report/metrics use Top 组多头（long-only）**; `long_short_sharpe` is diagnostic only and must not be presented as the strategy return. The score's `strategy_sharpe` field is the Top-group Sharpe; old tasks without it fall back to `long_short_sharpe` for historical comparability.
+3. **Candidate and final batches must produce reports**: run `run_batch(plan_json=...)` with `async_report=true` (the default — do not pass `async_report=false`), or `run_backtest` for a single factor. Phase 3 analysis, the report viewer and anything a human has to review all read `result.report_url`; a batch without it cannot be reviewed.
+4. **Never set `async_report=false` for a batch that needs reports.** That is the only setting that turns a batch's reports off (`report_status="skipped"`) and it is a deliberate speed trade-off for throwaway runs — the metrics and scores are still complete, but there is nothing to read.
+5. Report state is exactly three-valued for `run_batch`: `include_report=true` → synchronous (`ready` at delivery); `async_report=true` (default) → `generating` at delivery, then `ready` in the task record (or `failed`, which never changes the task status); `async_report=false` → `skipped`. Field semantics and the full return schema are in [MCP_GUIDE.md](./MCP_GUIDE.md).
 
 ### When To Call `evolve_factors`（何时调用 `evolve_factors`）
 
@@ -68,7 +71,10 @@ Budget discipline — the tool enforces the ceilings, you choose them:
 2. Check which evaluation profile is active: `GET /api/v1/eval-profiles` (`active_fingerprint`). Scores are only comparable within the same fingerprint — a new profile is a new measuring stick
 3. Load the target research notebook (e.g., `research_notes/archive/factor-mine-reversal.md`)
 4. Review: current baseline (expression + metrics), key findings, completed experiments (avoid repeats), next directions
-5. Load the knowledge base (`research_notes/knowledge/INDEX.md`): rules (must follow), findings (reference), failures (do not repeat)
+5. **Load the knowledge base** at the canonical path:
+   `G:/ptrade/tools/QuantGPT/reports/knowledge/INDEX.md`
+   Then read `rules/` (must follow), `findings/` (reference), `failures/` (do not repeat) entries relevant to this universe/window/direction. Write the loaded file list and one-line constraints into `00_environment.md` under `knowledge_loaded`. If nothing is relevant, write `knowledge_loaded: none (searched: ...)`.
+   **Current limitation**: there is no `knowledge_search` MCP tool yet (18 tools); read the files directly until the planned 20-tool version lands.
 6. Identify starting point: first uncompleted direction
 
 ### Phase 1: Factor Design
@@ -76,6 +82,7 @@ Budget discipline — the tool enforces the ceilings, you choose them:
 Design 1–3 factor expressions based on research context and knowledge base:
 
 - **State hypothesis** (one sentence)
+- **Check duplicates first**: search the canonical knowledge base and prior research for the same expression, same family, and same universe/window. Do not re-run a settled experiment; if you must re-test, record “why re-test + what differs”.
 - **Use valid operators** — the parser dispatches **76 operator names** (46 computable locally + 30 WQ-only), plus 14 Alpha101-compatible aliases: see [Operator Reference](#operator-reference)
 - **Method constraints** (research discipline, not parser limits): keep expressions short and shallow. The parser's hard limits are larger — window `N ≤ 500`, nesting depth ≤ 100, expression length ≤ 1000 — but a factor that needs those is already too complex to reason about.
 - **Design principles**:
@@ -135,7 +142,7 @@ results = batch_evaluate(
 
 ### Phase 3: Four-Step Analysis
 
-**Every conclusion must pass all four steps — no exceptions.**
+**Every conclusion must record all four steps. Step 3 has an explicit “unavailable” state — it is never skipped silently.**
 
 **Step 1 — Fact Collection**: Extract metrics, compare against baseline, no conclusions yet.
 
@@ -150,9 +157,11 @@ results = batch_evaluate(
 
 **Step 2 — Independent Judgment**: Form conclusions based on facts. Was the hypothesis validated? If fitness is low, diagnose: is Sharpe insufficient, returns too low, or turnover too high?
 
-**Step 3 — Cross-Review**: Submit facts + judgment to a second LLM (DeepSeek Reasoner) for independent assessment. This is mandatory for any conclusion that includes actionable words: adopt, reject, recommend, next step, kill direction.
+**Step 3 — Cross-Review (only when configured)**: If the `deepseek` MCP is registered and callable, submit facts + judgment + metrics to DeepSeek Reasoner for independent assessment. Do this for conclusions containing actionable words: adopt, reject, recommend, next step, kill direction. Save the result to `<run_dir>/cross_review.json` with `reviewer`, `status`, `verdict`, `issues`, `conservative_conclusion`, `timestamp`.
 
-**Step 4 — Consensus**: If both agree → output consensus conclusion. If they disagree → present both positions with evidence, adopt the more conservative conclusion.
+If `deepseek` is not configured, times out, or errors: **do not claim a dual-LLM review**. Write `single_model=true` and `cross_review.status=unavailable`, and rely on statistical falsification (sub-windows, cross-universe, anti-overfit, rolling validation). A missing second model does not block the run, but it lowers the confidence label.
+
+**Step 4 — Consensus**: If both agree → output consensus conclusion. If they disagree → present both positions with evidence, adopt the more conservative conclusion. If review is unavailable → present the single-model conclusion explicitly, with the statistical checks that support or weaken it.
 
 ### Phase 4: Update Research Notes
 
@@ -160,10 +169,17 @@ results = batch_evaluate(
 2. Update baseline if a new best is found
 3. Update key findings if cross-experiment insights emerge
 4. Mark completed directions (strikethrough)
-5. Update knowledge base for cross-session insights:
-   - Stable rules → `knowledge/rules/`
-   - Empirical findings → `knowledge/findings/`
-   - Disproven paths → `knowledge/failures/`
+5. **Write back to the canonical knowledge base**:
+   `G:/ptrade/tools/QuantGPT/reports/knowledge/`
+   - Stable rules → `rules/`
+   - Empirical findings → `findings/`
+   - Disproven paths → `failures/`
+   - Update `INDEX.md` (file / status / one-line conclusion)
+   - Entry must include: date, kind, universe, window, EvalProfile fingerprint, expressions, task IDs / report URLs, facts, conclusion, limitations, status (`active` / `superseded`)
+   - No new conclusion is still a result: write one entry explaining “no new entry + reason”
+   - Do not overwrite old conclusions; mark them `superseded` and keep the correction chain
+
+   **Current limitation**: no `knowledge_add` MCP tool yet; write files manually and record `knowledge_written` in `报告.md`. The planned 20-tool version will make this a tool call with the same schema.
 
 ### Phase 5: Continue or Stop
 
@@ -182,16 +198,25 @@ a task id you remember.
 
 Output all A/B-rated factors, key findings, new knowledge base entries, and suggested future directions.
 
+The report must contain two explicit blocks:
+
+- `knowledge_loaded`: files/IDs read in Phase 0 + the rules/failures that constrained the design;
+- `knowledge_written`: new/updated files + `INDEX.md` status. If no entry was added, write “no new entry + reason”.
+
+A run without both blocks is `incomplete` — it must not be reported as finished.
+
 ---
 
 ## Research Discipline
 
 1. **Control variables**: change only one dimension per experiment
-2. **No repeated experiments**: check notes and knowledge base first
+2. **No repeated experiments**: search the canonical knowledge base and prior notes first; record the search scope
 3. **Label uncertainty**: mark analysis conclusions as "hypothesis, data-driven"
 4. **Record failures**: failed experiments are equally valuable — document why
 5. **Simplicity over complexity**: a clean expression beats 6-layer nesting
-6. **Knowledge base is an asset**: every meaningful finding should be persisted
+6. **Knowledge base is an asset**: every meaningful finding should be persisted; “no new finding” is also recorded
+7. **Traceability**: every actionable conclusion needs a task ID or report URL; no memory-only claims
+8. **Honest review status**: `single_model` unless a second model actually reviewed it; never fabricate consensus
 
 ---
 
@@ -287,7 +312,7 @@ Fitness = Sharpe × sqrt(|Returns| / max(Turnover, 0.125))
 |------|---------|
 | `scripts/factor_miner.py` | Submission/polling/parsing utility library |
 | `research_notes/TEMPLATE.md` | Research notebook template |
-| `research_notes/knowledge/` | Cross-session knowledge base (rules, findings, failures) |
+| `G:/ptrade/tools/QuantGPT/reports/knowledge/` | Canonical cross-session knowledge base (`rules/`, `findings/`, `failures/`, `INDEX.md`) |
 | `research_notes/archive/*.md` | Per-direction research notebooks |
 
 ---

@@ -135,6 +135,23 @@ HTTP 服务已在跑时，也可以挂到已运行的进程上：`/mcp`（stream
 `python -m quantgpt --transport streamable-http --port 8003`。两种形态暴露同一套 **18 个工具**（12 本地 + 6 WQ BRAIN），
 清单与参数见 [MCP_GUIDE.md](MCP_GUIDE.md)。
 
+### 可选：第二模型评审（DeepSeek）
+
+18 个 QuantGPT 工具不含评审工具；第二模型由独立 MCP 服务提供：
+
+```yaml
+mcp_servers:
+  deepseek:
+    command: "G:/ptrade/tools/QuantGPT/.venv/Scripts/python.exe"
+    args: ["G:/ptrade/tools/QuantGPT/scripts/mcp_deepseek.py"]
+    env:
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY}"
+```
+
+未注册或 key 不可用时，研究仍可运行，但报告必须写 `single_model=true` / `cross_review.status=unavailable`，不得声称“双模型一致”。
+
+知识库 canonical 路径：`G:/ptrade/tools/QuantGPT/reports/knowledge/`。当前版本没有 `knowledge_search` / `knowledge_add` 工具，Agent 手工读写并在报告中留 `knowledge_loaded` / `knowledge_written`；工具化计划见 `G:/ptrade/reports/计划_研究记忆与双模型评审_v1.md`。
+
 ---
 
 ## 5. 数据预热与每日同步（可选）

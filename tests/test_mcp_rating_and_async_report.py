@@ -223,9 +223,11 @@ def test_execute_backtest_core_returns_private_inputs_and_renders_into_user_repo
         "trade_date": pd.to_datetime(["2023-01-03", "2023-01-04", "2023-01-05"]),
     })
     ls = pd.Series([0.01, 0.02, -0.01], index=pd.bdate_range("2023-01-03", periods=3))
+    strategy = pd.Series([0.02, 0.03, -0.02], index=pd.bdate_range("2023-01-03", periods=3))
     fake_backtest_result = {
-        "ls_returns": ls, "ls_series": ls, "benchmark_nav": None,
-        "long_short_sharpe": 0.5, "monotonicity_score": 0.5, "spread": 0.01, "group_returns": {},
+        "strategy_returns": strategy, "ls_returns": ls, "ls_series": ls, "benchmark_nav": None,
+        "long_short_sharpe": 0.5, "top_group_sharpe": 0.9,
+        "monotonicity_score": 0.5, "spread": 0.01, "group_returns": {},
     }
     captured: dict = {}
 
@@ -237,7 +239,8 @@ def test_execute_backtest_core_returns_private_inputs_and_renders_into_user_repo
         def submit_cpu_work(self, fn, *args, **kwargs):
             return FakeFuture()
 
-    def fake_generate_report(ls_returns, **kwargs):
+    def fake_generate_report(returns, **kwargs):
+        captured["returns"] = returns
         captured["generate_report_kwargs"] = kwargs
         path = tmp_path / "backtest_report_sync.html"
         path.write_text("<html></html>", encoding="utf-8")
@@ -257,8 +260,10 @@ def test_execute_backtest_core_returns_private_inputs_and_renders_into_user_repo
     ))
 
     report_inputs = core["_report_inputs"]
+    assert report_inputs["strategy_returns"] is strategy
     assert report_inputs["ls_returns"] is not None
     assert report_inputs["ls_series"] is not None
+    assert captured["returns"] is strategy, "MCP 报告必须用 Top 组多头序列，不能再用多空序列"
     assert "benchmark_returns" in report_inputs and "benchmark_nav" in report_inputs
     # 同步报告的落盘目录必须是 /api/v1/reports/ 服务的那个目录，否则 URL 取不到文件
     assert captured["generate_report_kwargs"]["output_dir"] == str(tmp_path)

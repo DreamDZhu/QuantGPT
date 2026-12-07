@@ -573,6 +573,8 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
         scoring = compute_factor_score(
             backtest_summary={
                 "long_short_sharpe": result["long_short_sharpe"],
+                "top_group_sharpe": result.get("top_group_sharpe", 0),
+                "strategy_sharpe": result.get("top_group_sharpe", 0),
                 "monotonicity_score": result["monotonicity_score"],
                 "spread": result["spread"],
                 "ic_mean": result.get("ic_mean", 0),
@@ -617,6 +619,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 "long_short_sharpe": result["long_short_sharpe"],
                 "long_short_annual": result.get("long_short_annual", 0),
                 "top_group_sharpe": result.get("top_group_sharpe", 0),
+                "strategy_sharpe": result.get("top_group_sharpe", 0),
                 "monotonicity_score": result["monotonicity_score"],
                 "spread": result["spread"],
                 "group_returns": result["group_returns"],

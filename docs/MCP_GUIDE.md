@@ -153,8 +153,8 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 | `list_operators` | 返回全部因子表达式算子及用法（解析器模块文档原文） |
 | `list_universes` | 返回可用股票池、基准指数与基准配对口径（`benchmark_policy`） |
 | `validate_expression` | 验证表达式语法，`mode="local"`（默认）或 `mode="wq"`（放宽到 WQ 字段/算子） |
-| `run_backtest` | 完整回测 + **同步**渲染 QuantStats HTML（`report_status="ready"`、带 `report_url`，`score_only=false`） |
-| `score_factor` | 初筛评分 (0-100, A/B/C/D) + 完整 `metrics` / `backtest_summary`，**不渲染报告**（`report_status` 恒 `skipped`、结果带 `score_only=true`） |
+| `run_backtest` | 完整回测 + **同步**渲染 QuantStats HTML（**Top 组多头**策略序列；`report_status="ready"`、带 `report_url`，`score_only=false`） |
+| `score_factor` | 初筛评分 (0-100, A/B/C/D) + 完整 `metrics` / `backtest_summary`（评分按 **Top 组多头 Sharpe**），**不渲染报告**（`report_status` 恒 `skipped`、结果带 `score_only=true`） |
 | `run_batch` | 串行跑一批表达式：逐条预检、逐条错误、瞬态重试、**默认异步生成报告**（`async_report=true`）、可选 ledger / summary |
 | `diagnose_factor` | 输入 IC/IR/单调性/评分 → 判定失败模式，返回突变策略与定向 mutation prompt |
 | `iterate_factor` | 对已完成父任务跑一次三阶段进化迭代（Trajectory → Meta 选策略 → 突变/交叉）：`n_candidates`（1–10）个候选即时回测+评分+报告，返回 candidates（含 `strategy_used`/`report_status`）与 `trajectory_summary`（best/strategy_counts）；取数走 PIT，日期缺省 2014-01-01→最新；父任务不存在/未完成返回 `validation` + `details.reason=not_found/not_completed` |
@@ -176,6 +176,14 @@ MCP 同时挂载在 HTTP 服务上（`/mcp/` 和 `/mcp-sse/`），但需要先�
 
 > WQ BRAIN 是一条**可选的外部平台通路**：它不改变本地回测口径，也没有「保证提交通过审核」这类承诺。未配置账号时这些工具返回 `error_code="internal"` + `details.reason="wq_not_configured"`。
 > `ask_deepseek`（`scripts/mcp_deepseek.py`）是**另一个独立 MCP 服务**，用于第二模型交叉评审，不计入上面 18 个工具。
+
+### 研究记忆与交叉评审（当前状态）
+
+当前 18 个 MCP 工具**不包含** `knowledge_search` / `knowledge_add`，也**不包含**评审工具。这两项目前是**流程约定**，不是工具能力：
+
+- **知识库**：canonical 路径为 `G:/ptrade/tools/QuantGPT/reports/knowledge/`；已有 15 条条目（7 findings + 5 failures + 3 rules）。工具上线前，Agent 直接读 `INDEX.md`，手工写条目并更新索引，在报告中写 `knowledge_loaded` / `knowledge_written`。
+- **交叉评审**：需在 Hermes 注册 `deepseek` MCP 后调用 `ask_deepseek`；未注册时报告必须写 `single_model=true` / `cross_review.status=unavailable`，不得声称“双模型一致”。
+- **计划中的工具**：`knowledge_search`、`knowledge_add`，上线后工具总数 18 → 20；设计与验收见 `G:/ptrade/reports/计划_研究记忆与双模型评审_v1.md`。在此之前，不要把这两个名字当成本版本可调用的工具。
 
 ### 批量研究：`run_batch`
 
@@ -256,7 +264,7 @@ profile_version, score_only=false}`：
 |------|------|
 | `score` / `grade` / `component_scores` | 综合评分、评级（A/B/C/D）、五分量分数 |
 | `key_metrics` | IC / ICIR / 单调性 / Top 组夏普 / 换手 / Sharpe / 最大回撤的摘要视图 |
-| `backtest_summary` ★ | 完整回测摘要（字段名与 `run_backtest` 同源：`ic_mean`、`rank_ic_mean`、`ic_ir`、`long_short_sharpe`、`monotonicity_score`、`group_returns`、`turnover` …） |
+| `backtest_summary` ★ | 完整回测摘要（字段名与 `run_backtest` 同源：`ic_mean`、`rank_ic_mean`、`ic_ir`、`strategy_sharpe`、`long_short_sharpe`、`monotonicity_score`、`group_returns`、`turnover` …）。`strategy_sharpe` = Top 组多头 Sharpe，是评分与报告的主口径；`long_short_sharpe` 仅作多空诊断 |
 | `metrics` ★ | QuantStats 指标（`compute_report_metrics` 的原始输出，与 `run_backtest` 同一份） |
 | `scoring` ★ | 完整评分对象（`score` / `grade` / `component_scores`），任务列表的「评分」列与 `min_score` 过滤读它 |
 | `interpretation.rating` | 评级（界面与列表过滤读的就是这个字段） |

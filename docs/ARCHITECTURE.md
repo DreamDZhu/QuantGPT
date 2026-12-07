@@ -194,6 +194,16 @@ T40 在同一层补了两件事：
 - Alpha Tracker：已提交 alpha 记录 + 自相关预筛
 - 批量参数扫描：region × delay × universe × neutralization 网格
 
+### Research Memory & Cross-Review (workflow layer)
+
+This layer is **not** part of the 18 MCP tools yet; it is the research workflow that turns isolated runs into cumulative work.
+
+- **Canonical knowledge base**: `G:/ptrade/tools/QuantGPT/reports/knowledge/`
+  (`INDEX.md`, `rules/`, `findings/`, `failures/`). It currently holds 15 entries (7 findings + 5 failures + 3 rules); the 12-07 14:53 run manually added 4, but its `00_environment.md` has no `knowledge_loaded` and its report has no `knowledge_written` block — write-back happened, but read/gate did not.
+- **Current protocol**: Phase 0 reads the index and records `knowledge_loaded`; Phase 6 writes an entry (or a “no new finding” entry) and updates `INDEX.md`, recording `knowledge_written`. There is no `knowledge_search` / `knowledge_add` MCP tool in the 18-tool build, so these are manual file operations.
+- **Planned tools**: `knowledge_search` and `knowledge_add`, taking the tool count from 18 to 20; with a report validator (`validate_run.py --strict`) that marks a run `incomplete` when either knowledge block is missing. Design: `G:/ptrade/reports/计划_研究记忆与双模型评审_v1.md`.
+- **Cross-review**: `ask_deepseek` (`scripts/mcp_deepseek.py`) is a separate MCP server. It is not registered by default; without it, conclusions are `single_model` and must be backed by statistical falsification, never described as dual-LLM consensus.
+
 ## 6. Database
 
 SQLAlchemy 2.0 async ORM，支持 SQLite（默认，`DATABASE_URL` 为空时用 `sqlite+aiosqlite:///./quantgpt.db`）和 PostgreSQL。

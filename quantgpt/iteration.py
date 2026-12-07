@@ -73,7 +73,13 @@ def compute_factor_score(
 
     ic_win_rate = backtest_summary.get("ic_win_rate", 0.5)
     ic_wr_sub = min(max(ic_win_rate - _IC_WIN_RATE_BASE, 0) / anchors.ic_win_rate_excess, 1.0) * 100
-    ls_sharpe = backtest_summary.get("long_short_sharpe", 0.0)
+    # 评分主口径：Top 组多头（可投资策略）。旧任务/旧测试没有 strategy_sharpe 时
+    # 回退 long_short_sharpe，保持历史可比；新任务由 _backtest_summary_from_result
+    # / routes/backtest_tasks.py / iteration.py 统一写入 strategy_sharpe。
+    strategy_sharpe = backtest_summary.get("strategy_sharpe")
+    if strategy_sharpe is None:
+        strategy_sharpe = backtest_summary.get("long_short_sharpe", 0.0)
+    ls_sharpe = strategy_sharpe
     ls_consistency_sub = min(abs(ls_sharpe) / anchors.ls_consistency, 1.0) * 100
     stability_score = ic_wr_sub * _STABILITY_MIX[0] + ls_consistency_sub * _STABILITY_MIX[1]
 
@@ -281,6 +287,7 @@ def _evaluate_candidate(
         "ic_win_rate": result.get("ic_win_rate", 0),
         "long_short_annual": result.get("long_short_annual", 0),
         "top_group_sharpe": result.get("top_group_sharpe", 0),
+        "strategy_sharpe": result.get("top_group_sharpe", 0),
         "group_returns": result["group_returns"],
         "turnover": result.get("turnover", 0),
         "wq_fitness": result.get("wq_fitness", 0),

@@ -307,6 +307,7 @@ pending → iterating → iteration_completed / failed
       "long_short_sharpe": 0.35,
       "long_short_annual": 0.043,
       "top_group_sharpe": 0.48,
+      "strategy_sharpe": 0.48,
       "monotonicity_score": 0.8,
       "spread": 0.00082,
       "ic_mean": 0.032,
@@ -734,6 +735,8 @@ curl http://localhost:8003/api/v1/reports/backtest_report_20260321_a1b2c3d4e5f6.
 ## MCP Tools
 
 QuantGPT 提供 MCP (Model Context Protocol) 服务，`quantgpt/mcp_server.py` 注册 **18 个工具**。完整参数、返回字段、错误语义、批次与多轮进化用法见 [MCP_GUIDE.md](MCP_GUIDE.md)。
+
+> **研究记忆/评审当前不在 18 工具内**：`knowledge_search` / `knowledge_add` 是计划中的工具（目标 20 个），尚未实现；`ask_deepseek` 是独立 MCP 服务。当前知识库靠手工读写，研究报告必须写 `knowledge_loaded` / `knowledge_written`；未配置 DeepSeek 时只能标 `single_model`。设计与验收见 `G:/ptrade/reports/计划_研究记忆与双模型评审_v1.md`。
 
 | 工具 | 说明 |
 |------|------|

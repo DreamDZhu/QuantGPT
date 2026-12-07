@@ -124,6 +124,10 @@ class TestRunFactorBacktest:
         strat_no_cost = result_no_cost["strategy_returns"].sum()
         strat_with_cost = result_with_cost["strategy_returns"].sum()
         assert strat_with_cost <= strat_no_cost + 1e-10
+        # 多空收益也必须随成本下降：空头腿成本不能因为 top-bottom 变成加回。
+        ls_no_cost = result_no_cost["ls_returns"].sum()
+        ls_with_cost = result_with_cost["ls_returns"].sum()
+        assert ls_with_cost <= ls_no_cost + 1e-10
 
     def test_precomputed_factor(self, market_df):
         factor_values = pd.Series(

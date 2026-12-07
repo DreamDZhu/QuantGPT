@@ -143,11 +143,16 @@ BACKTEST_TIMEOUT_SECONDS = 600
 
 
 def _backtest_summary_from_result(result: dict) -> dict:
-    """`backtest_summary` 的唯一构造处（字段名与旧 run_backtest 逐一对应）。"""
+    """`backtest_summary` 的唯一构造处（字段名与旧 run_backtest 逐一对应）。
+
+    `strategy_sharpe` 是**新口径**：Top 组多头（可投资策略）的 Sharpe；
+    `long_short_sharpe` 保留为多空因子诊断，不再用于默认评分。
+    """
     return {
         "long_short_sharpe": result.get("long_short_sharpe", 0),
         "long_short_annual": result.get("long_short_annual", 0),
         "top_group_sharpe": result.get("top_group_sharpe", 0),
+        "strategy_sharpe": result.get("top_group_sharpe", 0),
         "monotonicity_score": result.get("monotonicity_score", 0),
         "spread": result.get("spread", 0),
         "group_returns": result.get("group_returns", {}),
@@ -216,6 +221,10 @@ async def _execute_backtest_core(
         _run_backtest_in_process, market_df, expression, n_groups, holding_period, **submit_kwargs
     )
     result = await asyncio.to_thread(future.result, BACKTEST_TIMEOUT_SECONDS)
+    # 报告/指标主序列 = Top 组多头；测试桩或旧调用没有 strategy_returns 时回退多空序列。
+    strategy_returns = result.get("strategy_returns")
+    if strategy_returns is None:
+        strategy_returns = result.get("ls_returns")
 
     anti_overfit_result = None
     if run_anti_overfit:
@@ -236,7 +245,7 @@ async def _execute_backtest_core(
     if include_report:
         report_result = await asyncio.to_thread(
             generate_report,
-            result["ls_returns"],
+            strategy_returns,
             benchmark_returns=bm_returns,
             title=f"Factor: {expression}",
             ls_series=result.get("ls_series"),
@@ -249,7 +258,7 @@ async def _execute_backtest_core(
     else:
         metrics = await asyncio.to_thread(
             compute_report_metrics,
-            result["ls_returns"],
+            strategy_returns,
             benchmark_returns=bm_returns,
             ls_series=result.get("ls_series"),
             benchmark_nav=result.get("benchmark_nav"),
@@ -268,6 +277,9 @@ async def _execute_backtest_core(
         # 私有字段（下划线开头）：只在进程内给报告渲染用，**不进任务 JSON、不落库**；
         # 调用方持久化/序列化前用 `_public_core` 去掉它，`_schedule_mcp_report` 是唯一的读取方。
         "_report_inputs": {
+            # 报告/指标默认序列 = Top 组多头（与 HTTP、score_factor 同一口径）。
+            # ls_returns 保留给旧客户端和诊断，不再作为报告主序列。
+            "strategy_returns": strategy_returns,
             "ls_returns": result.get("ls_returns"),
             "benchmark_returns": bm_returns,
             "ls_series": result.get("ls_series"),
@@ -318,7 +330,7 @@ def _rating_payload(scoring: dict) -> dict:
 # MCP 侧的 HTML 报告（T35）：与 REST 的 _start_report_thread 同一语义，但不改 REST 那条路径
 # ---------------------------------------------------------------------------
 
-MCP_REPORT_TITLE_KIND = "long_short"          # MCP 报告渲染的是多空序列
+MCP_REPORT_TITLE_KIND = "top_group"          # MCP 报告渲染的是 Top 组多头（可投资策略）序列
 DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0        # 与 REST 同一默认值
 PRIVATE_CORE_FIELDS = ("_report_inputs",)     # 私有字段：pandas 对象，不进任务 JSON
 _MCP_USER_ID = str(_DEV_USER_ID)              # MCP 任务一律挂在本地 dev 用户下（mcp_task_helper）
@@ -414,12 +426,15 @@ async def _schedule_mcp_report(task_id: str, core: dict, lang: str | None = None
     user_id = str(task.get("user_id") or _MCP_USER_ID)
     result = dict(task.get("result") or {})
     report_inputs = dict((core.get("_report_inputs") or {}))
-    ls_returns = report_inputs.get("ls_returns")
+    # 报告主序列 = Top 组多头；旧调用没有 strategy_returns 时回退 ls_returns（兼容历史测试/旧任务）。
+    strategy_returns = report_inputs.get("strategy_returns")
+    if strategy_returns is None:
+        strategy_returns = report_inputs.get("ls_returns")
 
-    if ls_returns is None:
+    if strategy_returns is None:
         result["report_url"] = None
         result["report_status"] = "failed"
-        result["report_error"] = "报告渲染缺少输入（回测未返回多空收益序列）"
+        result["report_error"] = "报告渲染缺少输入（回测未返回策略收益序列）"
         task["result"] = result
         try:
             await persist_task_to_db_async(task_id, user_id, task)
@@ -449,7 +464,7 @@ async def _schedule_mcp_report(task_id: str, core: dict, lang: str | None = None
         def _render():
             try:
                 box["path"] = render_report_html(
-                    ls_returns,
+                    strategy_returns,
                     benchmark_returns=benchmark_returns,
                     title=title_text,
                     output_dir=str(render_dir),

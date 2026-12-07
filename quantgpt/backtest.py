@@ -231,6 +231,12 @@ def run_factor_backtest(
     actual_groups = sorted(daily_group_ret.columns)
 
     # 6a. Transaction cost deduction
+    # 记录**毛收益**，成本单独成表：多空组合的空头腿成本必须从多空收益里扣除，
+    # 不能先减到 bottom 组再 `top - bottom`（那会把空头成本加回去）。
+    gross_daily_group_ret = daily_group_ret.copy()
+    cost_series = pd.DataFrame(
+        0.0, index=daily_group_ret.index, columns=daily_group_ret.columns
+    )
     cost_adjusted = False
     total_cost_drag = 0.0
     if cost_rate > 0:
@@ -247,8 +253,9 @@ def run_factor_backtest(
                 future_dates = daily_group_ret.index[daily_group_ret.index > rebal_date]
                 if len(future_dates) > 0:
                     first_day = future_dates[0]
-                    daily_group_ret.loc[first_day, g] -= cost
+                    cost_series.loc[first_day, g] += cost
                     total_cost_drag += cost
+        daily_group_ret = gross_daily_group_ret - cost_series
         cost_adjusted = True
 
     top_g = actual_groups[-1]
@@ -265,7 +272,12 @@ def run_factor_backtest(
     strategy_series.index = pd.to_datetime(strategy_series.index)
 
     # Also compute long-short for metrics (informational only)
-    ls_series = daily_group_ret[top_g] - daily_group_ret[bot_g]
+    # 多头腿用净收益；空头腿的成本是**额外扣除**，不是从 bottom 的净收益里再减一次。
+    ls_series = (
+        daily_group_ret[top_g]
+        - gross_daily_group_ret[bot_g]
+        - cost_series[bot_g]
+    )
 
     # 8. Metrics
     annualize = np.sqrt(trading_days_per_year)
