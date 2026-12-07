@@ -276,3 +276,13 @@ class TestInvalidFilterParams422:
         })
         assert resp.status_code == 200, resp.text
         assert _ids(resp.json()) == {T_HI}
+
+async def test_global_ascending_sort_places_missing_last_before_pagination(client, seeded_db):
+    first = await _list(client, sort_by="ls_sharpe", sort_dir="asc", page=1, page_size=2)
+    second = await _list(client, sort_by="ls_sharpe", sort_dir="asc", page=2, page_size=2)
+    assert [t["task_id"] for t in first["tasks"]] == [T_LOW, T_MID]
+    assert [t["task_id"] for t in second["tasks"]] == [T_HI, T_FAIL]
+
+
+async def test_invalid_sort_column_is_rejected(client, seeded_db):
+    assert (await client.get("/api/v1/tasks", params={"sort_by": "unknown"})).status_code == 422

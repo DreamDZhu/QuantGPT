@@ -12,6 +12,7 @@ import uuid
 from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -72,6 +73,7 @@ from ..task_executor import WorkerCrashError, _run_backtest_in_process, _run_bac
 from ..task_filters import (
     apply_report_filters,
     attach_report_summary,
+    extract_report_summary,
     parse_report_filters,
 )
 from ..task_store import (
@@ -919,6 +921,9 @@ async def task_stats(
 async def list_tasks(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    sort_by: Literal["task_id", "instruction", "expression", "tag", "grade", "ls_sharpe", "ls_annual", "ic_mean",
+                     "ic_ir", "turnover", "max_drawdown", "score", "status", "duration", "created_at"] = "created_at",
+    sort_dir: Literal["asc", "desc"] = "desc",
     session_id: str | None = Query(None, description="按会话 ID 过滤"),
     task_type: str | None = Query(None, description="按任务类型过滤: backtest / iteration / composite"),
     status: str | None = Query(None, description="按状态过滤: completed / failed / pending"),
@@ -1017,21 +1022,33 @@ async def list_tasks(
             }
             merged.append(task_dict)
 
-    def _sort_key(t: dict) -> float:
-        ca = t.get("created_at")
-        if isinstance(ca, (int, float)):
-            return ca
-        if isinstance(ca, str):
-            try:
-                return datetime.fromisoformat(ca).timestamp()
-            except Exception:
-                return 0
-        return 0
+    def sort_value(task: dict):
+        params = task.get("params") or {}
+        result = task.get("result") or {}
+        if sort_by == "instruction":
+            value = params.get("research_instruction") or params.get("prompt") or (result.get("llm") or {}).get("prompt")
+        elif sort_by == "tag":
+            value = params.get("tag")
+        elif sort_by == "task_id":
+            value = task["task_id"]
+        elif sort_by == "duration":
+            value = task.get("duration_seconds")
+            if value is None and isinstance(task.get("completed_at"), (int, float)) and isinstance(task.get("created_at"), (int, float)):
+                value = task["completed_at"] - task["created_at"]
+        else:
+            value = extract_report_summary(task).get(sort_by)
+        if sort_by == "created_at" and isinstance(value, str):
+            return _ensure_utc(datetime.fromisoformat(value)).timestamp()
+        if sort_by == "grade":
+            return {"A": 4, "B": 3, "C": 2, "D": 1}.get(value)
+        if isinstance(value, str):
+            return value.strip().casefold() or None
+        return value
 
-    merged.sort(key=_sort_key, reverse=True)
-    # T12：报告过滤在分页之前作用于「内存 + 历史」合并后的全集，
-    # 所以 total / 页码与不带过滤时同一口径。
     merged = apply_report_filters(merged, report_filters)
+    ordered = sorted(((sort_value(t), t) for t in merged), key=lambda x: x[1]["task_id"])
+    present = sorted((pair for pair in ordered if pair[0] is not None), key=lambda x: x[0], reverse=sort_dir == "desc")
+    merged = [task for _, task in present] + [task for value, task in ordered if value is None]
     total = len(merged)
     merged = merged[offset:offset + page_size]
     listed = [attach_report_summary(sanitize_task_response(t)) for t in merged]

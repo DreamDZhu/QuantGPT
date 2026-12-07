@@ -52,6 +52,7 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   analysis_unavailable: { zh: "AI 分析未配置或已关闭", en: "Analysis is disabled or not configured" },
   analysis_missing: { zh: "未留档 AI 分析", en: "No archived analysis" },
   analysis_retry: { zh: "重试分析", en: "Retry analysis" },
+  task_columns: { zh: "列设置", en: "Columns" },
   col_prompt: { zh: "研究指令", en: "Prompt" },
   col_expression: { zh: "因子表达式", en: "Expression" },
   col_tag: { zh: "标签", en: "Tag" },

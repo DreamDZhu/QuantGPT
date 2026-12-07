@@ -10,7 +10,6 @@ import { ApiError, saveFactorFromTask } from "../api/factorLibrary";
 import {
   EMPTY_REPORT_FILTERS,
   activeFilterCount,
-  badRangeLabelKeys,
   formatNumber,
   formatPercent,
   reportFilterQuerySuffix,
@@ -33,7 +32,7 @@ interface Stats {
 type StatusFilter = "all" | "completed" | "failed" | "running";
 type RatingFilter = "all" | "A" | "B" | "C" | "D";
 
-// T12 第二行过滤器：区间(上下限) / 上限 / 下限。percent=true 表示界面按 % 问用户。
+// Report metrics use inclusive minimum or maximum filters.
 interface MetricFilterSpec {
   key: ReportFilterKey;
   labelKey: string;
@@ -44,13 +43,9 @@ interface MetricFilterSpec {
 
 const METRIC_FILTERS: MetricFilterSpec[] = [
   { key: "minLsSharpe", labelKey: "m_ls_sharpe", kind: "min", width: "w-[104px]" },
-  { key: "maxLsSharpe", labelKey: "m_ls_sharpe", kind: "max", width: "w-[104px]" },
   { key: "minLsAnnualPct", labelKey: "m_ls_annual", kind: "min", percent: true, width: "w-[104px]" },
-  { key: "maxLsAnnualPct", labelKey: "m_ls_annual", kind: "max", percent: true, width: "w-[104px]" },
   { key: "minIc", labelKey: "m_ic", kind: "min", width: "w-[104px]" },
-  { key: "maxIc", labelKey: "m_ic", kind: "max", width: "w-[104px]" },
   { key: "minIcIr", labelKey: "m_ic_ir", kind: "min", width: "w-[104px]" },
-  { key: "maxIcIr", labelKey: "m_ic_ir", kind: "max", width: "w-[104px]" },
   { key: "maxTurnoverPct", labelKey: "m_turnover", kind: "max", percent: true, width: "w-[112px]" },
   { key: "maxDrawdownPct", labelKey: "m_max_drawdown", kind: "max", percent: true, width: "w-[112px]" },
   { key: "minScore", labelKey: "m_score", kind: "min", width: "w-[104px]" },
@@ -108,6 +103,9 @@ export default function ResearchDashboard() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [ratingFilter, setRatingFilter] = useState<RatingFilter>("all");
   // T12：报告指标过滤（空输入 = 不限制；指标缺失的任务会被服务端排除，不会当成 0）
+  const [sort, setSort] = useState({ by: "created_at", direction: "desc" });
+  const [showId, setShowId] = useState(false);
+  const [showInstruction, setShowInstruction] = useState(false);
   const [reportFilters, setReportFilters] = useState<ReportFilterState>({ ...EMPTY_REPORT_FILTERS });
   const [matchTotal, setMatchTotal] = useState<number | null>(null);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
@@ -154,10 +152,8 @@ export default function ResearchDashboard() {
   }, []);
 
   const loadTasks = useCallback(async () => {
-    // 下限 > 上限的区间不发请求（服务端同样会 422），界面直接给提示
-    if (badRangeLabelKeys(reportFilters).length > 0) return;
     try {
-      let url = `/api/v1/tasks?page=${page}&page_size=${pageSize}`;
+      let url = `/api/v1/tasks?page=${page}&page_size=${pageSize}&sort_by=${sort.by}&sort_dir=${sort.direction}`;
       if (statusFilter !== "all") url += `&status=${statusFilter}`;
       if (ratingFilter !== "all") url += `&grade=${ratingFilter}`;
       url += reportFilterQuerySuffix(reportFilters);
@@ -168,7 +164,7 @@ export default function ResearchDashboard() {
         setMatchTotal(typeof data.total === "number" ? data.total : (data.tasks || []).length);
       }
     } catch { /* ignore */ }
-  }, [page, statusFilter, ratingFilter, reportFilters]);
+  }, [page, statusFilter, ratingFilter, reportFilters, sort]);
 
   useEffect(() => { loadStats(); }, [loadStats]);
   // 输入即生效（350ms 去抖：一次输入一串数字不要发一串请求）
@@ -219,7 +215,6 @@ export default function ResearchDashboard() {
     setPage(1);
   };
   const activeMetricFilterCount = activeFilterCount(reportFilters);
-  const badRangeLabels = badRangeLabelKeys(reportFilters).map((key) => t(key));
   const filtersActive = activeMetricFilterCount > 0 || statusFilter !== "all" || ratingFilter !== "all";
 
   const surface = isDark ? "bg-[#0d1117]" : "bg-white";
@@ -337,6 +332,24 @@ export default function ResearchDashboard() {
     metricText(formatPercent(task.max_drawdown, 1)),
     metricText(formatNumber(task.score, 1)),
   ];
+
+  const changeOptionalColumn = (by: string, shown: boolean, setter: (shown: boolean) => void) => {
+    setter(shown);
+    if (!shown && sort.by === by) {
+      setSort({ by: "created_at", direction: "desc" });
+      setPage(1);
+    }
+  };
+  const sortHeader = (by: string, label: string, className: string) => (
+    <th className={className} scope="col" aria-sort={sort.by === by ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
+      <button type="button" className="cursor-pointer hover:underline" onClick={() => {
+        setSort((current) => ({ by, direction: current.by === by && current.direction === "desc" ? "asc" : "desc" }));
+        setPage(1);
+      }}>
+        {t(label)} {sort.by === by && <span aria-hidden="true">{sort.direction === "asc" ? "↑" : "↓"}</span>}
+      </button>
+    </th>
+  );
 
   const thClass = `text-left px-6 py-3.5 text-xs font-semibold uppercase tracking-wider ${isDark ? "text-gray-500" : "text-gray-400"}`;
   const thCenter = `text-center px-5 py-3.5 text-xs font-semibold uppercase tracking-wider ${isDark ? "text-gray-500" : "text-gray-400"}`;
@@ -506,12 +519,13 @@ export default function ResearchDashboard() {
           ))}
         </div>
 
-        {badRangeLabels.length > 0 && (
-          <p className="mt-2 text-xs text-red-500">
-            {badRangeLabels.map((label) => t("filter_bad_range").replace("%LABEL%", label)).join("　")}
-          </p>
-        )}
       </div>
+
+      <details className={`mb-2 text-sm ${textSecondary}`}>
+        <summary className="cursor-pointer">{t("task_columns")}</summary>
+        <label className="mr-4"><input type="checkbox" checked={showId} onChange={(e) => changeOptionalColumn("task_id", e.target.checked, setShowId)} /> {t("col_task_id")}</label>
+        <label><input type="checkbox" checked={showInstruction} onChange={(e) => changeOptionalColumn("instruction", e.target.checked, setShowInstruction)} /> {t("col_prompt")}</label>
+      </details>
 
       {/* Table */}
       <div className={`rounded-lg border overflow-hidden ${border} ${surface}`}>
@@ -519,26 +533,26 @@ export default function ResearchDashboard() {
           <table className="w-full">
             <thead>
               <tr className={`${surfaceAlt} border-b ${border}`}>
-                <th className={thClass}>{t("col_task_id")}</th>
-                <th className={thClass}>{t("col_prompt")}</th>
-                <th className={thClass}>{t("col_expression")}</th>
-                <th className={thCenter}>{t("col_tag")}</th>
-                <th className={thCenter}>{t("col_grade")}</th>
-                <th className={thCenter}>{t("m_ls_sharpe")}</th>
-                <th className={thCenter}>{t("m_ls_annual")}</th>
-                <th className={thCenter}>{t("m_ic")}</th>
-                <th className={thCenter}>{t("m_ic_ir")}</th>
-                <th className={thCenter}>{t("m_turnover")}</th>
-                <th className={thCenter}>{t("m_max_drawdown")}</th>
-                <th className={thCenter}>{t("m_score")}</th>
-                <th className={thCenter}>{t("col_status")}</th>
-                <th className={thCenter}>{t("col_duration")}</th>
-                <th className={thCenter}>{t("col_timestamp")}</th>
+                {showId && sortHeader("task_id", "col_task_id", thClass)}
+                {showInstruction && sortHeader("instruction", "col_prompt", thClass)}
+                {sortHeader("expression", "col_expression", thClass)}
+                {sortHeader("tag", "col_tag", thCenter)}
+                {sortHeader("grade", "col_grade", thCenter)}
+                {sortHeader("ls_sharpe", "m_ls_sharpe", thCenter)}
+                {sortHeader("ls_annual", "m_ls_annual", thCenter)}
+                {sortHeader("ic_mean", "m_ic", thCenter)}
+                {sortHeader("ic_ir", "m_ic_ir", thCenter)}
+                {sortHeader("turnover", "m_turnover", thCenter)}
+                {sortHeader("max_drawdown", "m_max_drawdown", thCenter)}
+                {sortHeader("score", "m_score", thCenter)}
+                {sortHeader("status", "col_status", thCenter)}
+                {sortHeader("duration", "col_duration", thCenter)}
+                {sortHeader("created_at", "col_timestamp", thCenter)}
               </tr>
             </thead>
             <tbody className={isDark ? "divide-y divide-[#21262d]" : "divide-y divide-gray-100"}>
               {tasks.length === 0 && (
-                <tr><td colSpan={15} className={`text-center py-20 ${textMuted}`}>
+                <tr><td colSpan={13 + Number(showId) + Number(showInstruction)} className={`text-center py-20 ${textMuted}`}>
                   <div className="flex flex-col items-center gap-2">
                     <IconBrain />
                     <span className="text-sm">{t("no_tasks")}</span>
@@ -555,8 +569,8 @@ export default function ResearchDashboard() {
                     onClick={() => setSelectedTask(task)}
                     className={`cursor-pointer transition-colors ${hoverRow}`}
                   >
-                    <td className={`px-6 py-4 font-mono text-sm ${textMuted} whitespace-nowrap`}>{task.task_id}</td>
-                    <td className={`px-6 py-4 max-w-[360px] truncate text-sm ${textPrimary}`}>{getPrompt(task)}</td>
+                    {showId && <td className={`px-6 py-4 font-mono text-sm ${textMuted} whitespace-nowrap`}>{task.task_id}</td>}
+                    {showInstruction && <td className={`px-6 py-4 max-w-[360px] truncate text-sm ${textPrimary}`}>{getPrompt(task)}</td>}
                     <td className={`px-6 py-4 max-w-[380px] truncate font-mono text-sm ${textSecondary}`}>{expression}</td>
                     <td className={`px-5 py-4 text-center whitespace-nowrap`}>
                       {getTag(task) ? (

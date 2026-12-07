@@ -4,13 +4,9 @@
 
 export interface ReportFilterState {
   minLsSharpe: string;
-  maxLsSharpe: string;
   minLsAnnualPct: string;
-  maxLsAnnualPct: string;
   minIc: string;
-  maxIc: string;
   minIcIr: string;
-  maxIcIr: string;
   maxTurnoverPct: string;
   maxDrawdownPct: string;
   minScore: string;
@@ -18,13 +14,9 @@ export interface ReportFilterState {
 
 export const EMPTY_REPORT_FILTERS: ReportFilterState = {
   minLsSharpe: "",
-  maxLsSharpe: "",
   minLsAnnualPct: "",
-  maxLsAnnualPct: "",
   minIc: "",
-  maxIc: "",
   minIcIr: "",
-  maxIcIr: "",
   maxTurnoverPct: "",
   maxDrawdownPct: "",
   minScore: "",
@@ -35,24 +27,12 @@ export type ReportFilterKey = keyof ReportFilterState;
 // [界面字段, 界面单位是否百分比, 服务端参数名]
 const PARAM_MAP: Array<[ReportFilterKey, boolean, string]> = [
   ["minLsSharpe", false, "min_ls_sharpe"],
-  ["maxLsSharpe", false, "max_ls_sharpe"],
   ["minLsAnnualPct", true, "min_ls_annual"],
-  ["maxLsAnnualPct", true, "max_ls_annual"],
   ["minIc", false, "min_ic"],
-  ["maxIc", false, "max_ic"],
   ["minIcIr", false, "min_ic_ir"],
-  ["maxIcIr", false, "max_ic_ir"],
   ["maxTurnoverPct", true, "max_turnover"],
   ["maxDrawdownPct", true, "max_drawdown"],
   ["minScore", false, "min_score"],
-];
-
-// 界面成对区间：任一端非法（下限 > 上限）就整对都不发送，并在界面上提示
-const INTERVAL_PAIRS: Array<[ReportFilterKey, ReportFilterKey, string]> = [
-  ["minLsSharpe", "maxLsSharpe", "m_ls_sharpe"],
-  ["minLsAnnualPct", "maxLsAnnualPct", "m_ls_annual"],
-  ["minIc", "maxIc", "m_ic"],
-  ["minIcIr", "maxIcIr", "m_ic_ir"],
 ];
 
 export function parseNumber(raw: string): number | null {
@@ -70,24 +50,7 @@ export function invalidFilterKeys(state: ReportFilterState): ReportFilterKey[] {
     const raw = (state[key] ?? "").trim();
     if (raw && parseNumber(raw) === null) bad.push(key);
   }
-  for (const [lo, hi] of INTERVAL_PAIRS) {
-    const loValue = parseNumber(state[lo]);
-    const hiValue = parseNumber(state[hi]);
-    if (loValue !== null && hiValue !== null && loValue > hiValue) {
-      bad.push(lo, hi);
-    }
-  }
-  return Array.from(new Set(bad));
-}
-
-export function badRangeLabelKeys(state: ReportFilterState): string[] {
-  const labels: string[] = [];
-  for (const [lo, hi, labelKey] of INTERVAL_PAIRS) {
-    const loValue = parseNumber(state[lo]);
-    const hiValue = parseNumber(state[hi]);
-    if (loValue !== null && hiValue !== null && loValue > hiValue) labels.push(labelKey);
-  }
-  return labels;
+  return bad;
 }
 
 export function activeFilterCount(state: ReportFilterState): number {
