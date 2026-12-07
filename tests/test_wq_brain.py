@@ -212,3 +212,25 @@ async def test_research_wq_refuses_local_only_expression_before_submission(clien
     assert preview.json()["eligible"] is False
     assert preview.json()["reason"]
     assert (await client.post(url)).status_code == 422
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("rank(some_unknown_field)", None),
+    ("unknown_op(rank(close))", None),
+    ("rank(rd_ratio)", None),
+    ("rank(unknown_op(close))", None),
+    ("delta(close, 5)", "ts_delta(close, 5)"),
+])
+async def test_research_wq_uses_a_portable_subset_and_translates_alias(client, db_session, monkeypatch, source, expected):
+    from quantgpt.auth import _DEV_USER_ID
+    from quantgpt.models import Task
+    from quantgpt.routes import wq_brain
+
+    db_session.add(Task(id="wq-portable", user_id=_DEV_USER_ID, status="completed",
+                        task_type="backtest", expression=source,
+                        result={"interpretation": {"rating": "A"}}))
+    await db_session.commit()
+    monkeypatch.setattr(wq_brain, "is_configured", lambda _account: True)
+    body = (await client.get("/api/v1/wq-brain/research/wq-portable")).json()
+    assert body["eligible"] is (expected is not None)
+    if expected is not None:
+        assert body["expression"] == expected

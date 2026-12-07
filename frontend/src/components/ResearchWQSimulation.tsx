@@ -8,12 +8,13 @@ interface Preview {
   region: string;
   universe: string;
   task_id: string | null;
+  expression?: string | null;
 }
 
 interface Simulation {
   status: string;
   error?: string;
-  result?: { alpha_id?: string; simulation_id?: string; is?: { sharpe?: number; fitness?: number } };
+  result?: { alpha_id?: string; simulation_id?: string; is_metrics?: { sharpe?: number; fitness?: number } };
 }
 
 export default function ResearchWQSimulation({ taskId }: { taskId: string }) {
@@ -74,6 +75,7 @@ export default function ResearchWQSimulation({ taskId }: { taskId: string }) {
       <h3 className="font-semibold">{t("wq_remote_simulation")}</h3>
       {preview && <p>{preview.region} / {preview.universe}</p>}
       {preview?.reason && <p>{preview.reason}</p>}
+      {preview?.expression && <code className="block break-all">{preview.expression}</code>}
       {preview?.eligible && !remoteId && (
         <button type="button" onClick={() => void submit()} disabled={submitting} className="rounded border px-3 py-1 disabled:opacity-50">
           {t("wq_remote_submit")}
@@ -85,6 +87,10 @@ export default function ResearchWQSimulation({ taskId }: { taskId: string }) {
             : simulation?.status === "failed" ? "wq_remote_failed" : "wq_remote_pending")}
           {": "}{simulation?.result?.alpha_id ?? simulation?.result?.simulation_id ?? remoteId}
         </p>
+      )}
+      {simulation?.result?.is_metrics && (
+        <p>{t("m_wq_sharpe")}: {simulation.result.is_metrics.sharpe?.toFixed(2) ?? "—"}
+          {" · "}{t("m_wq_fitness")}: {simulation.result.is_metrics.fitness?.toFixed(3) ?? "—"}</p>
       )}
       {(error || simulation?.error) && <p role="alert">{error || simulation?.error}</p>}
     </section>

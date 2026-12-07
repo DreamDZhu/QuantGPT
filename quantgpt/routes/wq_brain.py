@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import re
 import threading
 import time
 import uuid
@@ -186,6 +187,38 @@ async def wq_brain_submit(
     return {"task_id": task_id, "status": "pending"}
 
 
+# Only portable fields for the USA/TOP3000 price/volume scope. The generic
+# WQ parser intentionally allows unknown remote identifiers; this entry must not.
+_RESEARCH_WQ_FIELDS = {"open", "high", "low", "close", "volume", "vwap", "returns", "cap"}
+_RESEARCH_WQ_OPERATORS = {
+    "rank", "zscore", "abs", "sign", "log", "sqrt", "power", "max", "min",
+    "ts_mean", "ts_min", "ts_max", "ts_sum", "ts_delta", "ts_rank", "ts_corr",
+    "ts_argmin", "ts_argmax", "trade_when",
+}
+_RESEARCH_WQ_ALIASES = {"delta": "ts_delta", "correlation": "ts_corr"}
+_WQ_TOKEN = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|([A-Za-z_]\w*)(?P<call>\s*\()?")
+
+
+def _portable_wq_expression(expression: str) -> str:
+    def convert(match: re.Match) -> str:
+        name = match.group(1)
+        if name is None:
+            return match.group()
+        symbol = name.lower()
+        if match.group("call"):
+            symbol = _RESEARCH_WQ_ALIASES.get(symbol, symbol)
+            if symbol not in _RESEARCH_WQ_OPERATORS:
+                raise ValueError(f"未确认 USA/TOP3000 支持算子：{name}")
+            return symbol + match.group("call")
+        if symbol not in _RESEARCH_WQ_FIELDS:
+            raise ValueError(f"未确认 USA/TOP3000 支持字段：{name}")
+        return symbol
+
+    converted = _WQ_TOKEN.sub(convert, expression)
+    parse_expression(converted, mode="wq")
+    return converted
+
+
 async def _research_simulation(task_id: str, user: User, db: AsyncSession):
     parent = tasks.get(task_id)
     if parent is None:
@@ -206,7 +239,7 @@ async def _research_simulation(task_id: str, user: User, db: AsyncSession):
         reason = "原任务没有可模拟的因子表达式"
     else:
         try:
-            parse_expression(expression, mode="wq")
+            expression = _portable_wq_expression(expression)
         except ValueError as exc:
             reason = str(exc)
 
@@ -225,6 +258,7 @@ async def _research_simulation(task_id: str, user: User, db: AsyncSession):
         "eligible": reason is None,
         "reason": reason,
         "region": request.region, "universe": request.universe,
+        "expression": request.expression if reason is None else None,
         "task_id": simulation_id if recorded else None,
     }, request, simulation_id, config, code
 
