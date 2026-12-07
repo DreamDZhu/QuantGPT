@@ -197,6 +197,35 @@ class TestRunFactorBacktest:
             assert "group" in stock
 
 
+def test_buy_and_hold_group_returns_weights_drift():
+    """持有期内权重按收益漂移，不是每日重置的等权平均。"""
+    from quantgpt.backtest import _calc_buy_and_hold_group_returns
+
+    dates = list(pd.bdate_range("2024-01-02", periods=5))
+    rows = []
+    for d in dates:
+        rows.append({"trade_date": d, "stock_code": "A", "daily_ret": 0.0})
+        rows.append({"trade_date": d, "stock_code": "B", "daily_ret": 0.0})
+    work = pd.DataFrame(rows)
+    # d1: A +10%, B -10%; d2: same again. Equal-weight daily mean would be 0;
+    # buy-and-hold has weights 55/45 after d1, so d2 return = +1%.
+    for d, a, b in [(dates[1], 0.10, -0.10), (dates[2], 0.10, -0.10),
+                    (dates[3], 0.10, -0.10), (dates[4], 0.10, -0.10)]:
+        work.loc[(work.trade_date == d) & (work.stock_code == "A"), "daily_ret"] = a
+        work.loc[(work.trade_date == d) & (work.stock_code == "B"), "daily_ret"] = b
+
+    idx = pd.MultiIndex.from_tuples(
+        [(dates[0], "A"), (dates[0], "B"), (dates[2], "A"), (dates[2], "B")],
+        names=["trade_date", "stock_code"],
+    )
+    group_lookup = pd.Series([0, 0, 0, 0], index=idx, name="_group")
+    out = _calc_buy_and_hold_group_returns(
+        work, group_lookup, [dates[0], dates[2]], dates
+    )
+    assert out.loc[dates[1], 0] == pytest.approx(0.0)
+    assert out.loc[dates[2], 0] == pytest.approx(0.01)
+
+
 class TestMaxDrawdown:
     def test_zero_drawdown(self):
         returns = pd.Series([0.01, 0.02, 0.01, 0.03])

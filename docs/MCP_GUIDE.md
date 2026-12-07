@@ -310,7 +310,7 @@ profile_version, score_only=false}`：
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `expression` | str | 必填 | 因子表达式 |
-| `universe` | str | `hs300` | 股票池：`small_scale` / `hs300` / `sz50` / `csi500` / `zz500` / `csi1000` / `csi2000` |
+| `universe` | str | `hs300` | 股票池：`small_scale` / `hs300` / `sz50` / `csi500` / `zz500` / `csi1000` / `csi2000`；回测默认按月点时成分滚动，`in_universe=False` 仅提供因子历史 |
 | `start_date` / `end_date` | str | 见下方「日期口径」 | `YYYY-MM-DD` |
 | `n_groups` | int | `5` | 分组数量 |
 | `holding_period` | int | `5` | 持仓周期（交易日） |

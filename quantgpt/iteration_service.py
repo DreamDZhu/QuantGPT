@@ -41,7 +41,7 @@ import pandas as pd
 from .benchmark_policy import resolve_benchmark
 from .eval_profile import DEFAULT_PROFILE, EvalProfile, read_frozen_snapshot
 from .iteration import compute_factor_score, generate_iteration_candidates
-from .market_data import MarketDataFetcher, get_universe
+from .market_data import MarketDataFetcher, fetch_universe_market_data, get_universe
 from .schemas import FACTOR_RESEARCH_MIN_DATE, default_end_date
 from .task_store import main_loop, tasks
 from .trajectory_analyzer import analyze_trajectory
@@ -241,9 +241,9 @@ def prepare_market_data(expression: str, parent_params: dict) -> tuple[pd.DataFr
     start_date, end_date = resolve_iteration_window(parent_params)
     universe = (parent_params or {}).get("universe") or "hs300"
 
-    stock_codes = get_universe(universe, date=start_date)
-    fetcher = MarketDataFetcher()
-    market_df = fetcher.fetch_stocks(stock_codes, start_date, end_date)
+    market_df, stock_codes = fetch_universe_market_data(
+        universe, start_date, end_date, rolling=True
+    )
 
     from .fundamental_data import detect_fundamental_vars, enrich_market_data
 

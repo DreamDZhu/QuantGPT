@@ -98,6 +98,13 @@ def fake_fetch(monkeypatch):
         return _FakeFetcher(frame)
 
     monkeypatch.setattr(iteration_service, "MarketDataFetcher", factory)
+
+    def fake_fetch_universe(name, start_date, end_date, rolling=True):
+        universe_calls.append((name, start_date))
+        _FakeFetcher.calls.append((["000001.SZ"], start_date, end_date))
+        return frame, ["000001.SZ"]
+
+    monkeypatch.setattr(iteration_service, "fetch_universe_market_data", fake_fetch_universe)
     return {"fetch": _FakeFetcher.calls, "universe": universe_calls, "frame": frame}
 
 

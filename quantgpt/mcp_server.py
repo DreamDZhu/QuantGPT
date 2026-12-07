@@ -45,7 +45,7 @@ from .eval_profile import DEFAULT_PROFILE
 from .expression_parser import __doc__ as _expr_module_doc
 from .expression_parser import parse_expression
 from .fundamental_data import ALL_REQUESTABLE_FUNDAMENTAL_NAMES
-from .market_data import BENCHMARK_CODES, UNIVERSES, MarketDataFetcher, fetch_benchmark_returns, get_universe
+from .market_data import BENCHMARK_CODES, UNIVERSES, MarketDataFetcher, fetch_benchmark_returns, fetch_universe_market_data, get_universe
 from .mcp_errors import (
     McpToolError,
     error_json,
@@ -111,11 +111,12 @@ def _enrich_with_fundamentals(expression: str, market_df, stock_codes: list, sta
 
 
 def _fetch_data_for_market(universe: str, start_date: str, end_date: str):
-    """Fetch market data and stock codes. Returns (market_df, stock_codes)."""
-    stock_codes = get_universe(universe, date=start_date)
-    fetcher = MarketDataFetcher()
-    market_df = fetcher.fetch_stocks(stock_codes, start_date, end_date)
-    return market_df, stock_codes
+    """Fetch market data with a rolling (monthly point-in-time) universe.
+
+    Inactive rows are kept for factor history but carry ``in_universe=False``;
+    ``run_factor_backtest`` excludes them from groups/IC/returns on that date.
+    """
+    return fetch_universe_market_data(universe, start_date, end_date, rolling=True)
 
 
 def _fetch_benchmark_for_market(benchmark: str, start_date: str, end_date: str):
@@ -251,6 +252,7 @@ async def _execute_backtest_core(
             ls_series=result.get("ls_series"),
             benchmark_nav=result.get("benchmark_nav"),
             output_dir=str(_mcp_report_dir(user_id)),
+            risk_free=DEFAULT_PROFILE.report_metrics.risk_free,
         )
         metrics = report_result["metrics"]
         report_path = report_result["report_path"]
@@ -262,14 +264,22 @@ async def _execute_backtest_core(
             benchmark_returns=bm_returns,
             ls_series=result.get("ls_series"),
             benchmark_nav=result.get("benchmark_nav"),
+            risk_free=DEFAULT_PROFILE.report_metrics.risk_free,
         )
         report_path = None
         report_status = "skipped"
 
+    backtest_summary = _backtest_summary_from_result(result)
+    # 评分与报告必须用同一把 Sharpe 尺：报告 metrics 是按 profile.risk_free 算的，
+    # strategy_sharpe 直接取它，不再使用无风险=0 的原始 top_group_sharpe。
+    backtest_summary["strategy_sharpe"] = metrics.get(
+        "sharpe", backtest_summary.get("strategy_sharpe", 0)
+    )
+
     return {
         "expression": expression,
         "backtest": result,
-        "backtest_summary": _backtest_summary_from_result(result),
+        "backtest_summary": backtest_summary,
         "metrics": metrics,
         "report_path": report_path,
         "report_status": report_status,
@@ -471,6 +481,7 @@ async def _schedule_mcp_report(task_id: str, core: dict, lang: str | None = None
                     periods_per_year=DEFAULT_PROFILE.report_metrics.periods_per_year,
                     lang=report_lang,
                     title_kind=MCP_REPORT_TITLE_KIND,
+                    risk_free=DEFAULT_PROFILE.report_metrics.risk_free,
                 )
             except BaseException as exc:  # 渲染线程里的任何异常只反映到 report_status
                 box["error"] = exc

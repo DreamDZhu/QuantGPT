@@ -175,6 +175,14 @@ def test_ic_metrics_do_not_move_with_the_benchmark_but_portfolio_layer_does() ->
 # ------------------------------------------------------------------ 4. 旧指标等价性锁
 
 
+def test_risk_free_is_forwarded_to_sharpe_and_sortino() -> None:
+    returns = pd.Series([0.001, 0.002, -0.0005, 0.0015] * 60)
+    rf0 = compute_report_metrics(returns, risk_free=0.0)
+    rf3 = compute_report_metrics(returns, risk_free=0.03)
+    assert rf3["sharpe"] < rf0["sharpe"]
+    assert rf3["sortino"] < rf0["sortino"]
+
+
 def test_old_metric_names_and_values_are_unchanged() -> None:
     """独立用 quantstats 复算一遍旧字段，逐值相等（不靠实现自己证明自己）。"""
     import quantstats as qs

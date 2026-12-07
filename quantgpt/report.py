@@ -305,6 +305,7 @@ def compute_report_metrics(
     periods_per_year: int = 252,
     ls_series: pd.Series | None = None,
     benchmark_nav: pd.Series | None = None,
+    risk_free: float = 0.03,
 ) -> dict:
     """Extract key metrics only (纯计算，约几毫秒)，不渲染 HTML。
 
@@ -319,6 +320,8 @@ def compute_report_metrics(
             没给则退化成主序列自身的回撤（数值上等于 |max_drawdown|）。
         benchmark_nav: 可选的基准**净值**（水平值，backtest.py 附在结果里的那一份）；
             没给则由 benchmark_returns 复利出来。两条都在，优先用传入的净值。
+        risk_free: 年化无风险利率，默认 0.03；HTTP/MCP/迭代必须传
+            ``profile.report_metrics.risk_free``，否则报告 Sharpe 与评分 Sharpe 会不一致。
 
     旧字段（total_return/cagr/sharpe/sortino/volatility/max_drawdown/win_rate/
     profit_factor/benchmark_total_return/benchmark_cagr）的名称与数值一律不变，
@@ -331,8 +334,8 @@ def compute_report_metrics(
     metrics: dict[str, float | None] = {
         "total_return": float(qs.stats.comp(returns)),
         "cagr": float(qs.stats.cagr(returns, periods=periods_per_year)),
-        "sharpe": float(qs.stats.sharpe(returns, rf=0.03, periods=periods_per_year)),
-        "sortino": float(qs.stats.sortino(returns, rf=0.03, periods=periods_per_year)),
+        "sharpe": float(qs.stats.sharpe(returns, rf=risk_free, periods=periods_per_year)),
+        "sortino": float(qs.stats.sortino(returns, rf=risk_free, periods=periods_per_year)),
         "max_drawdown": float(qs.stats.max_drawdown(returns)),
         "volatility": float(qs.stats.volatility(returns, periods=periods_per_year)),
         "win_rate": float(qs.stats.win_rate(returns)),
@@ -376,6 +379,7 @@ def render_report_html(
     periods_per_year: int = 252,
     lang: str | None = None,
     title_kind: str = "long_short",
+    risk_free: float = 0.03,
 ) -> str:
     """Render the QuantStats HTML report only and return its path.
 
@@ -385,6 +389,7 @@ def render_report_html(
         title: 显式标题；不传则按 ``title_kind`` + ``lang`` 取（report_i18n.report_title）。
         lang: ``zh``（缺省）或 ``en``。zh 本地化标题/章节/指标名，en 原文不动。
         title_kind: long_short / top_group / composite。
+        risk_free: 年化无风险利率，必须与 ``compute_report_metrics`` 一致。
     """
     import quantstats as qs
     # quantstats 的绘图模块在 import 时会把 rcParams 改成 Arial 优先（seaborn 主题同源），
@@ -421,7 +426,7 @@ def render_report_html(
             benchmark=benchmark_returns,
             output=report_path,
             title=title,
-            rf=0.03,
+            rf=risk_free,
             match_dates=False,
             periods_per_year=periods_per_year,
             strategy_title=strategy_name,
@@ -446,6 +451,7 @@ def generate_report(
     title_kind: str = "long_short",
     ls_series: pd.Series | None = None,
     benchmark_nav: pd.Series | None = None,
+    risk_free: float = 0.03,
 ) -> dict:
     """Generate QuantStats HTML report and extract key metrics.
 
@@ -456,6 +462,7 @@ def generate_report(
         output_dir: Directory for HTML output. Defaults to <project>/reports.
         lang: 报告语言，zh（默认）或 en。
         ls_series / benchmark_nav: 见 compute_report_metrics（T23 三档回撤的可选输入）。
+        risk_free: 年化无风险利率，必须与 compute_report_metrics 一致。
 
     Returns:
         Dict with report_path and metrics.
@@ -468,8 +475,12 @@ def generate_report(
         periods_per_year=periods_per_year,
         lang=lang,
         title_kind=title_kind,
+        risk_free=risk_free,
     )
-    metrics = compute_report_metrics(ls_returns, benchmark_returns, periods_per_year)
+    metrics = compute_report_metrics(
+        ls_returns, benchmark_returns, periods_per_year,
+        ls_series=ls_series, benchmark_nav=benchmark_nav, risk_free=risk_free,
+    )
     return {"report_path": report_path, "metrics": metrics}
 
 

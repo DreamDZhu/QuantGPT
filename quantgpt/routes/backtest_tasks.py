@@ -56,7 +56,7 @@ from ..llm_service import (
 from ..llm_service import (
     validate_parentheses as _validate_parentheses,
 )
-from ..market_data import MarketDataFetcher, fetch_benchmark_returns, get_universe
+from ..market_data import MarketDataFetcher, fetch_benchmark_returns, fetch_universe_market_data, get_universe
 from ..models import Task as TaskModel
 from ..models import User
 from ..report import compute_report_metrics, render_report_html
@@ -188,6 +188,7 @@ def _start_report_thread(
     benchmark_returns,
     report_dir: str,
     report_state: dict | None = None,
+    risk_free: float = 0.03,
 ) -> threading.Thread:
     """后台线程渲染 HTML 报告，不阻塞任务 completed（与 P3 的 AI 解读同一套路）。
 
@@ -213,6 +214,7 @@ def _start_report_thread(
                     periods_per_year=252,
                     lang=report_lang,
                     title_kind=REPORT_TITLE_KIND,
+                    risk_free=risk_free,
                 )
             except BaseException as e:  # 渲染线程内的任何异常只反映到 report_status
                 box["error"] = e
@@ -466,10 +468,17 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
 
         check_cancelled(task_id)
         task["status"] = "fetching_data"
+        # Rolling monthly point-in-time universe by default; an explicit
+        # universe_date keeps the legacy fixed-at-date behavior.
         universe_resolve_date = req.universe_date or req.start_date
-        stock_codes = get_universe(req.universe, date=universe_resolve_date)
-        fetcher = MarketDataFetcher()
-        market_df = fetcher.fetch_stocks(stock_codes, req.start_date, req.end_date)
+        if req.universe_date:
+            stock_codes = get_universe(req.universe, date=req.universe_date)
+            fetcher = MarketDataFetcher()
+            market_df = fetcher.fetch_stocks(stock_codes, req.start_date, req.end_date)
+        else:
+            market_df, stock_codes = fetch_universe_market_data(
+                req.universe, req.start_date, req.end_date, rolling=True
+            )
         if market_df is None or len(market_df) == 0:
             task["status"] = "failed"
             task["error"] = "未获取到行情数据，请检查日期范围"
@@ -563,6 +572,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             periods_per_year=profile.report_metrics.periods_per_year,
             ls_series=result.get("ls_series"),
             benchmark_nav=result.get("benchmark_nav"),
+            risk_free=profile.report_metrics.risk_free,
         )
         report_inputs = (result["strategy_returns"], bm_returns, str(user_report_dir))
 
@@ -574,7 +584,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
             backtest_summary={
                 "long_short_sharpe": result["long_short_sharpe"],
                 "top_group_sharpe": result.get("top_group_sharpe", 0),
-                "strategy_sharpe": result.get("top_group_sharpe", 0),
+                "strategy_sharpe": report_metrics.get("sharpe", result.get("top_group_sharpe", 0)),
                 "monotonicity_score": result["monotonicity_score"],
                 "spread": result["spread"],
                 "ic_mean": result.get("ic_mean", 0),
@@ -619,7 +629,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 "long_short_sharpe": result["long_short_sharpe"],
                 "long_short_annual": result.get("long_short_annual", 0),
                 "top_group_sharpe": result.get("top_group_sharpe", 0),
-                "strategy_sharpe": result.get("top_group_sharpe", 0),
+                "strategy_sharpe": report_metrics.get("sharpe", result.get("top_group_sharpe", 0)),
                 "monotonicity_score": result["monotonicity_score"],
                 "spread": result["spread"],
                 "group_returns": result["group_returns"],
@@ -728,6 +738,7 @@ def _run_backtest_task(task_id: str, req: AutoBacktestRequest, user_id: str):
                 task_id, user_id, task,
                 report_inputs[0], report_inputs[1], report_inputs[2],
                 report_state=report_state,
+                risk_free=profile.report_metrics.risk_free,
             )
         # P3: AI 解读后台补写（不阻塞 completed；QUANTGPT_LLM_INTERPRET=off 可关闭）
         if (task.get("status") == "completed" and task.get("result") is not None

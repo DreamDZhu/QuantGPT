@@ -3,8 +3,9 @@ Copyright (c) 2026 Miasyster. Licensed under the MIT License.
 https://github.com/Miasyster/QuantGPT
 
 Splits stocks into quantile groups by factor value on rebalance dates,
-holds each group for holding_period days, computes daily equal-weighted
-returns per group. The strategy return is the top group's daily return.
+holds each group for holding_period days, and compounds equal-weight
+portfolio returns within the holding window. The strategy return is the
+top group's daily portfolio return.
 """
 
 import logging
@@ -152,6 +153,12 @@ def run_factor_backtest(
         subset=["factor_value"]
     ).copy()
 
+    # Rolling universe guard: rows with in_universe=False are fetched only to
+    # provide factor history; they must not enter groups/IC/returns on that date.
+    if "in_universe" in market_df.columns:
+        active = market_df["in_universe"].fillna(False).astype(bool)
+        work = work[active.reindex(work.index).fillna(False)]
+
     # Determine grouping strategy: rank-based by default (aligned with WQ BRAIN)
     effective_groups = n_groups
     use_value_grouping = False
@@ -221,12 +228,15 @@ def run_factor_backtest(
     if work["_group"].nunique() < 2:
         raise ValueError("Could not form enough quantile groups")
 
-    # 6. Daily equal-weighted group returns
-    daily_group_ret = (
-        work.groupby(["trade_date", "_group"])["daily_ret"]
-        .mean()
-        .unstack(fill_value=0)
+    # 6. Daily buy-and-hold equal-weight group returns.
+    # Each rebalance cohort is equal-weighted at the rebalance close; weights drift
+    # inside the holding window; no free daily rebalancing. Missing/suspended
+    # returns are treated as 0 and stay in the denominator.
+    daily_group_ret = _calc_buy_and_hold_group_returns(
+        work, group_lookup, rebalance_dates_set, all_dates
     )
+    if daily_group_ret.empty:
+        raise ValueError("Could not compute holding-period group returns")
 
     actual_groups = sorted(daily_group_ret.columns)
 
@@ -418,6 +428,74 @@ def _safe_apply_factor(df: pd.DataFrame, factor_func) -> pd.Series:
     except Exception as e:
         logger.warning(f"Factor computation failed: {e}")
         return pd.Series(np.nan, index=df.index)
+
+
+def _calc_buy_and_hold_group_returns(
+    work: pd.DataFrame,
+    group_lookup: pd.Series,
+    rebalance_dates_set: list,
+    all_dates: list,
+) -> pd.DataFrame:
+    """按调仓日建仓、持有期内权重漂移的等权组合日收益。
+
+    旧实现用 ``daily_ret.mean()``，隐含“每天免费再平衡回等权”。这里改为：
+    - 每个调仓 cohort 在调仓日收盘按等权建仓；
+    - 持有窗口内权重随个股收益漂移，**不再每日重置**；
+    - 下一调仓日收盘换仓；调仓日当天仍属于上一 cohort（与旧分组时序一致）。
+
+    缺失/停牌收益按 0 处理（保留权重），避免把不可交易股票从分母里静默删掉。
+    """
+    if work.empty or len(group_lookup) == 0 or not rebalance_dates_set:
+        return pd.DataFrame()
+
+    returns_matrix = work.pivot(
+        index="trade_date", columns="stock_code", values="daily_ret"
+    )
+    groups = sorted(pd.unique(group_lookup.to_numpy()))
+    out = pd.DataFrame(index=pd.Index(all_dates), columns=groups, dtype=float)
+    date_pos = {pd.Timestamp(d): i for i, d in enumerate(all_dates)}
+    rebal_list = [pd.Timestamp(d) for d in rebalance_dates_set]
+
+    for i, rebal_date in enumerate(rebal_list):
+        start_pos = date_pos.get(rebal_date)
+        if start_pos is None:
+            continue
+        next_date = rebal_list[i + 1] if i + 1 < len(rebal_list) else None
+        end_pos = date_pos.get(next_date) if next_date is not None else len(all_dates) - 1
+        if end_pos is None or end_pos <= start_pos:
+            continue
+        hold_dates = all_dates[start_pos + 1:end_pos + 1]
+        if not hold_dates:
+            continue
+        try:
+            row_groups = group_lookup.loc[rebal_date]
+        except KeyError:
+            continue
+
+        for g in groups:
+            stocks = row_groups.index[row_groups.to_numpy() == g].tolist()
+            if not stocks:
+                continue
+            sub = returns_matrix.reindex(index=hold_dates, columns=stocks)
+            if sub.empty:
+                continue
+            values = sub.to_numpy(dtype=float, na_value=0.0)
+            weights = np.full(len(stocks), 1.0 / len(stocks), dtype=float)
+            daily = []
+            for row in values:
+                row = np.nan_to_num(row, nan=0.0, posinf=0.0, neginf=0.0)
+                port_ret = float(np.dot(weights, row))
+                daily.append(port_ret)
+                denom = 1.0 + port_ret
+                if denom <= 1e-12:
+                    # 组合价值归零；剩余日期保持 0，不再制造虚假收益。
+                    daily.extend([0.0] * (len(values) - len(daily)))
+                    break
+                weights = weights * (1.0 + row) / denom
+            out.loc[hold_dates[:len(daily)], g] = daily
+
+    # 只保留至少有一个 cohort 覆盖的交易日；首日建仓前不进入收益序列。
+    return out.dropna(how="all")
 
 
 def _calc_max_drawdown(returns: pd.Series) -> float:

@@ -846,6 +846,8 @@ MCP 入口：stdio（`python -m quantgpt`）、HTTP 服务上的 `/mcp`（stream
 | `csi1000` | 中证1000（派生：全A − HS300 − CSI500，取前 1000） |
 | `csi2000` | 中证2000（派生：全A − HS300 − CSI500 − CSI1000，取前 2000） |
 
+回测默认使用**月度点时成分滚动**：每月取 `INDATE`/`OUTDATE` 有效成分，取并集后拉取行情；`in_universe=False` 的行只保留因子历史，不进入当日分组/IC/收益。显式传 `universe_date` 时保留旧的固定时点行为。
+
 ### 基准（`schemas.py:VALID_BENCHMARKS` + `auto`）
 
 | 名称 | 说明 |

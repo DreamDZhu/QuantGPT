@@ -1030,6 +1030,91 @@ def _fetch_akshare(bs_code: str, start_date: str, end_date: str) -> pd.DataFrame
         return None
 
 
+def fetch_universe_market_data(
+    universe: str,
+    start_date: str,
+    end_date: str,
+    rolling: bool = True,
+) -> tuple[pd.DataFrame | None, list[str]]:
+    """Fetch market data with a **monthly point-in-time** universe.
+
+    ``rolling=False`` preserves the old fixed-at-start behavior. With rolling=True:
+    1. Build monthly constituent snapshots (``get_universe(name, date=month_start)``);
+    2. Fetch the union of all codes once;
+    3. Add a boolean ``in_universe`` column per (trade_date month, stock_code);
+    4. ``run_factor_backtest`` filters inactive rows before grouping/IC/returns,
+       while factor history remains available for stocks that enter later.
+
+    The monthly frequency is intentional: exact daily snapshots would multiply
+    metadata/network work, while monthly membership is already point-in-time and
+    is the normal research convention. Tests and non-index universes can use
+    ``rolling=False`` / the legacy path.
+    """
+    if not rolling:
+        stock_codes = get_universe(universe, date=start_date)
+        market_df = MarketDataFetcher().fetch_stocks(stock_codes, start_date, end_date)
+        return market_df, stock_codes
+
+    start_ts = pd.Timestamp(start_date)
+    end_ts = pd.Timestamp(end_date)
+    month_starts = list(pd.date_range(start_ts.to_period("M").start_time, end_ts, freq="MS"))
+    if not month_starts:
+        month_starts = [start_ts]
+
+    membership_frames: list[pd.DataFrame] = []
+    union: set[str] = set()
+    try:
+        from . import universe_service  # lazy: avoid import cycles
+    except Exception:  # pragma: no cover
+        universe_service = None
+
+    for month_start in month_starts:
+        date_str = month_start.strftime("%Y-%m-%d")
+        if universe in UNIVERSES:
+            codes = get_universe(universe, date=date_str)
+        elif universe_service is not None:
+            # Read the cached point-in-time table directly. Do NOT call
+            # get_universe() here: for months before an index launch it falls
+            # back to baostock and logs in/out 80+ times (minutes of latency).
+            try:
+                codes = universe_service.members(universe, date_str)
+            except Exception:
+                codes = None
+        else:
+            codes = get_universe(universe, date=date_str)
+        if not codes:
+            # Before index launch / cache miss: no membership for this month.
+            # The first later month with data becomes the initial universe.
+            continue
+        union.update(codes)
+        membership_frames.append(pd.DataFrame({
+            "month": month_start,
+            "stock_code": list(codes),
+            "in_universe": True,
+        }))
+
+    if not union:
+        # No usable membership metadata (e.g. offline cache miss) → old behavior
+        # rather than silently returning an empty backtest.
+        stock_codes = get_universe(universe, date=start_date)
+        market_df = MarketDataFetcher().fetch_stocks(stock_codes, start_date, end_date)
+        return market_df, stock_codes
+
+    stock_codes = sorted(union)
+    market_df = MarketDataFetcher().fetch_stocks(stock_codes, start_date, end_date)
+    if market_df is None or len(market_df) == 0:
+        return market_df, stock_codes
+
+    market_df = market_df.copy()
+    market_df["month"] = pd.to_datetime(market_df["trade_date"]).dt.to_period("M").dt.start_time
+    membership = pd.concat(membership_frames, ignore_index=True).drop_duplicates(
+        ["month", "stock_code"], keep="last"
+    )
+    market_df = market_df.merge(membership, on=["month", "stock_code"], how="left")
+    market_df["in_universe"] = market_df["in_universe"].notna()
+    return market_df, stock_codes
+
+
 def refresh_all_cached_stocks():
     """Refresh all cached stock data with incremental updates.
 

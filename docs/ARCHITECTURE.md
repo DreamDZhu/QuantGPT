@@ -70,15 +70,17 @@ LLM Agent (Claude Code / Claude Desktop / Codex CLI)
 Rank-based 分组回测引擎。
 
 **流程**：
-1. 应用因子表达式到全市场 DataFrame
-2. 按因子值排序，分为 N 个 quantile 组
-3. 在调仓日重新分组，组内等权
-4. 计算每组日收益率序列
-5. Top 组作为策略收益，Bottom 组作为对照
+1. 应用因子表达式到全市场 DataFrame（滚动股票池取并集，因子历史保留）
+2. 每个调仓日按**当月点时成分**过滤，按因子值排序并分为 N 个 quantile 组
+3. 调仓日收盘按等权建仓；持有期内权重随个股收益漂移，**不做每日免费再平衡**
+4. 计算每组日组合收益序列；下一调仓日换仓并扣换手成本
+5. Top 组作为策略收益，Bottom 组作为对照；Top−Bottom 多空仅作诊断
+6. 报告/评分 Sharpe 统一使用 `EvalProfile.report_metrics.risk_free`（默认 3%）
 
 **关键防偏措施**：
 - **Lookahead bias 防护**：`searchsorted(..., side="left")` 延迟组分配到 T+1
-- **交易成本**：基于换手率的单边成本模型，在调仓日次日扣除
+- **点时股票池**：默认按月读取 `INDATE`/`OUTDATE` 成分；`in_universe=False` 的行只提供因子历史，不进入当日分组/IC/收益
+- **交易成本**：基于换手率的单边成本模型，在调仓日次日扣除；多空成本按两腿分别扣，不把空头成本加回
 - **IC 计算**：因子 T 与 forward N-day return 的 Pearson/Spearman 相关
 - **API Context Guard**：`_require_api_context()` 强制所有回测走 API 路径
 

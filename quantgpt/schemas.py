@@ -230,16 +230,19 @@ def date_range_hint(start: str | None, end: str | None) -> str | None:
 def fetch_market_data(universe: str, start_date: str, end_date: str):
     """Fetch market data for the given universe and date range.
 
+    Uses the rolling monthly point-in-time universe by default; inactive rows
+    carry ``in_universe=False`` and are filtered by the backtest engine.
+
     Returns:
         (market_df, stock_codes) tuple.
 
     Raises:
         ValueError: If no data is fetched.
     """
-    from .market_data import MarketDataFetcher, get_universe
-    stock_codes = get_universe(universe, date=start_date)
-    fetcher = MarketDataFetcher()
-    market_df = fetcher.fetch_stocks(stock_codes, start_date, end_date)
+    from .market_data import fetch_universe_market_data
+    market_df, stock_codes = fetch_universe_market_data(
+        universe, start_date, end_date, rolling=True
+    )
 
     if market_df is None or len(market_df) == 0:
         raise ValueError("未获取到行情数据")

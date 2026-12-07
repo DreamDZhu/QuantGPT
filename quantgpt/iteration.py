@@ -272,6 +272,7 @@ def _evaluate_candidate(
         # T23(P3)：三档回撤的输入（多空序列 + 基准净值），只进 metrics 不进评分
         ls_series=result.get("ls_series"),
         benchmark_nav=nav_from_returns(bm_returns) if bm_returns is not None else None,
+        risk_free=profile.report_metrics.risk_free,
     )
     report_filename = Path(report_result["report_path"]).name
 
@@ -287,7 +288,7 @@ def _evaluate_candidate(
         "ic_win_rate": result.get("ic_win_rate", 0),
         "long_short_annual": result.get("long_short_annual", 0),
         "top_group_sharpe": result.get("top_group_sharpe", 0),
-        "strategy_sharpe": result.get("top_group_sharpe", 0),
+        "strategy_sharpe": report_result["metrics"].get("sharpe", result.get("top_group_sharpe", 0)),
         "group_returns": result["group_returns"],
         "turnover": result.get("turnover", 0),
         "wq_fitness": result.get("wq_fitness", 0),

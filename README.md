@@ -575,7 +575,8 @@ quantgpt/
 
 - **Daily frequency only** — 因子口径是日频（分钟级数据可取，但不参与回测）
 - **A-share market only** — 中国大陆股票；池内成分按时点还原，退市样本已包含
-- **Group-level backtest, not execution** — 分组多空与换手成本（默认 0.3%）是近似，不含涨跌停/停牌撮合细节
+- **Group-level backtest, not execution** — 分组等权、持有期内权重漂移、按月点时股票池；换手成本（默认 0.3%）是近似，不含涨跌停/停牌撮合、融券费/冲击成本
+- **Risk-free policy** — 报告、`metrics.sharpe` 与评分 `strategy_sharpe` 统一使用 `EvalProfile.report_metrics.risk_free`（默认 3%）；旧任务无 `strategy_sharpe` 时按历史口径保留
 - **Agent quality depends on LLM** — better models produce better factors
 - **WQ BRAIN 是外部可选服务** — 需要自备账号；本仓库不因此获得 consultant 资格或任何平台承诺
 
