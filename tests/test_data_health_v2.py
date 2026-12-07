@@ -35,7 +35,7 @@ CODES = [f"60000{i}" for i in range(5)]
 
 
 def _reset_caches() -> None:
-    for cache in (dh._summary_cache, dh._sources_cache, dh._compare_cache):
+    for cache in (dh._summary_cache, dh._sources_cache, dh._compare_cache, dh._probe_cache):
         cache.clear()
 
 
@@ -397,6 +397,7 @@ def test_sources_baostock_blocked(full):
         "blocked_until": time.time() + 3600,
     })
     dh._sources_cache.clear()
+    dh._probe_cache.clear()
     bs = client().get("/api/v1/data-health/sources").json()["sources"]["baostock"]
     assert bs["blocked_now"] is True and bs["blocked_until"]
     assert bs["year_blacklist_events"] == 1
@@ -647,6 +648,7 @@ def test_sources_cache_lasts_day_and_isolated_by_date_and_successful_sync(tmp_pa
     monkeypatch.setattr(dh, "_stockdb_section", lambda _p: {})
     monkeypatch.setattr(dh, "_baostock_section", lambda: {})
     monkeypatch.setattr(dh, "_qfq_section", lambda _p: {})
+    monkeypatch.setattr(dh, "_probe_xingyao_health", lambda: {"online": False})
 
     def source(date, _problems):
         checks.append(date)
@@ -681,3 +683,29 @@ def test_compare_refresh_failure_keeps_previous_good_snapshot(monkeypatch, tmp_p
     assert dh.compare("20261204", 10, refresh=True, include_all=False)["error"] == "timeout"
     cached = dh.compare("20261204", 10, include_all=False)
     assert cached["cached"] and cached["generated_at"] == 10
+
+def test_xingyao_online_can_recover_without_rescanning_inventory(full, monkeypatch):
+    import time
+
+    start = time.time()
+    clock = [start]
+    from types import SimpleNamespace
+    monkeypatch.setattr(dh, "time", SimpleNamespace(time=lambda: clock[0]))
+    inventory_reads = []
+    scan = dh._xingyao_section
+
+    def observe(*args):
+        inventory_reads.append(1)
+        return scan(*args)
+
+    monkeypatch.setattr(dh, "_xingyao_section", observe)
+    healthy = [False]
+    monkeypatch.setattr(dh, "_probe_xingyao_health", lambda: {"online": healthy[0]})
+    first = dh.sources("20261205")
+    assert first["sources"]["xingyao"]["health"]["online"] is False
+    clock[0] += 61
+    healthy[0] = True
+    second = dh.sources("20261205")
+    assert second["sources"]["xingyao"]["health"]["online"] is True
+    assert second["generated_at"] == first["generated_at"]
+    assert len(inventory_reads) == 1

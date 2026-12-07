@@ -31,6 +31,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -90,6 +91,9 @@ PLACEHOLDER_KIND_LABELS = {
 _summary_cache: dict = {}
 _sources_cache: dict = {}
 _compare_cache: dict = {}
+_probe_cache: dict = {}
+_cache_lock = threading.Lock()
+_PROBE_TTL = 30
 _HEALTH_TTL = 24 * 60 * 60
 _MAX_CACHE_KEYS = 32
 _sync_generations: dict = {}
@@ -114,10 +118,11 @@ def _cached_snapshot(cache: dict, key: tuple, now: float):
 
 
 def _store_snapshot(cache: dict, key: tuple, now: float, data: dict) -> None:
-    cache.pop(key, None)
-    cache[key] = (now, data)
-    while len(cache) > _MAX_CACHE_KEYS:
-        cache.pop(next(iter(cache)), None)
+    with _cache_lock:
+        cache.pop(key, None)
+        cache[key] = (now, data)
+        while len(cache) > _MAX_CACHE_KEYS:
+            cache.pop(next(iter(cache)), None)
 
 
 # ─── 通用读取助手（一律容错，不抛） ────────────────────────────────
@@ -635,7 +640,6 @@ def _fundamentals_snapshots(problems: list[str]) -> dict:
 
 
 def _xingyao_section(as_of: int, problems: list[str]) -> dict:
-    health = _probe_xingyao_health()
     minute_60m = _xy_60m_section(problems)
     constituents = _constituent_items(as_of, problems)
     benchmark = _benchmark_items(problems)
@@ -649,9 +653,8 @@ def _xingyao_section(as_of: int, problems: list[str]) -> dict:
     ])
     return {
         "role": "星耀服务（HTTP only）：基本面/成分/基准 + 60 分钟主源；日K 只用于与镜像对账",
-        "available": bool(health["online"] or local_ok),
+        "available": local_ok,
         "base_url": XY_BASE_URL,
-        "health": health,
         "minute_60m": minute_60m,
         "index_constituent": {
             "available": any(item["available"] for item in constituents.values()),
@@ -785,6 +788,22 @@ def _qfq_section(problems: list[str]) -> dict:
     return section
 
 
+def _with_live_sources(data: dict, now: float, refresh: bool) -> dict:
+    # Service availability and remaining quota are not part of the 24h inventory.
+    key = (XY_BASE_URL, STATE_DIR)
+    cached = _probe_cache.get(key)
+    if refresh or cached is None or not 0 <= now - cached[0] < _PROBE_TTL:
+        cached = (now, _probe_xingyao_health())
+        _store_snapshot(_probe_cache, key, *cached)
+    health = cached[1]
+    sources = data["sources"]
+    xingyao = sources["xingyao"]
+    return {**data, "sources": {**sources,
+        "xingyao": {**xingyao, "health": health, "available": bool(health["online"] or xingyao.get("available"))},
+        "baostock": _baostock_section(),
+    }}
+
+
 # ─── GET /sources ──────────────────────────────────────────────────
 
 @router.get("/sources", summary="三源清单与数据集明细")
@@ -797,7 +816,7 @@ def sources(as_of: str | None = Query(None, description="成分在册判定基�
     key = _health_cache_key(_audit_generation, as_of_int)
     cached = None if refresh else _cached_snapshot(_sources_cache, key, now)
     if cached is not None:
-        return {**cached[1], "cache_age_seconds": round(now - cached[0], 1)}
+        return _with_live_sources({**cached[1], "cache_age_seconds": round(now - cached[0], 1)}, now, refresh)
 
     problems: list[str] = []
     data = {
@@ -810,14 +829,13 @@ def sources(as_of: str | None = Query(None, description="成分在册判定基�
         "sources": {
             "stockdb": _stockdb_section(problems),
             "xingyao": _xingyao_section(as_of_int, problems),
-            "baostock": _baostock_section(),
         },
         # T9：前复权口径覆盖情况（缺审计时 available=false，不影响其它端点）
         "qfq": _qfq_section(problems),
         "problems": problems,
     }
     _store_snapshot(_sources_cache, key, now, data)
-    return data
+    return _with_live_sources(data, now, refresh)
 
 
 # ─── GET /sync-status ──────────────────────────────────────────────
