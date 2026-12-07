@@ -25,7 +25,7 @@ interface Props {
  * 股票池顺序（T10）：上证50 → 沪深300 → 中证500 → 中证1000。
  * csi2000 / small_scale 保留在末尾：它们走旧推导链路 / 静态调试名单，不属于默认口径。
  */
-const UNIVERSE_OPTIONS: { value: string; labelKey: string }[] = [
+export const UNIVERSE_OPTIONS: { value: string; labelKey: string }[] = [
   { value: "sz50", labelKey: "univ_sz50" },
   { value: "hs300", labelKey: "univ_hs300" },
   { value: "zz500", labelKey: "univ_zz500" },

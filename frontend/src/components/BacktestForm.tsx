@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Send, Loader2, Library } from "lucide-react";
 import type { BacktestRequest } from "../types/backtest";
 import { useColorMode } from "../contexts/ColorModeContext";
@@ -7,6 +7,8 @@ import { FACTOR_CATEGORIES, fetchFactors } from "../api/factorLibrary";
 import type { FactorCategory, SavedFactor } from "../api/factorLibrary";
 import { CATEGORY_LABEL_KEY } from "../utils/factorCategories";
 import { fetchDateDefaults } from "../api/dataHealth";
+import FactorSearchInput from "./FactorSearchInput";
+import { matchesSavedFactor } from "../utils/factorSearch";
 import AdvancedSettings, { type AdvancedSettingsValues } from "./AdvancedSettings";
 
 interface Props {
@@ -43,6 +45,8 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
   const [importCategory, setImportCategory] = useState<FactorCategory | "all">("all");
   const [libraryFactors, setLibraryFactors] = useState<SavedFactor[]>([]);
   const [importId, setImportId] = useState("");
+  const [importQuery, setImportQuery] = useState("");
+  const visibleFactors = libraryFactors.filter((factor) => factor.id === importId || matchesSavedFactor(factor, importQuery));
 
   useEffect(() => {
     let alive = true;
@@ -61,18 +65,13 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
     };
   }, []);
 
-  const loadLibrary = useCallback(async (category: FactorCategory | "all") => {
-    try {
-      const data = await fetchFactors(category === "all" ? {} : { category });
-      setLibraryFactors(data.factors);
-    } catch {
-      setLibraryFactors([]);
-    }
-  }, []);
-
   useEffect(() => {
-    void loadLibrary(importCategory);
-  }, [importCategory, loadLibrary]);
+    let active = true;
+    void fetchFactors(importCategory === "all" ? {} : { category: importCategory })
+      .then((data) => { if (active) setLibraryFactors(data.factors); })
+      .catch(() => { if (active) setLibraryFactors([]); });
+    return () => { active = false; };
+  }, [importCategory]);
 
   const selectClass = `mt-1 block w-full rounded-lg border px-3 py-2 text-sm focus:outline-none focus:ring-2 ${
     isDark
@@ -123,6 +122,7 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
           <Library className={`h-4 w-4 ${isDark ? "text-teal-400" : "text-teal-600"}`} />
           <p className={`text-sm font-medium ${isDark ? "text-gray-200" : "text-gray-700"}`}>{t("import_title")}</p>
         </div>
+        <FactorSearchInput value={importQuery} onChange={setImportQuery} />
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="block">
             <span className={`text-xs ${isDark ? "text-gray-400" : "text-gray-500"}`}>{t("import_category")}</span>
@@ -141,7 +141,7 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
             <span className={`text-xs ${isDark ? "text-gray-400" : "text-gray-500"}`}>{t("import_pick")}</span>
             <select
               value={importId}
-              disabled={libraryFactors.length === 0}
+              disabled={visibleFactors.length === 0}
               onChange={(e) => {
                 const chosen = libraryFactors.find((f) => f.id === e.target.value);
                 setImportId(e.target.value);
@@ -149,8 +149,8 @@ export default function BacktestForm({ onSubmit, isLoading }: Props) {
               }}
               className={selectClass}
             >
-              <option value="">{libraryFactors.length === 0 ? t("import_empty") : "—"}</option>
-              {libraryFactors.map((factor) => (
+              <option value="">{visibleFactors.length === 0 ? t("import_empty") : "—"}</option>
+              {visibleFactors.map((factor) => (
                 <option key={factor.id} value={factor.id}>
                   {(factor.name || factor.expression).slice(0, 70)}
                 </option>

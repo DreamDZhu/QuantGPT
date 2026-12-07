@@ -1,10 +1,12 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
 import { Plus, Trash2, BarChart3, Loader2, Star, Check } from "lucide-react";
 import { useColorMode } from "../contexts/ColorModeContext";
 import type { CompareFactorsResponse, CompareFactorResult } from "../api/comparison";
 import { compareFactors } from "../api/comparison";
 import type { SavedFactor } from "../api/factorLibrary";
 import { fetchFactors } from "../api/factorLibrary";
+import FactorSearchInput from "./FactorSearchInput";
+import { matchesSavedFactor } from "../utils/factorSearch";
 import CorrelationMatrix from "./CorrelationMatrix";
 
 const COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899"];
@@ -44,18 +46,23 @@ export default function FactorComparison({ savedExpressions }: Props) {
   const [libraryFactors, setLibraryFactors] = useState<SavedFactor[]>([]);
   const [pickerLoading, setPickerLoading] = useState(false);
   const [pickerSelected, setPickerSelected] = useState<Set<string>>(new Set());
+  const [pickerQuery, setPickerQuery] = useState("");
+  const pickerRequest = useRef(0);
+  const visibleFactors = libraryFactors.filter((factor) => matchesSavedFactor(factor, pickerQuery));
 
   const openPicker = useCallback(async () => {
     setShowPicker(true);
     setPickerSelected(new Set());
+    setPickerQuery("");
+    const request = ++pickerRequest.current;
     setPickerLoading(true);
     try {
       const data = await fetchFactors();
-      setLibraryFactors(data.factors);
+      if (request === pickerRequest.current) setLibraryFactors(data.factors);
     } catch {
-      setLibraryFactors([]);
+      if (request === pickerRequest.current) setLibraryFactors([]);
     } finally {
-      setPickerLoading(false);
+      if (request === pickerRequest.current) setPickerLoading(false);
     }
   }, []);
 
@@ -215,19 +222,20 @@ export default function FactorComparison({ savedExpressions }: Props) {
                 确认添加
               </button>
             </div>
+            <div className="px-5 pt-3"><FactorSearchInput value={pickerQuery} onChange={setPickerQuery} /></div>
             <div className="overflow-y-auto px-5 py-3 space-y-1.5">
               {pickerLoading ? (
                 <div className="text-center py-8 text-xs text-gray-400">
                   <Loader2 className="h-4 w-4 animate-spin inline mr-1" />加载中...
                 </div>
-              ) : libraryFactors.length === 0 ? (
+              ) : visibleFactors.length === 0 ? (
                 <div className="text-center py-8">
                   <Star className={`h-8 w-8 ${isDark ? "text-gray-600" : "text-gray-200"} mx-auto mb-2`} />
-                  <p className={`text-xs ${isDark ? "text-gray-400" : "text-gray-500"}`}>因子库为空</p>
-                  <p className="text-[10px] text-gray-400 mt-1">先在单因子回测页收藏因子</p>
+                  <p className={`text-xs ${isDark ? "text-gray-400" : "text-gray-500"}`}>{pickerQuery.trim() ? "没有匹配的因子" : "因子库为空"}</p>
+                  {!pickerQuery.trim() && <p className="text-[10px] text-gray-400 mt-1">先在单因子回测页收藏因子</p>}
                 </div>
               ) : (
-                libraryFactors.map((f) => {
+                visibleFactors.map((f) => {
                   const selected = pickerSelected.has(f.expression);
                   const alreadyInList = factors.some((x) => x.expression === f.expression);
                   const m = f.metrics;

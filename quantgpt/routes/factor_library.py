@@ -22,6 +22,7 @@ from ..expression_parser import parse_expression
 from ..factor_classify import CATEGORIES, classify_expression, normalize_category
 from ..models import SavedFactor, SavedFactorReport, User
 from ..models import Task as TaskModel
+from ..schemas import VALID_UNIVERSES
 from ..task_store import tasks as in_memory_tasks
 
 MAX_EXPRESSION_LENGTH = 2000
@@ -311,6 +312,7 @@ async def list_factors(
     category: str | None = None,
     q: str | None = None,
     tag: str | None = None,
+    universe: str | None = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -335,15 +337,36 @@ async def list_factors(
     for factor in all_factors:
         counts[factor.category if factor.category in counts else "custom"] += 1
 
+    if universe is not None and universe not in VALID_UNIVERSES | {"unclassified"}:
+        raise HTTPException(status_code=422, detail="Unknown universe")
+    wanted_universe = "zz500" if universe == "csi500" else universe
+    report_scopes = await db.execute(
+        select(SavedFactorReport.factor_id, TaskModel.params, TaskModel.result)
+        .join(SavedFactor, SavedFactor.id == SavedFactorReport.factor_id)
+        .join(TaskModel, TaskModel.id == SavedFactorReport.task_id)
+        .where(SavedFactor.user_id == user.id, TaskModel.user_id == user.id)
+    )
+    scopes = {}
+    for factor_id, params, result in report_scopes:
+        pool = ((result or {}).get("params") or {}).get("universe") or (params or {}).get("universe")
+        if isinstance(pool, str) and pool in VALID_UNIVERSES:
+            scopes.setdefault(factor_id, set()).add("zz500" if pool == "csi500" else pool)
+
     query = (q or "").strip().lower()
     wanted_tag = (tag or "").strip().lower()
     matched: list[SavedFactor] = []
     for factor in all_factors:
+        pools = scopes.get(factor.id, set())
+        if wanted_universe == "unclassified":
+            if pools:
+                continue
+        elif wanted_universe and wanted_universe not in pools:
+            continue
         if wanted_category is not None and (factor.category or "custom") != wanted_category:
             continue
         if query:
             haystack = " ".join(
-                part for part in (factor.name, factor.expression, factor.note) if part
+                part for part in (factor.name, factor.expression, factor.note, *(factor.tags or [])) if isinstance(part, str)
             ).lower()
             if query not in haystack:
                 continue
@@ -354,7 +377,7 @@ async def list_factors(
         matched.append(factor)
 
     return {
-        "factors": [_factor_to_dict(f) for f in matched],
+        "factors": [{**_factor_to_dict(f), "universes": sorted(scopes.get(f.id, ())) } for f in matched],
         "categories": counts,
         "total": len(matched),
     }

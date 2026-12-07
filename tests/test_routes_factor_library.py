@@ -365,3 +365,26 @@ async def _make_task(
         db_session.add(user)
     db_session.add(task)
     await db_session.commit()
+
+async def test_factor_search_matches_partial_tag_and_restores_full_list(client):
+    factor = await _create(client, expression=EXPR_MOMENTUM, tags=["MomentumSet"])
+    await _create(client, expression=EXPR_VOLATILITY)
+    result = (await client.get(NEW_BASE, params={"q": "entumS"})).json()
+    assert [item["id"] for item in result["factors"]] == [factor["id"]]
+    assert (await client.get(NEW_BASE, params={"q": ""})).json()["total"] == 2
+
+
+async def test_facets_group_by_all_linked_report_universes_not_factor_name(client, db_session):
+    factor = await _create(client, expression=EXPR_MOMENTUM, name="All samples")
+    no_report = await _create(client, expression=EXPR_VOLATILITY, name="沪深300")
+    for task_id, universe in (("scope-a", "hs300"), ("scope-b", "csi500")):
+        db_session.add(TaskModel(id=task_id, user_id=_DEV_USER_ID, status="completed",
+                                 expression=EXPR_MOMENTUM, params={"universe": universe},
+                                 result={"report_url": f"/reports/{task_id}.html"}))
+        await db_session.commit()
+        response = await client.post(f"{NEW_BASE}/{factor['id']}/reports", json={"task_id": task_id})
+        assert response.status_code == 201, response.text
+    for universe, expected in (("hs300", factor), ("zz500", factor), ("unclassified", no_report)):
+        payload = (await client.get(NEW_BASE, params={"universe": universe})).json()
+        assert [item["id"] for item in payload["factors"]] == [expected["id"]]
+        assert payload["factors"][0]["universes"] == (["hs300", "zz500"] if expected == factor else [])

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { UNIVERSE_OPTIONS } from "./AdvancedSettings";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, Link2, Pencil, Plus, Search, Star, Trash2 } from "lucide-react";
 import { useColorMode } from "../contexts/ColorModeContext";
 import { useLang } from "../contexts/LangContext";
@@ -73,6 +74,8 @@ export default function FactorLibraryPage({ onChanged }: { onChanged?: () => voi
   const [loading, setLoading] = useState(true);
   const [category, setCategory] = useState<CategoryFilter>("all");
   const [query, setQuery] = useState("");
+  const [universe, setUniverse] = useState("");
+  const requestId = useRef(0);
   const [creating, setCreating] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -89,18 +92,20 @@ export default function FactorLibraryPage({ onChanged }: { onChanged?: () => voi
   }`;
 
   const load = useCallback(
-    async (filter: CategoryFilter, search: string) => {
+    async (filter: CategoryFilter, search: string, pool: string) => {
+      const id = ++requestId.current;
       setLoading(true);
       try {
         const result = await fetchFactors({
           category: filter === "all" ? undefined : filter,
           q: search.trim() || undefined,
+          universe: pool || undefined,
         });
-        setData(result);
+        if (id === requestId.current) setData(result);
       } catch (err) {
-        setNotice({ tone: "err", text: errorText(err, t("fl_fetch_failed"), "fetch failed") });
+        if (id === requestId.current) setNotice({ tone: "err", text: errorText(err, t("fl_fetch_failed"), "fetch failed") });
       } finally {
-        setLoading(false);
+        if (id === requestId.current) setLoading(false);
       }
     },
     [t],
@@ -108,14 +113,14 @@ export default function FactorLibraryPage({ onChanged }: { onChanged?: () => voi
 
   // 搜索输入防抖 250ms：因子库是本机数据，但仍不该每敲一个字就打一次接口
   useEffect(() => {
-    const timer = setTimeout(() => load(category, query), 250);
-    return () => clearTimeout(timer);
-  }, [category, query, load]);
+    const timer = setTimeout(() => load(category, query, universe), 250);
+    return () => { clearTimeout(timer); requestId.current++; };
+  }, [category, query, universe, load]);
 
   const refresh = useCallback(() => {
-    void load(category, query);
+    void load(category, query, universe);
     onChanged?.();
-  }, [load, category, query, onChanged]);
+  }, [load, category, query, universe, onChanged]);
 
   const handleCreate = async (payload: {
     name: string;
@@ -210,6 +215,15 @@ export default function FactorLibraryPage({ onChanged }: { onChanged?: () => voi
             />
           </div>
         </div>
+
+        <label className={`block rounded-xl border p-3 text-xs ${surface} ${textMuted}`}>
+          {t("fl_universe_filter")}
+          <select className={field} value={universe} onChange={(event) => setUniverse(event.target.value)}>
+            <option value="">{t("fl_all_universes")}</option>
+            {UNIVERSE_OPTIONS.map(({ value, labelKey }) => <option key={value} value={value}>{t(labelKey)}</option>)}
+            <option value="unclassified">{t("fl_unclassified_universe")}</option>
+          </select>
+        </label>
 
         <nav className={`rounded-xl border p-2 ${surface}`}>
           <button

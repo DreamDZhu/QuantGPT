@@ -48,6 +48,7 @@ export interface SavedFactor {
   category_source: "auto" | "manual";
   reports: FactorReportLink[];
   report_count: number;
+  universes?: string[];
   created_at: string | null;
 }
 
@@ -55,6 +56,7 @@ export interface FactorListParams {
   category?: FactorCategory;
   q?: string;
   tag?: string;
+  universe?: string;
 }
 
 export interface FactorListResponse {
@@ -151,6 +153,7 @@ export async function fetchFactors(params: FactorListParams = {}): Promise<Facto
   if (params.category) search.set("category", params.category);
   if (params.q) search.set("q", params.q);
   if (params.tag) search.set("tag", params.tag);
+  if (params.universe) search.set("universe", params.universe);
   const qs = search.toString();
   const url = qs ? `${BASE}?${qs}` : BASE;
   const data = await requestJson<Partial<FactorListResponse>>(url, {}, "获取因子库失败");
