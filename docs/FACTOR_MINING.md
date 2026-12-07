@@ -35,6 +35,13 @@ Hard rules:
 4. **Never set `async_report=false` for a batch that needs reports.** That is the only setting that turns a batch's reports off (`report_status="skipped"`) and it is a deliberate speed trade-off for throwaway runs — the metrics and scores are still complete, but there is nothing to read.
 5. Report state is exactly three-valued for `run_batch`: `include_report=true` → synchronous (`ready` at delivery); `async_report=true` (default) → `generating` at delivery, then `ready` in the task record (or `failed`, which never changes the task status); `async_report=false` → `skipped`. Field semantics and the full return schema are in [MCP_GUIDE.md](./MCP_GUIDE.md).
 
+### Backtest Semantics（回测口径）
+
+- **Universe**: monthly point-in-time constituents (`INDATE`/`OUTDATE`); the union is fetched once and inactive rows carry `in_universe=False`. Factor history is kept, but inactive rows never enter grouping/IC/returns on that date. Explicit HTTP `universe_date` keeps the legacy fixed-at-date behavior.
+- **Portfolio return**: equal-weight at the rebalance close; weights drift inside the holding window (buy-and-hold), no free daily rebalancing. Turnover cost is deducted on the first trading day after each rebalance.
+- **Strategy vs diagnostic**: report/`metrics`/score use the **Top group long-only** series; `long_short_sharpe` is diagnostic only. A-share short constraints/borrow costs are not modeled.
+- **Risk-free**: report, `metrics.sharpe` and scoring `strategy_sharpe` use the same `EvalProfile.report_metrics.risk_free` (default 0.03). Never compare a report Sharpe (rf=3%) with a raw `top_group_sharpe` (rf=0).
+
 ### When To Call `evolve_factors`（何时调用 `evolve_factors`）
 
 `evolve_factors` is an **explicit** call. Nothing triggers it implicitly — `run_batch` never deepens a factor by itself,

@@ -275,6 +275,7 @@ profile_version, score_only=false}`：
 | `params` | 本次回测参数（含 `benchmark_source`、`stock_count`） |
 
 - **没有** `report_url` / `report_path`（不生成报告），私有 `_report_inputs` 也不会进结果；
+- `strategy_sharpe` 与 `metrics.sharpe` 使用同一个 `EvalProfile.report_metrics.risk_free`（默认 3%）；`top_group_sharpe` 是无风险=0 的原始值，只作诊断，不要拿来和报告 Sharpe 比；
 - 研究总览对 `result.score_only=true` 的任务打「仅评分 / score-only」徽标（列表评级列与详情卡片都有），
   这样初筛任务不会被误读成「跑完了但报告坏了」；评分列与 `min_score` 过滤读 `result.scoring.score`，不再显示「—」；
 - 评分口径不变：`score_factor` 仍不注入实测反过拟合分（该分量取中性 50），与 HTTP 面的差异见 README / 评价口径文档。
