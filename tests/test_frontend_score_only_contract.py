@@ -82,19 +82,26 @@ class TestBadgePlacementKeepsExistingTable:
         assert "<th" not in cell, "不能在评级列之后偷偷加新列"
         assert "col_grade" not in cell, "锚点不能漂到表头"
 
-    def test_table_columns_and_filters_are_unchanged(self):
+    def test_score_only_adds_no_column_or_filter(self):
         body = _read(DASHBOARD)
-        assert body.count("<th className=") == 15, "表格列数必须是原来的 15 列"
-        assert "colSpan={15}" in body, "空表提示的 colSpan 要跟着列数一起保持 15"
-        # 徽标不参与筛选：任务列表的查询参数与状态过滤不能因它变化
+        table_header = body[body.index("<thead>"):body.index("</thead>")]
+        assert re.findall(r'sortHeader\("([^"]+)"', table_header) == [
+            "task_id", "instruction", "expression", "tag", "grade", "ls_sharpe",
+            "ls_annual", "ic_mean", "ic_ir", "turnover", "max_drawdown", "score",
+            "status", "duration", "created_at",
+        ]
+        assert '{showId && sortHeader("task_id"' in table_header
+        assert '{showInstruction && sortHeader("instruction"' in table_header
+        assert "colSpan={13 + Number(showId) + Number(showInstruction)}" in body
         assert body.count('url += `&grade=') == 1
         load_tasks = body[body.index("const loadTasks = useCallback"):body.index("const hasActiveTasks")]
-        assert load_tasks.strip() and "score_only" not in load_tasks, "取数路径不该读 score_only"
+        assert load_tasks.strip() and "score_only" not in load_tasks
 
-    def test_report_link_block_is_untouched(self):
-        # 仅评分任务没有 report_url，报告按钮/生成中/失败三态的判据不能被改成读 score_only
+    def test_report_link_uses_report_state_not_score_only(self):
         body = _read(DASHBOARD)
-        block = body[body.index("selectedTask.result?.report_url ?"):body.index('selectedTask.status === "completed"')]
+        start = body.index("selectedTask.result?.report_url ?")
+        end = body.index('selectedTask.status === "completed" && getExpression', start)
+        block = body[start:end]
         assert 'selectedTask.result?.report_status === "generating"' in block
         assert 'selectedTask.result?.report_status === "failed"' in block
         assert "score_only" not in block
