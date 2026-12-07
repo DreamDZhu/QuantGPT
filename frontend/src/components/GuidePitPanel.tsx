@@ -327,7 +327,7 @@ export default function GuidePitPanel() {
           type="button"
           aria-expanded={!isCollapsed}
           onClick={() => toggle(cat.id)}
-          className={`flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left ${
+          className={`flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-3 text-left sm:px-4 ${
             isDark ? "hover:bg-[#161b22]" : "hover:bg-gray-50"
           }`}
         >
@@ -349,7 +349,7 @@ export default function GuidePitPanel() {
           </span>
         </button>
         {isCollapsed ? null : (
-          <div className="px-4 pb-4">
+          <div className="px-2 pb-4 sm:px-4">
             {indicators.length === 0 ? (
               <p className={`text-[12px] ${th.textSecondary}`}>{t("guide_pit_empty_title")}</p>
             ) : (

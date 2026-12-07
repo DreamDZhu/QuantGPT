@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { GUIDE_CHAPTERS, nextGuideChapter, type GuideChapter } from "../utils/guideChapters";
 import { BookOpen, ExternalLink, Link2 } from "lucide-react";
 import { useColorMode } from "../contexts/ColorModeContext";
 import { useLang } from "../contexts/LangContext";
@@ -37,6 +38,7 @@ export default function GuideUsage() {
   const { isDark } = useColorMode();
   const { t, lang } = useLang();
   const th = uiTheme(isDark);
+  const [chapter, setChapter] = useState<GuideChapter>("manual");
   const pick = (b: Bi) => (lang === "en" ? b.en : b.zh);
   const linkClass = `font-medium hover:underline ${isDark ? "text-blue-400" : "text-blue-600"}`;
 
@@ -54,7 +56,8 @@ export default function GuideUsage() {
   );
 
   const card = (children: ReactNode) => (
-    <section className={`rounded-xl border p-5 ${th.surface} ${th.border}`}>{children}</section>
+    <section role="tabpanel" tabIndex={0} id={`guide-panel-${chapter}`} aria-labelledby={`guide-tab-${chapter}`}
+      className={`rounded-xl border p-3 sm:p-5 ${th.surface} ${th.border}`}>{children}</section>
   );
 
   const heading = (text: string) => (
@@ -108,8 +111,26 @@ export default function GuideUsage() {
 
   return (
     <div className="space-y-4">
+      <div role="tablist" aria-label={t("guide_sub_usage")} className={`flex flex-wrap gap-1 rounded-xl border p-2 ${th.surface} ${th.border}`}>
+        {GUIDE_CHAPTERS.map((id) => (
+          <button key={id} type="button" role="tab" id={`guide-tab-${id}`}
+            aria-selected={chapter === id} aria-controls={`guide-panel-${id}`}
+            tabIndex={chapter === id ? 0 : -1}
+            className={`rounded-lg px-3 py-2 text-left text-xs font-medium ${chapter === id ? th.inner : th.textSecondary}`}
+            onClick={() => setChapter(id)}
+            onKeyDown={(event) => {
+              const next = nextGuideChapter(id, event.key);
+              if (!next) return;
+              event.preventDefault();
+              setChapter(next);
+              event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`#guide-tab-${next}`)?.focus();
+            }}>
+            {t(`guide_sec_${id}`)}
+          </button>
+        ))}
+      </div>
       {/* ─── 1. 手动使用 ─── */}
-      {card(
+      {chapter === "manual" && card(
         <>
           {heading(t("guide_sec_manual"))}
           {MANUAL_STEPS.map((step) => (
@@ -123,7 +144,7 @@ export default function GuideUsage() {
       )}
 
       {/* ─── 2. Agent 使用（推荐）─── */}
-      {card(
+      {chapter === "agent" && card(
         <>
           {heading(t("guide_sec_agent"))}
 
@@ -177,7 +198,7 @@ export default function GuideUsage() {
       )}
 
       {/* ─── 3. 因子表达式 ─── */}
-      {card(
+      {chapter === "expr" && card(
         <>
           {heading(t("guide_sec_expr"))}
           {paragraph(t("guide_fields_summary"))}
@@ -242,7 +263,7 @@ export default function GuideUsage() {
       )}
 
       {/* ─── 4. MCP run_batch ─── */}
-      {card(
+      {chapter === "batch" && card(
         <>
           {heading(t("guide_sec_batch"))}
           {paragraph(pick(RUN_BATCH_INTRO))}
@@ -280,7 +301,7 @@ export default function GuideUsage() {
       )}
 
       {/* ─── 5. 排障 ─── */}
-      {card(
+      {chapter === "trouble" && card(
         <>
           {heading(t("guide_sec_trouble"))}
           {TROUBLESHOOT.map((item) => (
