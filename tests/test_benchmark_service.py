@@ -620,7 +620,7 @@ def test_fetch_benchmark_returns_falls_back_to_legacy_chain(monkeypatch, tmp_pat
     monkeypatch.setattr(market_data, "_rqdatac_init", lambda: False)
     monkeypatch.setattr(market_data, "_baostock_login", lambda: pytest.fail("缓存命中时不该联网"))
 
-    out = market_data.fetch_benchmark_returns("hs300", "2024-01-01", "2024-01-31", cache_dir=str(tmp_path / "legacy"))
+    out = market_data._fetch_benchmark_returns_legacy("hs300", "2024-01-01", "2024-01-31", cache_dir=str(tmp_path / "legacy"))
     assert out is not None
     assert out.name == market_data.BENCHMARK_CODES["hs300"]["name"]
     assert len(out) == len(synthetic_frame()) - 1
@@ -634,7 +634,7 @@ def test_fetch_benchmark_returns_unsupported_benchmark_uses_old_chain(monkeypatc
     monkeypatch.setattr(market_data, "_rqdatac_init", lambda: False)
     monkeypatch.setattr(market_data, "_baostock_login", lambda: pytest.fail("缓存命中时不该联网"))
 
-    out = market_data.fetch_benchmark_returns("csi2000", "2024-01-01", "2024-01-31", cache_dir=str(tmp_path / "legacy"))
+    out = market_data._fetch_benchmark_returns_legacy("csi2000", "2024-01-01", "2024-01-31", cache_dir=str(tmp_path / "legacy"))
     assert out is not None
     # 未纳入星耀的名字仍按旧口径取 BENCHMARK_CODES 默认（hs300）显示名
     assert out.name == market_data.BENCHMARK_CODES["hs300"]["name"]
@@ -666,7 +666,7 @@ def test_fetch_benchmark_returns_routes_new_benchmarks_through_xingyao(monkeypat
 
 
 def test_offline_mode_never_touches_the_network(monkeypatch, tmp_path) -> None:
-    legacy_cache(tmp_path / "legacy")
+    monkeypatch.setattr(benchmark_service, "load_cache", lambda name: synthetic_frame())
     monkeypatch.setattr(market_data, "CACHE_ONLY", False)
     monkeypatch.setenv("QUANTGPT_OFFLINE", "1")
     monkeypatch.setattr(benchmark_service, "get_benchmark", lambda *a, **k: pytest.fail("离线不该联网"))
@@ -678,7 +678,7 @@ def test_offline_mode_never_touches_the_network(monkeypatch, tmp_path) -> None:
 
 
 def test_cache_only_mode_never_touches_the_network(monkeypatch, tmp_path) -> None:
-    legacy_cache(tmp_path / "legacy")
+    monkeypatch.setattr(benchmark_service, "load_cache", lambda name: synthetic_frame())
     monkeypatch.setattr(market_data, "CACHE_ONLY", True)
     monkeypatch.setattr(benchmark_service, "get_benchmark", lambda *a, **k: pytest.fail("缓存模式不该联网"))
     monkeypatch.setattr(market_data, "_rqdatac_init", lambda: False)
@@ -697,7 +697,7 @@ def test_benchmark_service_module_stays_out_of_the_import_graph_for_adata(monkey
         lambda name, display, start, end: pytest.approx(1.0),
     )
     monkeypatch.setattr(benchmark_service, "get_benchmark", lambda *a, **k: pytest.fail("adata 优先时不该走星耀"))
-    out = market_data.fetch_benchmark_returns("hs300", "2024-01-01", "2024-01-31")
+    out = market_data._fetch_benchmark_returns_legacy("hs300", "2024-01-01", "2024-01-31")
     assert out == pytest.approx(1.0)
 
 

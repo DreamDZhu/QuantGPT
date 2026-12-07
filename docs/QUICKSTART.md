@@ -5,7 +5,7 @@
 - Python 3.11 / 3.12（3.10 能装但依赖较新，3.14 太新）
 - Node.js 20+（可选，只为构建前端看板）
 - 行情数据：研究热路径读本地 **stockdb 镜像**（`QUANTGPT_MIRROR_DIR`，默认 `G:/ptrade/data/mirror`）；
-  没有镜像时回退旧网络源（baostock，低配额），或直接返回 `error_code="data_unavailable"`
+  指数成分、基准和 PIT 基本面来自星耀。缺失数据时不回退 Baostock 或 AkShare。
 - 表达式模式**不需要任何 API Key**。`LLM_API_KEY`（自然语言入口）与 `WQ_BRAIN_*`（可选外部平台）都是可选项
 
 ## 1. Clone & Setup

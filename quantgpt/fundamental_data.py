@@ -30,6 +30,11 @@ def _fundamental_source() -> str:
 
 
 def _fundamentals_source() -> str:
+    """PIT is built from XingYao; env overrides cannot enable retired providers."""
+    return "pit"
+
+
+def _legacy_fundamentals_source() -> str:
     """基本面取源顺序：``QUANTGPT_FUNDAMENTALS_SOURCE=pit|baostock|auto``（默认 ``auto``）。
 
     - ``auto``：本地 PIT 面板可用即用 PIT，否则回退 rqdatac/baostock；
@@ -1203,9 +1208,8 @@ def _pit_can_supply(field: str) -> bool:
 
 
 def _mirror_valuation_columns_available() -> bool:
-    """提交前（还没有行情帧）按配置判断：``QUANTGPT_DATA_SOURCE=mirror`` 的行情帧一定带
-    ``raw_close`` / ``pe_ttm`` / ``pb`` / ``total_mv`` / ``float_mv``（stockdb 镜像列）。"""
-    return (os.environ.get("QUANTGPT_DATA_SOURCE") or "legacy").strip().lower() == "mirror"
+    """Preflight may plan on mirror columns; runtime checks the actual frame."""
+    return True
 
 
 def _derivable_locally(field: str, market_df: pd.DataFrame | None) -> bool:

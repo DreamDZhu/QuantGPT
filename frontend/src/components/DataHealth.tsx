@@ -555,14 +555,14 @@ export default function DataHealth() {
             )}
           </div>
 
-          {/* baostock 备用源 */}
+          {/* Historical Baostock data only */}
           <div className={innerCard}>
             <div className="flex items-center justify-between gap-2">
               <span className={`flex items-center gap-1.5 text-sm font-semibold ${th.textPrimary}`}>
                 <Snowflake className={`h-4 w-4 ${baostock?.blocked_now ? "text-sky-500" : "text-gray-400"}`} />
                 {t("dh_src_baostock")}
               </span>
-              {badge(th, !!baostock && baostock.available === true, t("dh_available"), t("dh_unavailable"))}
+              {badge(th, false, t("dh_source_retired"), t("dh_source_retired"))}
             </div>
             <p className={`mt-1 text-[11px] ${th.textSecondary}`}>{t("dh_role_baostock")}</p>
             {!baostock ? (

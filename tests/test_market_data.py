@@ -238,36 +238,15 @@ class TestForwardReturns:
 
 # ─── fetch_stocks with cache only ────────────────────────────────
 
-class TestFetchStocksCacheOnly:
-    def test_returns_cached_data(self):
-        with tempfile.TemporaryDirectory() as td:
-            f = MarketDataFetcher(cache_dir=td)
-            dates = pd.date_range("2024-01-02", "2024-03-29", freq="B")
-            df = pd.DataFrame({
-                "trade_date": dates,
-                "stock_code": ["sh.600519"] * len(dates),
-                "close": np.random.uniform(1700, 1900, len(dates)),
-                "volume": np.random.uniform(1e6, 5e6, len(dates)),
-                "amount": np.random.uniform(1e9, 5e9, len(dates)),
-            })
-            f._save_cache("sh.600519", df)
-            result = f.fetch_stocks(["sh.600519"], "2024-01-02", "2024-03-29")
-            assert result is not None
-            assert len(result) > 0
-            assert "vwap" in result.columns
-
-    def test_vwap_computed(self):
-        with tempfile.TemporaryDirectory() as td:
-            f = MarketDataFetcher(cache_dir=td)
-            dates = pd.date_range("2024-01-02", "2024-01-31", freq="B")
-            df = pd.DataFrame({
-                "trade_date": dates,
-                "stock_code": ["sh.600519"] * len(dates),
-                "close": [1800.0] * len(dates),
-                "volume": [1_000_000.0] * len(dates),
-                "amount": [1_800_000_000.0] * len(dates),
-            })
-            f._save_cache("sh.600519", df)
-            result = f.fetch_stocks(["sh.600519"], "2024-01-02", "2024-01-31")
-            assert result is not None
-            assert result["vwap"].iloc[0] == pytest.approx(1800.0)
+class TestFetchStocksMirror:
+    def test_vwap_comes_from_mirror_turnover_not_legacy_cache(self, tmp_path, monkeypatch):
+        path = tmp_path / "daily.parquet"
+        pd.DataFrame({
+            "date": [20240102, 20240103],
+            "open": [10., 11.], "high": [10., 11.], "low": [10., 11.], "close": [10., 11.],
+            "volume": [100., 0.], "amount": [1000., 0.], "pct_chg": [0., 0.],
+        }).to_parquet(path)
+        monkeypatch.setattr("quantgpt.market_data._mirror_file_path", lambda code: path)
+        result = MarketDataFetcher(cache_dir=tmp_path).fetch_stocks(["sh.600519"], "2024-01-02", "2024-01-31")
+        assert result["vwap"].iloc[0] == pytest.approx(10.)
+        assert pd.isna(result["vwap"].iloc[1])

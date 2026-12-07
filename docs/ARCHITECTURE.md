@@ -112,21 +112,20 @@ Rank-based 分组回测引擎。
 
 ## 4. Data Pipeline
 
-三个数据源 + 只读镜像 + 每日同步编排（真源 `quantgpt/market_data.py`、`quantgpt/sync_orchestrator.py`）。
+stockdb 只读镜像 + 星耀/PIT + 每日同步编排（真源 `quantgpt/market_data.py`、`quantgpt/sync_orchestrator.py`）。
 
 ```
 Request
   │
   ├──▶ stockdb 本地 parquet 镜像（QUANTGPT_MIRROR_DIR，默认 G:/ptrade/data/mirror）
-  │       权威源：日K + 复权 + 指数；只读，产品侧不写镜像
+  │       权威源：日K + 复权；只读，产品侧不写镜像
   │       缺失时按 stale_data / missing_data / data_unavailable 明确报错，不静默补零
-  ├──▶ 星耀 xingyao-test HTTP（基本面与 PIT 面板、指数成分、60m、实时行情）
-  └──▶ baostock（备用/兜底：跨进程会话锁，官方禁止并发）
+  └──▶ 星耀（指数成分、基准和 PIT 基本面；另提供 60m 与实时行情）
 ```
 
 **股票池**：参数校验接受 7 个值（`schemas.py:VALID_UNIVERSES`）—— `small_scale`、`hs300`、`zz500`/`csi500`、`csi1000`、`csi2000`、`sz50`；
 MCP 的 `list_universes` 只描述其中 5 个（small_scale/hs300/csi500/csi1000/csi2000）并给出基准配对口径。
-成分按时点还原（星耀时点成分优先，`universe_date` 可显式指定），回看区间包含已退市样本。
+成分按时点还原（指数股票池只用星耀时点成分，`universe_date` 可显式指定），回看区间包含已退市样本。
 
 **PIT 基本面面板**（`pit_fundamentals.py` / `pit_catalog.py`）：4 类共 32 个时点指标，目录另有 4 个日频派生估值
 （`pe`/`pb`/`ps`/`dividend_yield`，由不复权收盘价派生）。口径：`ANN_DATE + 1 个交易日` 生效；缺失保留 NaN（不补 0、不均值）；

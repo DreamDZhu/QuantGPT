@@ -1,9 +1,4 @@
-"""Optional market data backend powered by adata.
-
-Enable with QUANTGPT_DATA_BACKEND=adata (requires: pip install 'quantgpt[adata]').
-Only daily bars and benchmark returns go through adata; universes, fundamentals
-and industry data stay in their existing modules.
-"""
+"""Archived adata adapter. Not reachable from research market-data entry points."""
 
 from __future__ import annotations
 

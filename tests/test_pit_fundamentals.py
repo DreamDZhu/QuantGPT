@@ -337,6 +337,7 @@ def test_unavailable_message_is_bilingual_and_specific(xy_root, monkeypatch) -> 
 
 
 def test_missing_panel_error_names_the_rebuild_state(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fundamental_data, "_fundamentals_source", fundamental_data._legacy_fundamentals_source)
     stub_rq(monkeypatch)
     stub_baostock(monkeypatch, error=BaostockBlocked("baostock 本地冻结中（模拟官方黑名单），剩余 1h30m，冻结截止 2026-12-05 22:37:25"))
     with pytest.raises(FundamentalDataUnavailable) as exc:
@@ -363,6 +364,7 @@ def test_auto_prefers_pit_and_never_touches_baostock(xy_root, monkeypatch) -> No
 
 
 def test_auto_falls_back_to_baostock_when_panel_missing(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fundamental_data, "_fundamentals_source", fundamental_data._legacy_fundamentals_source)
     stub_rq(monkeypatch)
     quarterly = pd.DataFrame({
         "stock_code": [UNIVERSE[0], UNIVERSE[1]],
@@ -386,6 +388,7 @@ def test_pit_mode_does_not_call_baostock_even_when_unavailable(xy_root, monkeypa
 
 
 def test_baostock_mode_skips_pit_even_when_panel_is_ready(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fundamental_data, "_fundamentals_source", fundamental_data._legacy_fundamentals_source)
     write_panel(xy_root, mock_rows())
     stub_rq(monkeypatch)
     quarterly = pd.DataFrame({
@@ -414,6 +417,7 @@ def test_unknown_source_value_falls_back_to_auto(xy_root, monkeypatch) -> None:
 
 
 def test_baostock_fallback_does_not_overwrite_pit_supplied_field(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fundamental_data, "_fundamentals_source", fundamental_data._legacy_fundamentals_source)
     """roe 走 PIT（TTM），pb 只能走 baostock：混合请求里 roe 不能被 baostock 的 roeAvg 顶掉。"""
     write_panel(xy_root, mock_rows())
     stub_rq(monkeypatch)
@@ -433,6 +437,7 @@ def test_baostock_fallback_does_not_overwrite_pit_supplied_field(xy_root, monkey
 
 
 def test_baostock_blocked_is_reported_for_the_fields_it_blocks(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fundamental_data, "_fundamentals_source", fundamental_data._legacy_fundamentals_source)
     """PIT 能供 roe，pb 只能 baostock 且被冻结：报错只点名 pb，并给两个源的状态。"""
     write_panel(xy_root, mock_rows())
     stub_rq(monkeypatch)
@@ -537,7 +542,7 @@ def test_task_error_text_is_readable_not_internal_error(xy_root, monkeypatch) ->
     assert "内部错误" not in error
     assert "基本面字段不可用" in error and "roe" in error
     assert "PIT 面板未就绪" in error
-    assert "baostock" in error and "冻结" in error
+    assert "冻结" not in error
     assert "[EN]" in error
 
 

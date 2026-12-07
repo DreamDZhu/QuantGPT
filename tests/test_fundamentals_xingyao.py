@@ -545,6 +545,7 @@ def _market_df() -> pd.DataFrame:
 def test_fundamental_data_default_off_does_not_touch_xingyao(monkeypatch) -> None:
     from quantgpt import fundamental_data
 
+    monkeypatch.setattr(fundamental_data, "_fundamentals_source", fundamental_data._legacy_fundamentals_source)
     monkeypatch.delenv("QUANTGPT_FUNDAMENTAL_SOURCE", raising=False)
     monkeypatch.setattr(
         fx, "latest_snapshot", lambda: pytest.fail("默认关闭时不该读星耀缓存")
@@ -563,6 +564,7 @@ def test_fundamental_data_switch_reads_xingyao_cache(monkeypatch, tmp_path) -> N
     from quantgpt import fundamental_data
 
     pull_compute("600519", client=FakeXingYao(payload=compute_payload(categories={**safety_categories(), **valuation_categories()})))
+    monkeypatch.setattr(fundamental_data, "_fundamentals_source", fundamental_data._legacy_fundamentals_source)
     monkeypatch.setenv("QUANTGPT_FUNDAMENTAL_SOURCE", "xingyao")
     out = fundamental_data.enrich_market_data(_market_df(), {"debt_ratio", "pe"}, ["sh.600519"], "2025-01-01", "2026-12-01")
 

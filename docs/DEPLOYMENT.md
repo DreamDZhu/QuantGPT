@@ -196,3 +196,19 @@ DATABASE_URL=postgresql+asyncpg://quantgpt:password@host.docker.internal:5433/qu
 1. 确认 `cwd` 是绝对路径
 2. 在项目目录下手动运行 `python3 -m quantgpt` 检查是否有报错
 3. 确认 `.env` 文件编码正确且无语法错误
+
+## 研究数据源
+
+| 数据 | 唯一运行来源 |
+| --- | --- |
+| A 股日线、估值输入和行业映射 | stockdb 镜像 / 本地申万映射 |
+| 指数时点成分、指数基准 | 星耀服务及其对应本地缓存 |
+| 财务因子 | 星耀构建的本地 PIT 面板 |
+
+日常更新走 `python -m quantgpt.sync_orchestrator`；旧预热脚本及快捷刷新入口已停用。
+Baostock、AkShare、RQData 和 adata 不参与研究取数，也不使用它们的旧行情、成分或基准缓存。
+旧环境变量 `QUANTGPT_DATA_SOURCE=legacy`、`QUANTGPT_DATA_BACKEND=adata`、
+`QUANTGPT_FUNDAMENTALS_SOURCE=baostock` 或 `QUANTGPT_LEGACY_REFRESH=1` 不会重新启用旧链路。
+若镜像、星耀指数或 PIT 缺数据，按模块报告缺失，不跨供应商补齐。
+旧数据健康接口中的 Baostock 栏只展示历史守卫记录。
+当前星耀映射未覆盖中证 2000（`csi2000`）；涉及该指数的请求会报告数据缺失，不再用旧源推导成分或借用其他基准。

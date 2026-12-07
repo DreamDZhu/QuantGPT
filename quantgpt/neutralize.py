@@ -210,7 +210,7 @@ def get_industry_data(stock_codes: list) -> pd.DataFrame | None:
 
     优先使用 stockdb 申万映射（data/industry/industry_sw.parquet，
     export_industry.py 生成；QUANTGPT_INDUSTRY_SW=sw1|sw2|sw3，默认 sw1），
-    其次月度缓存表，最后 baostock。
+    不再读取旧供应商的月度缓存或访问 Baostock。
     """
     import os
 
@@ -235,6 +235,13 @@ def get_industry_data(stock_codes: list) -> pd.DataFrame | None:
         except Exception as e:
             logger.warning(f"industry_sw 读取失败，回退月度表: {e}")
 
+    logger.warning("stockdb 行业映射不可用；不回退 Baostock。")
+    return None
+
+
+def _get_industry_data_legacy(stock_codes: list) -> pd.DataFrame | None:
+    """Archived monthly/vendor path; not used by research."""
+    cache_dir = _PROJECT_ROOT / "data" / "industry"
     # 2) 月度缓存
     month_key = time.strftime("%Y-%m")
     cache_path = cache_dir / f"industry_{month_key}.parquet"

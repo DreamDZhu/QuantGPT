@@ -113,6 +113,10 @@ def prewarm_dividends(stock_codes: list, batch_size: int = 50):
 
 
 def main():
+    raise SystemExit("旧数据预热命令已停用；请运行 python -m quantgpt.sync_orchestrator 更新 stockdb 镜像和星耀/PIT。")
+
+
+def _legacy_main():
     global START_DATE, END_DATE
     parser = argparse.ArgumentParser(description="Pre-warm QuantGPT data caches")
     parser.add_argument("--universe", default="all", help="Universe to warm: all|hs300|csi500|csi1000|csi2000")

@@ -675,8 +675,8 @@ def _xingyao_section(as_of: int, problems: list[str]) -> dict:
 
 
 def _baostock_section() -> dict:
-    """baostock 守卫视图（备用源；必须经配额/黑名单守卫）。"""
-    fallback = {"role": "备用源（低配额，必须走 baostock_guard）", "available": False,
+    """只读历史 Baostock 守卫状态，不表示供应商仍在使用。"""
+    fallback = {"role": "已停用（仅历史守卫记录）", "active": False, "available": False,
                 "used": None, "limit": None, "remaining": None, "blocked_until": None,
                 "blocked_until_iso": None, "blocked_now": None, "year_blacklist_events": None}
     try:
@@ -691,7 +691,8 @@ def _baostock_section() -> dict:
         except (TypeError, ValueError, OSError):
             iso = None
     return {
-        "role": "备用源（低配额，必须走 baostock_guard）",
+        "role": "已停用（仅历史守卫记录）",
+        "active": False,
         "available": True,
         "date": state.get("date"),
         "used": state.get("used"),

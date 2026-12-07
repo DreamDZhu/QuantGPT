@@ -2,7 +2,7 @@
 Copyright (c) 2026 Miasyster. Licensed under the MIT License.
 https://github.com/Miasyster/QuantGPT
 
-baostock + akshare (free) + Parquet caching. rqdatac optional.
+Daily quotes use the stockdb mirror; index membership and benchmarks use XingYao.
 """
 
 import logging
@@ -161,6 +161,10 @@ def enable_rqdatac():
 # ─── baostock helpers (unchanged) ──────────────────────────────────
 
 def _baostock_login():
+    raise RuntimeError("Baostock 已停用；请使用 stockdb 镜像和星耀/PIT。")
+
+
+def _baostock_login_legacy():
     """Login to baostock, return True on success.
 
     官方限流规则已在本地守卫中强制执行（见 quantgpt/baostock_guard.py）：
@@ -233,9 +237,7 @@ def get_universe(name: str, date: str | None = None) -> list[str]:
     """Return stock code list for a named universe.
 
     Supports: small_scale (static), hs300, sz50 (上证50, T10), csi500/zz500, csi1000, csi2000.
-    优先：星耀时点成分（T2，quantgpt/universe_service.py，按 INDATE/OUTDATE 复任
-    意历史时点的成分）；星耀无缓存、返回 None 或抛错时，回退旧逻辑
-    （月份文件缓存 → rqdatac → baostock），旧行为不变。
+    指数成分只取星耀时点数据；不使用旧月份缓存或替代供应商。
     """
     if name in UNIVERSES:
         return UNIVERSES[name]
@@ -244,7 +246,7 @@ def get_universe(name: str, date: str | None = None) -> list[str]:
         codes = _try_xingyao_universe(name, date)
         if codes:
             return codes
-        return _fetch_index_constituents(name, date)
+        raise ValueError(f"星耀 (XingYao) 缺少 {name} 在 {date or '今天'} 的时点成分。")
 
     raise ValueError(
         "Unknown universe: "
@@ -253,7 +255,7 @@ def get_universe(name: str, date: str | None = None) -> list[str]:
 
 
 def _try_xingyao_universe(name: str, date: str | None) -> list[str] | None:
-    """星耀时点成分；任何失败（含返回 None）都返回 None，让调用方回退旧数据源。
+    """星耀时点成分；失败时返回 None，由入口报告数据缺失。
 
     缓存表缺失时先 refresh 一次（联网一次、落 parquet、之后纯本地）。
     CACHE_ONLY / QUANTGPT_OFFLINE 下不联网，只读已有缓存。
@@ -628,21 +630,17 @@ class MarketDataFetcher:
         start_date: str,
         end_date: str,
     ) -> pd.DataFrame | None:
-        """数据源分发（QUANTGPT_DATA_SOURCE=mirror|legacy，默认 legacy 直至切换）。"""
-        source = os.environ.get("QUANTGPT_DATA_SOURCE", "legacy").strip().lower()
-        if source == "mirror":
-            return self._fetch_stocks_mirror(stock_codes, start_date, end_date)
-        return self._fetch_stocks_legacy(stock_codes, start_date, end_date)
+        """Read daily A-share quotes from the stockdb mirror only."""
+        return self._fetch_stocks_mirror(stock_codes, start_date, end_date)
 
     # ---- mirror（stockdb 镜像）数据源 ----
 
     def _fetch_stocks_mirror(self, stock_codes: list[str], start_date: str, end_date: str) -> pd.DataFrame | None:
         """从 data/mirror/daily/*.parquet 读取；qfq 列按 QUANTGPT_PRICE_ADJ（默认 qfq）供因子使用。
 
-        QUANTGPT_OFFLINE=1（默认开启于切换后）时缺码只报告不联网；否则缺码回退 legacy 链路补拉。
+        缺失行情只报告，不调用外部替代数据源。
         """
         adj = os.environ.get("QUANTGPT_PRICE_ADJ", "qfq").strip().lower()
-        offline = os.environ.get("QUANTGPT_OFFLINE", "0").strip() == "1"
         s_int = int(pd.Timestamp(start_date).strftime("%Y%m%d"))
         e_int = int(pd.Timestamp(end_date).strftime("%Y%m%d"))
         frames: list[pd.DataFrame] = []
@@ -670,6 +668,7 @@ class MarketDataFetcher:
                 "close": df["q_close"] if adj == "qfq" and "q_close" in df.columns else df["close"],
                 "volume": df["volume"],
                 "amount": df["amount"],
+                "vwap": df["amount"] / df["volume"].replace(0, np.nan),
                 "pct_change": df["pct_chg"],
                 # 不复权收盘价：估值派生（pe/pb/total_share/float_share/dividend_yield）的分母
                 # 必须是原始价（复权价会系统性低估 PE/PB）。见 fundamental_data.derive_valuation_fields。
@@ -681,11 +680,6 @@ class MarketDataFetcher:
             frames.append(out)
         if missing:
             logger.warning(f"[mirror] 缺码 {len(missing)} 只: {missing[:10]}{'...' if len(missing) > 10 else ''}")
-            if not offline:
-                logger.info(f"[mirror] 缺码回退 legacy 链路补拉 {len(missing)} 只")
-                legacy = self._fetch_stocks_legacy(missing, start_date, end_date)
-                if legacy is not None and len(legacy) > 0:
-                    frames.append(legacy)
         if not frames:
             return None
         result = pd.concat(frames, ignore_index=True)
@@ -809,7 +803,7 @@ class MarketDataFetcher:
 
 
 def _try_xingyao_benchmark(name: str, start_date: str | None, end_date: str | None) -> pd.Series | None:
-    """星耀基准指数日K（T3）；任何失败返回 None，让调用方回退旧链路。
+    """星耀基准指数日K；失败时返回 None，由入口报告数据缺失。
 
     - 不支持的基准（csi2000）与任何 BenchmarkServiceError/XingYaoError 都在这里吞掉；
       T10 起 sh000001（上证指数）与 sz50（上证50）已是受支持的名字。
@@ -819,7 +813,7 @@ def _try_xingyao_benchmark(name: str, start_date: str | None, end_date: str | No
     try:
         from . import benchmark_service  # 延迟 import：不依赖星耀可用
     except Exception as e:  # pragma: no cover - 模块缺失/依赖异常
-        logger.warning(f"[xingyao] benchmark_service 不可用，回退旧基准链路: {e}")
+        logger.warning(f"[xingyao] benchmark_service 不可用: {e}")
         return None
 
     offline = CACHE_ONLY or os.environ.get("QUANTGPT_OFFLINE", "").lower() in ("1", "true", "yes")
@@ -841,11 +835,25 @@ def _try_xingyao_benchmark(name: str, start_date: str | None, end_date: str | No
         logger.info(f"[xingyao] 基准 {name}: {len(ret)} 天（{len(frame)} 根日线）")
         return ret
     except Exception as e:
-        logger.warning(f"[xingyao] 基准 {name} 获取失败，回退旧基准链路: {e}")
+        logger.warning(f"[xingyao] 基准 {name} 获取失败: {e}")
         return None
 
 
 def fetch_benchmark_returns(
+    benchmark: str, start_date: str | None = None, end_date: str | None = None,
+    cache_dir: str | None = None,
+) -> pd.Series:
+    """Fetch benchmark returns from XingYao only; legacy cache paths are ignored."""
+    if not isinstance(benchmark, str) or not benchmark.strip() or benchmark.strip() == "auto":
+        raise ValueError("取基准必须显式指定名字 / benchmark must be resolved explicitly before fetching")
+    name = benchmark.strip()
+    returns = _try_xingyao_benchmark(name, start_date, end_date)
+    if returns is None:
+        raise ValueError(f"星耀 (XingYao) 缺少基准 {name} 的日收益数据。")
+    return returns
+
+
+def _fetch_benchmark_returns_legacy(
     benchmark: str,
     start_date: str | None = None,
     end_date: str | None = None,
@@ -980,6 +988,10 @@ def fetch_benchmark_returns(
 
 
 def _fetch_akshare(bs_code: str, start_date: str, end_date: str) -> pd.DataFrame | None:
+    raise RuntimeError("AkShare 已停用；请使用 stockdb 镜像。")
+
+
+def _fetch_akshare_legacy(bs_code: str, start_date: str, end_date: str) -> pd.DataFrame | None:
     """Fetch single stock daily data from akshare (东方财富).
 
     Args:
@@ -1116,6 +1128,10 @@ def fetch_universe_market_data(
 
 
 def refresh_all_cached_stocks():
+    raise RuntimeError("旧数据刷新已停用；请运行 stockdb/星耀增量同步。")
+
+
+def _refresh_all_cached_stocks_legacy():
     """Refresh all cached stock data with incremental updates.
 
     Data source priority: akshare (same-day data) → baostock (fallback).
@@ -1210,6 +1226,10 @@ def _refresh_all_cached_stocks_impl():
 
 
 def refresh_all_stocks_full(stock_codes: list[str] | None = None, start_date: str | None = None, end_date: str | None = None):
+    raise RuntimeError("旧数据刷新已停用；请运行 stockdb/星耀增量同步。")
+
+
+def _refresh_all_stocks_full_legacy(stock_codes: list[str] | None = None, start_date: str | None = None, end_date: str | None = None):
     """Full refresh via rqdatac. Manual trigger only.
 
     Fetches complete history for given stocks (or all cached stocks) and
@@ -1257,6 +1277,10 @@ def refresh_all_stocks_full(stock_codes: list[str] | None = None, start_date: st
 
 
 def refresh_all_stocks_rqdatac_incremental():
+    raise RuntimeError("旧数据刷新已停用；请运行 stockdb/星耀增量同步。")
+
+
+def _refresh_all_stocks_rqdatac_incremental_legacy():
     """Incremental refresh via rqdatac. Manual trigger only.
 
     Same logic as the daily akshare/baostock refresh, but uses rqdatac

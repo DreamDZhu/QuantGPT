@@ -128,10 +128,11 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   dh_sources: { zh: "数据源清单", en: "Data Sources" },
   dh_src_stockdb: { zh: "stockdb 本地镜像", en: "stockdb Local Mirror" },
   dh_src_xingyao: { zh: "星耀服务", en: "Xingyao Service" },
-  dh_src_baostock: { zh: "baostock 备用源", en: "baostock Backup" },
+  dh_src_baostock: { zh: "Baostock（已停用）", en: "Baostock (retired)" },
   dh_role_stockdb: { zh: "本地权威源：日K 全历史 + 复权表，研究热路径只读 parquet", en: "Local source of truth: full daily history + adjustment tables, read-only parquet on the research hot path" },
   dh_role_xingyao: { zh: "基本面 / 指数成分 / 基准 + 60 分钟主源；日K 仅用于与镜像对账", en: "Fundamentals / index constituents / benchmarks + primary 60-minute source; daily bars only for mirror reconciliation" },
-  dh_role_baostock: { zh: "低配额备用源，必须经 baostock_guard 调用", en: "Low-quota backup source, must go through baostock_guard" },
+  dh_source_retired: { zh: "已停用", en: "Retired" },
+  dh_role_baostock: { zh: "仅展示旧配额记录，不参与取数", en: "Historical quota records only; not a data source" },
   // 数据集分组
   dh_ds_meta: { zh: "镜像元数据", en: "Mirror Meta" },
   dh_ds_daily: { zh: "日K", en: "Daily Bars" },
@@ -197,7 +198,7 @@ const MESSAGES: Record<string, { zh: string; en: string }> = {
   dh_sync_step_name: { zh: "步骤", en: "Step" },
   dh_sync_mirror: { zh: "镜像新鲜度", en: "Mirror Freshness" },
   dh_sync_60m: { zh: "星耀 60m 新鲜度", en: "Xingyao 60m Freshness" },
-  dh_sync_quota: { zh: "baostock 配额", en: "baostock Quota" },
+  dh_sync_quota: { zh: "Baostock 历史配额", en: "Historical Baostock quota" },
   // 星耀 ↔ stockdb 对账区块
   dh_compare: { zh: "星耀 ↔ stockdb 对账", en: "Xingyao ↔ stockdb Reconciliation" },
   dh_compare_desc: { zh: "同一交易日两侧均取不复权 close/volume/amount，正常应≈0；>1% 需排查", en: "Both sides use unadjusted close/volume/amount for the same trading day; expected ≈ 0, anything > 1% needs investigation" },

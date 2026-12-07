@@ -167,7 +167,7 @@ class TestEnrichMarketData:
         def reject_login():
             pytest.fail("Missing-field unit test must not log in to Baostock")
 
-        monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "baostock")
+        monkeypatch.setattr(fundamental_data, "_fundamentals_source", lambda: "baostock")
         monkeypatch.setattr(fundamental_data, "enrich_with_fundamentals_rq", lambda *a, **k: None)
         calls = []
 

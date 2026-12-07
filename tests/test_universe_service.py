@@ -422,46 +422,50 @@ def test_get_universe_refreshes_then_uses_xingyao_when_cache_missing(monkeypatch
     assert seen == ["csi500"]
 
 
-def test_get_universe_falls_back_to_old_path_when_xingyao_has_no_data(monkeypatch) -> None:
+def test_get_universe_reports_missing_xingyao_data(monkeypatch) -> None:
     monkeypatch.setattr(market_data, "CACHE_ONLY", False)
     monkeypatch.delenv("QUANTGPT_OFFLINE", raising=False)
     monkeypatch.setattr(universe_service, "members", lambda name, date=None: None)
     monkeypatch.setattr(universe_service, "refresh", lambda name: 0)
-    monkeypatch.setattr(market_data, "_fetch_index_constituents", lambda name, date=None: ["sh.600519"])
+    monkeypatch.setattr(market_data, "_fetch_index_constituents", lambda *a, **k: pytest.fail("retired universe provider"))
 
-    assert market_data.get_universe("hs300", "2024-06-28") == ["sh.600519"]
+    with pytest.raises(ValueError, match="XingYao"):
+        market_data.get_universe("hs300", "2024-06-28")
 
 
-def test_get_universe_falls_back_when_xingyao_raises(monkeypatch) -> None:
+def test_get_universe_reports_xingyao_failure(monkeypatch) -> None:
     from quantgpt.xingyao_client import XingYaoError
 
     def boom(name: str, date: str | None = None) -> list[str] | None:
         raise XingYaoError("NETWORK", "Connection refused")
 
     monkeypatch.setattr(universe_service, "members", boom)
-    monkeypatch.setattr(market_data, "_fetch_index_constituents", lambda name, date=None: ["sh.600519"])
+    monkeypatch.setattr(market_data, "_fetch_index_constituents", lambda *a, **k: pytest.fail("retired universe provider"))
 
-    assert market_data.get_universe("hs300", "2024-06-28") == ["sh.600519"]
+    with pytest.raises(ValueError, match="XingYao"):
+        market_data.get_universe("hs300", "2024-06-28")
 
 
 def test_get_universe_cache_only_does_not_hit_the_network(monkeypatch) -> None:
     monkeypatch.setattr(market_data, "CACHE_ONLY", True)
     monkeypatch.setattr(universe_service, "members", lambda name, date=None: None)
     monkeypatch.setattr(universe_service, "refresh", lambda name: pytest.fail("缓存模式不该联网刷新"))
-    monkeypatch.setattr(market_data, "_fetch_index_constituents", lambda name, date=None: [])
+    monkeypatch.setattr(market_data, "_fetch_index_constituents", lambda *a, **k: pytest.fail("retired universe provider"))
 
-    assert market_data.get_universe("hs300", "2024-06-28") == []
+    with pytest.raises(ValueError, match="XingYao"):
+        market_data.get_universe("hs300", "2024-06-28")
 
 
-def test_get_universe_csi2000_uses_old_derivation(monkeypatch) -> None:
+def test_get_universe_does_not_derive_csi2000_from_other_sources(monkeypatch) -> None:
     # csi2000 不在 INDEX_CODES：members 抛错 → 回退旧逻辑（不排除它）
     def boom(name: str, date: str | None = None) -> list[str] | None:
         raise UniverseServiceError("不支持的指数: csi2000")
 
     monkeypatch.setattr(universe_service, "members", boom)
-    monkeypatch.setattr(market_data, "_fetch_index_constituents", lambda name, date=None: ["sh.600001"])
+    monkeypatch.setattr(market_data, "_fetch_index_constituents", lambda *a, **k: pytest.fail("retired universe provider"))
 
-    assert market_data.get_universe("csi2000", "2024-06-28") == ["sh.600001"]
+    with pytest.raises(ValueError, match="XingYao"):
+        market_data.get_universe("csi2000", "2024-06-28")
 
 
 def test_get_universe_static_universe_still_short_circuits(monkeypatch) -> None:

@@ -50,24 +50,24 @@ def test_disabled_by_default(monkeypatch):
 
 
 def test_never_requests_rqdatac(enabled):
-    market_data.MarketDataFetcher().fetch_stocks(["sh.600519"], "2024-01-01", "2024-01-31")
+    adata_backend.fetch_stocks(["sh.600519"], "2024-01-01", "2024-01-31")
     assert FakeClient.instances[0].provider_priority == ["baostock", "akshare"]
 
 
 def test_fetch_stocks_adds_vwap(enabled):
-    df = market_data.MarketDataFetcher().fetch_stocks(["sh.600519"], "2024-01-01", "2024-01-31")
+    df = adata_backend.fetch_stocks(["sh.600519"], "2024-01-01", "2024-01-31")
     assert df["vwap"].iloc[0] == 10.0
     assert pd.isna(df["vwap"].iloc[1])
 
 
 def test_benchmark_returns_match_legacy_shape(enabled):
-    ret = market_data.fetch_benchmark_returns("hs300", "2024-01-01", "2024-01-31")
+    ret = adata_backend.fetch_benchmark_returns("hs300", market_data.BENCHMARK_CODES["hs300"]["name"], "2024-01-01", "2024-01-31")
     assert ret.name == market_data.BENCHMARK_CODES["hs300"]["name"]
     assert ret.index.tolist() == [pd.Timestamp("2024-01-03")]
     assert ret.tolist() == [0.01]
 
 
-def test_cache_only_mode_does_not_use_adata(enabled, monkeypatch, tmp_path):
-    monkeypatch.setattr(market_data, "CACHE_ONLY", True)
+def test_research_fetch_does_not_use_adata_even_when_configured(enabled, monkeypatch, tmp_path):
+    monkeypatch.setattr(market_data, "_mirror_file_path", lambda code: None)
     market_data.MarketDataFetcher(cache_dir=str(tmp_path)).fetch_stocks(["sh.600519"], "2024-01-01", "2024-01-31")
     assert FakeClient.instances == []

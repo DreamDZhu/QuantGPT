@@ -63,7 +63,7 @@ LLM Agent (Claude Code / Claude Desktop / Codex CLI)
     ├── Research Integrity Layer   ← 让「同一把尺」可追溯
     │   ├── EvalProfile (评价口径档案 + sha256 指纹，任务提交时冻结快照)
     │   ├── PIT 基本面面板 (32 个时点指标，ANN_DATE+1 生效，缺失=NaN)
-    │   ├── 三源数据 (stockdb 镜像 / 星耀 / baostock 备用) + 每日 18:00 同步编排
+    │   ├── stockdb 日线镜像 + 星耀/PIT + 每日 18:00 同步编排
     │   └── 统一错误语义 (error_code + retryable) 与报告三态
     │
     └── Knowledge Base             ← 跨会话知识资产（canonical: reports/knowledge/）
@@ -87,7 +87,7 @@ QuantGPT 的模式是：**人类定义目标 → Agent 自治研究 → 人类�
 | MCP 工具 | **18 个**（12 本地研究 + 6 WQ BRAIN 可选） |
 | 表达式算子 | **76 个算子名**（本地分派 46 个：45 个真正本地可算 + `indneutralize` 仅语法通过；仅 WQ 远程 30 个），14 个 Alpha101 别名，9 列行情，48 个基本面字段 |
 | 批量研究 | MCP `run_batch`：逐条预检、逐条错误、瞬态重试、断点续跑、默认异步报告 |
-| 数据 | 三源（stockdb 镜像为权威源、星耀取基本面/成分、baostock 备用）；每日 18:00 同步编排 + 数据健康端点 |
+| 数据 | stockdb 镜像取日线，星耀取指数成分、基准及 PIT 基本面；每日 18:00 同步编排 + 数据健康端点 |
 | 评价口径 | EvalProfile 档案（sha256 指纹）；任务提交时冻结快照，评分可追溯到同一把尺 |
 | 评分/报告口径 | **Top 组多头（long-only）**为主；`strategy_sharpe` 用于评分，多空 `long_short_sharpe` 仅作诊断；成本按多空两腿分别扣除，不把空头成本加回 |
 | 时点基本面 | PIT 面板 32 个指标（4 类，目录 36 项含 4 个日频派生），`ANN_DATE+1` 生效，缺失保留 NaN；目录见 `GET /api/v1/pit/catalog` |
@@ -272,7 +272,7 @@ HTTP 面等价脚本：`scripts/factor_miner.py::batch_evaluate(server, expressi
 │  Interface  │  │  Expression Parser   │   │  ┌─────────────────┐  │
 │             │  │  76 operators        │   │  │ stockdb mirror   │  │
 │ MCP 18 tools│  │  local + wq modes    │   │  │ xingyao HTTP     │  │
-│ REST API    │  └──────────┬───────────┘   │  │ baostock (bak)   │  │
+│ REST API    │  └──────────┬───────────┘   │  │ PIT panel        │  │
 │ Web UI      │  ┌──────────▼───────────┐   │  │ read-only mirror │  │
 │ (monitor)   │  │  Backtest Engine     │   │  └─────────────────┘  │
 │             │  │  Rank-based grouping │   │                       │
@@ -303,7 +303,7 @@ HTTP 面等价脚本：`scripts/factor_miner.py::batch_evaluate(server, expressi
 | Backend | Python 3.11+, FastAPI, uvicorn, SQLAlchemy 2.0 async |
 | Database | SQLite (default, zero-config) / PostgreSQL (optional) |
 | AI/LLM (optional) | Any OpenAI-compatible endpoint（常用 DeepSeek；密钥不写在仓库里） |
-| Market Data | stockdb 本地 parquet 镜像（权威源）+ 星耀 xingyao-test HTTP + baostock 备用 → 每日 18:00 同步编排 |
+| Market Data | stockdb 日线镜像 + 星耀指数服务及 PIT 面板 → 每日 18:00 同步编排 |
 | Frontend | React 18 + TypeScript + Tailwind CSS 4 (monitoring dashboard) |
 | MCP | FastMCP (stdio / SSE / streamable-http) — 18 tools |
 | Report | QuantStats HTML（同步 / 后台生成 / 明确跳过三态） |
@@ -469,7 +469,7 @@ python -m quantgpt --transport http
 > - 如果端口被占用：`netstat -ano | findstr :8003` 查进程，`taskkill /PID <pid> /F` 杀掉
 > - 也可以使用 WSL2（`wsl --install`），体验与 macOS/Linux 完全一致
 
-**默认零配置**：数据库用 SQLite，行情读本地 stockdb parquet 镜像（`QUANTGPT_MIRROR_DIR`，默认 `G:/ptrade/data/mirror`），镜像缺数据时 baostock 兜底；表达式回测不需要任何 API Key。
+**默认零配置**：数据库用 SQLite，行情读本地 stockdb parquet 镜像（`QUANTGPT_MIRROR_DIR`，默认 `G:/ptrade/data/mirror`），镜像缺数据时不会切换供应商；表达式回测不需要任何 API Key。
 启动后先自检：`curl http://localhost:8003/api/v1/health` 与 `curl http://localhost:8003/api/v1/data-health/summary`（后者会给出默认起止日与数据覆盖）。
 See [full Quick Start guide](docs/QUICKSTART.md) for details.
 
@@ -498,7 +498,7 @@ alembic upgrade head
 <details>
 <summary><b>Expression Examples</b></summary>
 
-**Local backtest** — 读本地 stockdb 镜像（缺失时 baostock 兜底），无需 API Key：
+**Local backtest** — 读本地 stockdb 镜像（缺失时报告缺失，不回退旧源），无需 API Key：
 
 ```python
 # 20-day momentum
@@ -538,7 +538,7 @@ quantgpt/
 ├── quantgpt/                    # Backend (Python)
 │   ├── expression_parser.py     # 76 个算子名（46 本地 + 30 WQ-only）、14 别名、9 列 + 48 基本面字段
 │   ├── backtest.py              # Rank-based group backtest engine（含 0.3% 换手成本扣减）
-│   ├── market_data.py           # stockdb 镜像 / 星耀 / baostock 三源取数与成分
+│   ├── market_data.py           # stockdb 日线镜像 / 星耀成分及基准
 │   ├── mirror_placeholder_clean.py + placeholder_rows.py  # 镜像占位行清洗与标记补齐
 │   ├── sync_orchestrator.py     # 每日 18:00 三源同步编排（data_health / 日志 / 排程）
 │   ├── pit_fundamentals.py / pit_catalog.py / pit_incremental.py / pit_maintenance.py  # PIT 面板（32 指标）

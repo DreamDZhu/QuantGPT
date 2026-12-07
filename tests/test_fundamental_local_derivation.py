@@ -58,7 +58,7 @@ def xy_root(tmp_path, monkeypatch):
     monkeypatch.delenv("QUANTGPT_PIT_COVERAGE_POLICY", raising=False)
     # 与真实部署 .env 一致：stockdb 镜像是唯一行情源，行情帧一定带 raw_close/pe_ttm/pb/total_mv/float_mv。
     # 提交前还没有行情帧，预检只能按这个配置判断能不能本地派生（legacy 情况另有用例）。
-    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "mirror")
+    monkeypatch.setattr(fd, "_mirror_valuation_columns_available", lambda: True)
     monkeypatch.setattr(fh, "PIT_MIN_VALID_SAMPLES", 1)
     pf.clear_panel_cache()
     yield tmp_path
@@ -178,6 +178,7 @@ def test_pe_pb_take_the_panel_columns_verbatim(xy_root, monkeypatch) -> None:
 
 
 def test_pe_pb_fallback_formula_uses_raw_close_and_pit_absolutes(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """面板列缺失时才用 raw_close*total_share/net_profit_ttm、raw_close*total_share/equity。"""
     stubs = _SourceStubs(monkeypatch)
     src = mirror_frame(with_pe_pb_columns=False, with_pit_absolutes=True)
@@ -194,6 +195,7 @@ def test_pe_pb_fallback_formula_uses_raw_close_and_pit_absolutes(xy_root, monkey
 
 
 def test_negative_profit_and_zero_equity_give_nan_not_zero(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     stubs = _SourceStubs(monkeypatch)
     src = mirror_frame(with_pe_pb_columns=False, with_pit_absolutes=True)
     src.loc[src["stock_code"] == "600001", "net_profit_ttm"] = -1.0e8
@@ -207,6 +209,7 @@ def test_negative_profit_and_zero_equity_give_nan_not_zero(xy_root, monkeypatch)
 
 
 def test_pe_without_any_local_source_still_goes_to_baostock(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """没有面板列也没有 PIT 绝对额时不硬凑：照旧把 pe 交给备用源（旧行为不受影响）。"""
     stubs = _SourceStubs(monkeypatch, quarterly=pd.DataFrame({
         "stock_code": [CODES[0]] * 2 + [CODES[1]] * 2,
@@ -221,6 +224,7 @@ def test_pe_without_any_local_source_still_goes_to_baostock(xy_root, monkeypatch
 
 
 def test_pe_column_all_nan_falls_back_to_baostock(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """面板列全空（该窗口没有有效值）时不交付一个全 NaN 的 pe，仍走备用源。"""
     stubs = _SourceStubs(monkeypatch, quarterly=pd.DataFrame({
         "stock_code": [CODES[0]] * 2,
@@ -255,6 +259,7 @@ def test_total_share_and_float_share_are_market_cap_over_raw_close(xy_root, monk
 
 
 def test_no_raw_close_column_means_no_share_derivation(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """raw_close 不存在时不猜价格口径：total_share 交回备用源（旧链路语义）。"""
     stubs = _SourceStubs(monkeypatch, quarterly=pd.DataFrame({
         "stock_code": [CODES[0]] * 2,
@@ -289,6 +294,7 @@ def test_dividend_yield_is_dps_ttm_over_raw_close(xy_root, monkeypatch) -> None:
 
 
 def test_dividend_yield_without_pit_dps_falls_back_to_baostock(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """面板里没有 dps_ttm 时不硬凑 0，仍走原来的 baostock 分红链路。"""
     stubs = _SourceStubs(monkeypatch)
     src = mirror_frame()
@@ -333,6 +339,7 @@ def test_local_fields_are_split_out_of_pit_and_baostock(xy_root, monkeypatch) ->
 
 
 def test_pit_supplied_field_survives_the_baostock_fallback(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """回退源不许顶掉本地派生列：pe 是面板口径，baostock 的 pe 不得覆盖它。"""
     stubs = _SourceStubs(monkeypatch, quarterly=pd.DataFrame({
         "stock_code": [CODES[0]] * 2 + [CODES[1]] * 2,
@@ -419,10 +426,11 @@ def test_enrich_market_data_pit_never_derives_these_fields(xy_root) -> None:
 
 
 def test_preflight_reports_the_three_groups_and_eta(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """三分组 + 预计耗时 + 日志留痕。阶段 B 之后 revenue 已经不进 baostock 了。"""
     caplog.set_level("INFO")
     # 行情源不是镜像：帧里没有 raw_close/pe_ttm，pe/pb 仍然是真缺口（这条路径必须照实报）
-    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")
+    monkeypatch.setattr(fd, "_mirror_valuation_columns_available", lambda: False)
     plan = fd.preflight_fundamental_fields("rank(pe) / rank(pb) + rank(revenue)", task_id="t28")
     assert plan["fields_local_derived"] == []
     assert plan["fields_pit"] == ["revenue"]
@@ -454,11 +462,12 @@ def test_preflight_stays_quiet_when_nothing_needs_baostock(monkeypatch, caplog) 
 
 
 def test_preflight_makes_no_promise_for_legacy_market_source(monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """行情源不是镜像（帧里没有 raw_close）：不承诺本地派生，pe/pb 仍是缺口。
 
     total_share 例外——阶段 B 后面板有期末 CAP_STOCK，它可以走 PIT 而不是 baostock。
     """
-    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")
+    monkeypatch.setattr(fd, "_mirror_valuation_columns_available", lambda: False)
     plan = fd.preflight_fundamental_fields("rank(pe) / rank(pb) + rank(total_share)", task_id="t28")
     assert plan["fields_local_derived"] == []
     assert plan["fields_baostock"] == ["pb", "pe"]
@@ -467,6 +476,7 @@ def test_preflight_makes_no_promise_for_legacy_market_source(monkeypatch) -> Non
 
 
 def test_explicit_baostock_source_keeps_the_baostock_calibre(monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """QUANTGPT_FUNDAMENTALS_SOURCE=baostock 是「旧口径逃生口」：这些字段照旧交给 baostock，
     不在本地派生 —— 否则一次声称是纯旧口径的回测里会混进面板口径的 pe/pb。"""
     monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "baostock")
@@ -497,7 +507,7 @@ def test_strict_pit_mode_preflight_names_the_gap_fields(monkeypatch) -> None:
     的非镜像源上（pe/pb），那种情况必须照实点名并双语报错。
     """
     monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "pit")
-    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")
+    monkeypatch.setattr(fd, "_mirror_valuation_columns_available", lambda: False)
     with pytest.raises(pf.FundamentalDataUnavailable) as exc:
         fd.preflight_fundamental_fields("rank(pe) / rank(pb) + rank(net_profit)", task_id="t28")
     assert exc.value.fields == ("pb", "pe")
@@ -507,7 +517,7 @@ def test_strict_pit_mode_preflight_names_the_gap_fields(monkeypatch) -> None:
     assert "net_profit" not in str(exc.value.fields)  # 阶段 B 给了它 PIT 口径
 
     # 镜像行情列 + 阶段 B/C：这些字段在严格模式下全部可受理，且照实登记借用的 PIT 输入
-    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "mirror")
+    monkeypatch.setattr(fd, "_mirror_valuation_columns_available", lambda: True)
     plan = fd.preflight_fundamental_fields(
         "rank(net_profit) / rank(revenue) + rank(equity_multiplier) + rank(ps) - rank(dividend_yield)",
         task_id="t28")
@@ -529,6 +539,7 @@ def test_baostock_eta_is_the_measured_rate(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch):
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     from types import SimpleNamespace
 
     from quantgpt.routes import backtest_tasks
@@ -549,7 +560,7 @@ async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch
     monkeypatch.setattr(backtest_tasks, "_run_backtest_task", record_worker)
 
     monkeypatch.setenv("QUANTGPT_FUNDAMENTALS_SOURCE", "pit")
-    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")  # 帧里没有 raw_close/pe_ttm：pe 是真缺口
+    monkeypatch.setattr(fd, "_mirror_valuation_columns_available", lambda: False)  # 帧里没有 raw_close/pe_ttm：pe 是真缺口
     resp = await client.post("/api/v1/auto_backtest", json={
         "prompt": "rank(pe)", "universe": "hs300",
         "start_date": "2023-01-01", "end_date": "2023-06-30",
@@ -563,7 +574,7 @@ async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch
     assert queued == []
 
     # 镜像列 + 阶段 B/C 的口径：严格模式照常受理，且计划里一个备用源字段都没有
-    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "mirror")
+    monkeypatch.setattr(fd, "_mirror_valuation_columns_available", lambda: True)
     resp2 = await client.post("/api/v1/auto_backtest", json={
         "prompt": "rank(net_profit) / rank(revenue) + rank(pe)", "universe": "hs300",
         "start_date": "2023-01-01", "end_date": "2023-06-30",
@@ -577,7 +588,7 @@ async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch
     tasks.clear()
 
     # auto 模式有真缺口仍然受理（只是 warning），不改旧行为
-    monkeypatch.setenv("QUANTGPT_DATA_SOURCE", "legacy")
+    monkeypatch.setattr(fd, "_mirror_valuation_columns_available", lambda: False)
     monkeypatch.delenv("QUANTGPT_FUNDAMENTALS_SOURCE", raising=False)
     resp3 = await client.post("/api/v1/auto_backtest", json={
         "prompt": "rank(pe)", "universe": "hs300",
@@ -592,6 +603,7 @@ async def test_submit_rejects_gap_fields_only_in_strict_mode(client, monkeypatch
 
 
 def test_field_plan_is_logged_on_the_runtime_path(xy_root, monkeypatch, caplog) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """enrich_market_data 也记录三分组（H1 那种「整批回退」以前只有一行 Fetching fundamentals）。"""
     caplog.set_level("INFO")
     _SourceStubs(monkeypatch)
@@ -619,6 +631,7 @@ def test_ps_is_panel_market_cap_over_pit_revenue_ttm(xy_root, monkeypatch) -> No
 
 
 def test_ps_negative_or_zero_revenue_gives_nan_not_zero(xy_root, monkeypatch) -> None:
+    monkeypatch.setattr(fd, "_fundamentals_source", fd._legacy_fundamentals_source)
     """亏损（负营收）与零营收的公司 ps 是 NaN，不是 0，也不是「接近 0 的大数」。"""
     write_panel(xy_root, dps_rows("revenue_ttm", P1, {"600000": -8.0e9, "600001": 0.0}))
     stubs = _SourceStubs(monkeypatch, quarterly=pd.DataFrame({
